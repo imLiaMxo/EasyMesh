@@ -1,0 +1,286 @@
+//! Read-by-path access to game content, stacked from several sources.
+
+mod dir;
+
+pub use dir::DirSource;
+
+/// Longest content path accepted, in bytes. Real Source paths stay well under
+/// this; the cap keeps names from untrusted files small.
+const MAX_PATH_BYTES: usize = 512;
+
+/// Largest single content file a source will return, so that a damaged or
+/// hostile entry cannot make the library allocate without bound.
+pub const MAX_CONTENT_FILE: u64 = 256 * 1024 * 1024;
+
+/// A normalised content path: lower-case (ASCII), `/` separators, no leading
+/// `/`, and no empty, `.` or `..` components.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContentPath(String);
+
+impl ContentPath {
+    /// Normalises a name from a map or archive. Returns `None` for anything
+    /// that could mean something other than a file below a source's root:
+    /// such names are refused, never repaired.
+    pub fn new(raw: &str) -> Option<ContentPath> {
+        let unified = raw.replace('\\', "/");
+        let path = unified.trim_start_matches('/');
+        // An empty path splits into one empty component, so it is refused too.
+        let bad_part = |part: &str| matches!(part, "" | "." | "..");
+        if path.len() > MAX_PATH_BYTES
+            || path.contains(|c: char| c == ':' || c.is_control())
+            || path.split('/').any(bad_part)
+        {
+            return None;
+        }
+        Some(ContentPath(path.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The same path with the file name's extension replaced, or appended if
+    /// it has none. `ext` is given without the dot and must be a plain
+    /// extension, not part of a path.
+    pub fn with_extension(&self, ext: &str) -> ContentPath {
+        debug_assert!(!ext.contains(['/', '\\', ':']));
+        let name_start = self.0.rfind('/').map_or(0, |slash| slash + 1);
+        let stem_end = match self.0[name_start..].rfind('.') {
+            // A leading dot starts a hidden file's name, not an extension.
+            Some(dot) if dot > 0 => name_start + dot,
+            _ => self.0.len(),
+        };
+        ContentPath(format!(
+            "{}.{}",
+            &self.0[..stem_end],
+            ext.to_ascii_lowercase()
+        ))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ContentError {
+    #[error("could not read game content: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{source_name} is corrupt: {what}")]
+    Corrupt {
+        source_name: String,
+        what: &'static str,
+    },
+    #[error("{path} in {source_name} is too large")]
+    TooLarge { source_name: String, path: String },
+}
+
+/// One place game content can be read from.
+pub trait Source: Send + Sync {
+    /// Short name for reports, such as `garrysmod_dir.vpk` or `map`.
+    fn name(&self) -> &str;
+    fn contains(&self, path: &ContentPath) -> bool;
+    /// The file's bytes, or `Ok(None)` if this source does not have it.
+    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError>;
+    /// Files directly inside the directory `prefix` (such as `maps/`) with the
+    /// given extension (without the dot), sorted.
+    fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath>;
+}
+
+/// Sources in priority order.
+#[derive(Default)]
+pub struct SearchPath {
+    sources: Vec<Box<dyn Source>>,
+}
+
+impl SearchPath {
+    /// Adds a source below those already present: earlier sources win.
+    pub fn push(&mut self, source: Box<dyn Source>) {
+        self.sources.push(source);
+    }
+
+    /// The file's bytes and the name of the source that had it. A source that
+    /// fails does not hide a later one; the first failure is returned only if
+    /// no source can supply the file.
+    pub fn read(&self, path: &ContentPath) -> Result<Option<(Vec<u8>, &str)>, ContentError> {
+        let mut first_error = None;
+        for source in &self.sources {
+            match source.read(path) {
+                Ok(Some(bytes)) => return Ok(Some((bytes, source.name()))),
+                Ok(None) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    /// The name of the first source that contains the file.
+    pub fn find(&self, path: &ContentPath) -> Option<&str> {
+        self.sources
+            .iter()
+            .find(|source| source.contains(path))
+            .map(|source| source.name())
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = &dyn Source> {
+        self.sources.iter().map(|source| source.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn path(raw: &str) -> ContentPath {
+        ContentPath::new(raw).unwrap()
+    }
+
+    #[test]
+    fn paths_are_normalised() {
+        assert_eq!(
+            path("Models\\Props\\Barrel.MDL").as_str(),
+            "models/props/barrel.mdl"
+        );
+        assert_eq!(path("//\\maps/a.bsp").as_str(), "maps/a.bsp");
+    }
+
+    #[test]
+    fn only_ascii_is_lower_cased() {
+        assert_eq!(path("Maps/\u{c9}A.bsp").as_str(), "maps/\u{c9}a.bsp");
+    }
+
+    #[test]
+    fn path_tricks_are_refused() {
+        for bad in [
+            "",
+            "/",
+            "\\\\",
+            ".",
+            "..",
+            "../x",
+            "a/..",
+            "a/../b",
+            "/../x",
+            "..\\..\\x",
+            "a/./b",
+            "./a",
+            "a//b",
+            "a\\\\b",
+            "a/",
+            "c:/x",
+            "c:x",
+            "a/b:stream",
+            "a\0b",
+            "a\nb",
+            "a\tb",
+            "a\u{7f}b",
+            "a\u{85}b",
+        ] {
+            assert!(ContentPath::new(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn long_paths_are_refused() {
+        assert!(ContentPath::new(&"a".repeat(512)).is_some());
+        assert!(ContentPath::new(&"a".repeat(513)).is_none());
+    }
+
+    #[test]
+    fn with_extension_replaces_or_appends() {
+        assert_eq!(
+            path("models/a.mdl").with_extension("phy").as_str(),
+            "models/a.phy"
+        );
+        assert_eq!(
+            path("models/a.dx90.vtx").with_extension("PHY").as_str(),
+            "models/a.dx90.phy"
+        );
+        assert_eq!(
+            path("models/a").with_extension("phy").as_str(),
+            "models/a.phy"
+        );
+        assert_eq!(
+            path("mod.v2/a").with_extension("phy").as_str(),
+            "mod.v2/a.phy"
+        );
+        assert_eq!(path(".hidden").with_extension("x").as_str(), ".hidden.x");
+    }
+
+    /// A source that fails for every path.
+    struct Broken(&'static str);
+
+    impl Source for Broken {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn contains(&self, _: &ContentPath) -> bool {
+            false
+        }
+        fn read(&self, _: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+            Err(ContentError::Corrupt {
+                source_name: self.0.to_string(),
+                what: "test",
+            })
+        }
+        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
+            Vec::new()
+        }
+    }
+
+    fn dir_with(file: &str, bytes: &[u8], name: &str) -> (tempfile::TempDir, Box<DirSource>) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(file), bytes).unwrap();
+        let source = DirSource::new(dir.path().to_path_buf(), name.to_string());
+        (dir, Box::new(source))
+    }
+
+    #[test]
+    fn earlier_sources_win() {
+        let (_a, first) = dir_with("x.txt", b"first", "first");
+        let (_b, second) = dir_with("x.txt", b"second", "second");
+        let mut search = SearchPath::default();
+        search.push(first);
+        search.push(second);
+
+        let (bytes, name) = search.read(&path("x.txt")).unwrap().unwrap();
+        assert_eq!((bytes.as_slice(), name), (&b"first"[..], "first"));
+        assert_eq!(search.find(&path("x.txt")), Some("first"));
+        assert_eq!(search.find(&path("y.txt")), None);
+        assert!(search.read(&path("y.txt")).unwrap().is_none());
+        let names: Vec<&str> = search.sources().map(|s| s.name()).collect();
+        assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_broken_source_does_not_hide_a_later_good_one() {
+        let (_dir, good) = dir_with("x.txt", b"good", "good");
+        let mut search = SearchPath::default();
+        search.push(Box::new(Broken("broken")));
+        search.push(good);
+
+        let (bytes, name) = search.read(&path("x.txt")).unwrap().unwrap();
+        assert_eq!((bytes.as_slice(), name), (&b"good"[..], "good"));
+    }
+
+    #[test]
+    fn the_first_error_is_reported_when_no_source_has_the_file() {
+        let mut search = SearchPath::default();
+        search.push(Box::new(Broken("one")));
+        search.push(Box::new(Broken("two")));
+
+        match search.read(&path("x.txt")) {
+            Err(ContentError::Corrupt { source_name, .. }) => assert_eq!(source_name, "one"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_path_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<SearchPath>();
+    }
+}

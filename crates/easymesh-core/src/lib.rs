@@ -2,6 +2,7 @@
 
 pub mod bsp;
 pub mod collision;
+pub mod content;
 pub mod gen;
 pub mod nav;
 pub mod save;
