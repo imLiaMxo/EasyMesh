@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::{ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use super::{has_extension, list_directory, ContentError, ContentPath, Source, MAX_CONTENT_FILE};
 
 /// Content in a folder, matched ignoring ASCII case on any filesystem.
 ///
@@ -111,14 +111,8 @@ impl Source for DirSource {
     }
 
     fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath> {
-        let trimmed = prefix.trim_matches(['/', '\\']);
-        let directory = if trimmed.is_empty() {
-            None
-        } else {
-            match ContentPath::new(trimmed) {
-                Some(directory) => Some(directory),
-                None => return Vec::new(),
-            }
+        let Some(directory) = list_directory(prefix) else {
+            return Vec::new();
         };
         let components = directory.iter().flat_map(|d| d.as_str().split('/'));
         let Ok(Some(real)) = self.resolve(components) else {
@@ -133,10 +127,7 @@ impl Source for DirSource {
                 let name = entry.file_name();
                 let name = name.to_str()?;
                 // A backslash is part of a name on Unix, not a separator.
-                let matches = !name.contains('\\')
-                    && Path::new(name)
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(extension));
+                let matches = !name.contains('\\') && has_extension(name, extension);
                 if !matches || !self.confine(&entry.path()).ok()??.is_file() {
                     return None;
                 }

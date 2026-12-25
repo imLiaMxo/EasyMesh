@@ -1,9 +1,9 @@
 //! The files packed inside a map: a zip archive in one of its lumps.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use super::{ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use super::{list_index, ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use crate::bytes::{u16_at, u32_at};
 use crate::lzma;
 
 const LOCAL_HEADER_ID: &[u8; 4] = b"PK\x03\x04";
@@ -119,23 +119,7 @@ impl Source for ZipSource {
     }
 
     fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath> {
-        let trimmed = prefix.trim_matches(['/', '\\']);
-        let directory = if trimmed.is_empty() {
-            String::new()
-        } else {
-            match ContentPath::new(trimmed) {
-                Some(directory) => format!("{}/", directory.as_str()),
-                None => return Vec::new(),
-            }
-        };
-        let is_listed = |path: &&ContentPath| {
-            let Some(name) = path.as_str().strip_prefix(&directory) else {
-                return false;
-            };
-            let found = Path::new(name).extension();
-            !name.contains('/') && found.is_some_and(|e| e.eq_ignore_ascii_case(extension))
-        };
-        self.entries.keys().filter(is_listed).cloned().collect()
+        list_index(self.entries.keys(), prefix, extension)
     }
 }
 
@@ -204,16 +188,6 @@ fn unpack_lzma(packed: &[u8], size: u32) -> Option<Vec<u8>> {
     }
     let (properties, stream) = packed.get(4..)?.split_first_chunk()?;
     lzma::decompress(properties, size, stream)
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    let field = bytes.get(at..)?.first_chunk()?;
-    Some(u16::from_le_bytes(*field))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    let field = bytes.get(at..)?.first_chunk()?;
-    Some(u32::from_le_bytes(*field))
 }
 
 #[cfg(test)]

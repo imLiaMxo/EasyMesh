@@ -1,9 +1,15 @@
 //! Read-by-path access to game content, stacked from several sources.
 
+use std::path::Path;
+
 mod dir;
+mod vpk;
 mod zip;
 
 pub use dir::DirSource;
+pub use vpk::VpkSource;
+#[cfg(any(test, feature = "test-support"))]
+pub use vpk::{write_vpk, write_vpk_with_preload};
 pub use zip::ZipSource;
 
 /// Longest content path accepted, in bytes. Real Source paths stay well under
@@ -83,6 +89,40 @@ pub trait Source: Send + Sync {
     /// Files directly inside the directory `prefix` (such as `maps/`) with the
     /// given extension (without the dot), sorted.
     fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath>;
+}
+
+/// The directory that a [`Source::list`] prefix names: `Some(None)` for the
+/// root, and `None` if no directory can have that name.
+fn list_directory(prefix: &str) -> Option<Option<ContentPath>> {
+    let trimmed = prefix.trim_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    ContentPath::new(trimmed).map(Some)
+}
+
+/// Whether [`Source::list`] asks for a file of this name.
+fn has_extension(name: &str, extension: &str) -> bool {
+    let found = Path::new(name).extension();
+    found.is_some_and(|e| e.eq_ignore_ascii_case(extension))
+}
+
+/// [`Source::list`] for a source that holds an index of its files, given in
+/// sorted order.
+fn list_index<'a>(
+    paths: impl Iterator<Item = &'a ContentPath>,
+    prefix: &str,
+    extension: &str,
+) -> Vec<ContentPath> {
+    let Some(directory) = list_directory(prefix) else {
+        return Vec::new();
+    };
+    let directory = directory.map_or_else(String::new, |d| format!("{}/", d.as_str()));
+    let is_listed = |path: &&ContentPath| {
+        let name = path.as_str().strip_prefix(&directory);
+        name.is_some_and(|n| !n.contains('/') && has_extension(n, extension))
+    };
+    paths.filter(is_listed).cloned().collect()
 }
 
 /// Sources in priority order.

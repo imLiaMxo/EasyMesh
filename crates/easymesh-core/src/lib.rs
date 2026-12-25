@@ -1,6 +1,7 @@
 //! Turns Source engine `.bsp` maps into Garry's Mod `.nav` files.
 
 pub mod bsp;
+mod bytes;
 pub mod collision;
 pub mod content;
 pub mod gen;

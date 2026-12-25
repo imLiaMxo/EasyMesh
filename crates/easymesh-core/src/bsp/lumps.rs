@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use glam::Vec3;
 
 use super::BspError;
+use crate::bytes::u32_at;
 use crate::lzma;
 
 pub(crate) const LUMP_ENTITIES: usize = 0;
@@ -206,12 +207,6 @@ fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     let stream = data.get(LZMA_HEADER_SIZE..LZMA_HEADER_SIZE.checked_add(packed_size)?)?;
 
     lzma::decompress(properties, actual_size, stream)
-}
-
-/// The little-endian `u32` at `offset`, if `data` is long enough.
-pub(crate) fn u32_at(data: &[u8], offset: usize) -> Option<u32> {
-    let bytes = data.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 /// Splits a lump into records of `size` bytes each. `size` must not be zero.

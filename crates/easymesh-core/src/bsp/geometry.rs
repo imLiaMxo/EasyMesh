@@ -397,6 +397,7 @@ mod tests {
 
     use super::*;
     use crate::bsp::{Bsp, BspError, MapBuilder};
+    use crate::bytes::u32_at;
     use crate::collision::{CONTENTS_GRATE, CONTENTS_SOLID, SURF_SKY, SURF_SKY2D};
 
     const QUAD: [Vec3; 4] = [
