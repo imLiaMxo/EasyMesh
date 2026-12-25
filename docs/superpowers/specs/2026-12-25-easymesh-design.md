@@ -209,8 +209,9 @@ Defaults are GMod's.
 - **Solids:** static props (on), brush entities (on; doors, breakables
   and toggle brushes are passable, as in GMod), fixed dynamic props (off),
   loose physics props (off). Valve's generator collides with static
-  props only: its traces skip every prop that is an entity, fixed or
-  loose. Turning either switch on is an improvement over GMod, so both
+  props only: its main traces skip every prop that is an entity, fixed
+  or loose (one check, the stair test, does see them; EasyMesh with the
+  switches off does not, a known small difference near entity props). Turning either switch on is an improvement over GMod, so both
   are opt-in. (Found while building; an earlier version of this design
   had fixed dynamic props on.)
 - **Analysis:** hiding spots, sniper spots, encounter spots, earliest
