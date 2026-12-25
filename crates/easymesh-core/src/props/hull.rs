@@ -20,10 +20,12 @@ pub struct Placement {
 /// What became of a convex piece.
 #[derive(Clone, Debug)]
 pub enum Hull {
-    /// The piece's own shape.
+    /// The shape that the piece's faces enclose. For a convex piece that is the
+    /// piece. If it is damaged and not convex, faces that would cut parts off are
+    /// left out, and the brush covers more than the piece.
     Exact(Brush),
     /// Only the axis-aligned box around the piece, which is too complicated or
-    /// has faces that do not form a convex solid.
+    /// whose usable faces do not enclose it.
     Boxed(Brush),
 }
 
@@ -50,9 +52,12 @@ const ROUNDING: f32 = 1e-6;
 const MIN_TRIANGLE_HEIGHT: f32 = 1e-3;
 const MIN_CROSS: f32 = 1e-4;
 
-/// Planes are the same if their normals differ by no more than the first, and
-/// what the one was made from is no farther behind the other than the second.
-const SAME_NORMAL: f32 = 1e-3;
+/// Planes are the same if their normals differ by no more than one of the first
+/// two, and what the one was made from is no farther from the other than the
+/// last. How far a box reaches along two normals differs by their difference
+/// times its size, so bevels, which exist to get that right, have to be closer.
+const SAME_FACE_NORMAL: f32 = 1e-3;
+const SAME_BEVEL_NORMAL: f32 = 1e-5;
 const SAME_DISTANCE: f32 = 0.01;
 
 /// How far points may lie outside a plane that is taken for a face or a bevel.
@@ -60,8 +65,8 @@ const SAME_DISTANCE: f32 = 0.01;
 const OUTSIDE: f32 = 0.05;
 
 /// Every trace that comes near a brush goes through all of its sides, so a piece
-/// that needs more becomes a box. Also limits how many different planes are
-/// tried as faces.
+/// that needs more becomes a box. Triangles that are rejected as faces count too,
+/// repeated ones every time, as each takes a look at all points.
 const MAX_SIDES: usize = 512;
 /// A convex solid with `MAX_SIDES` faces has at most 1,530 edges and 1,020
 /// corners. These leave room for repeated points and points inside faces, and
@@ -107,25 +112,62 @@ pub fn angle_matrix(angles: Vec3) -> Mat3 {
     )
 }
 
-/// Exact for multiples of 90 degrees, so props that stand along the axes are the
-/// same on every machine.
+/// The sine and cosine, the same on every machine.
 ///
-/// Other angles go through the platform's maths library, the only place in this
-/// file that does. Libraries may differ in the last bit, so for those angles two
-/// platforms can place a corner some millionths of its distance from the prop's
-/// origin apart.
+/// The standard library's functions may differ in the last bit from one platform
+/// to another, which could end up in the generated mesh. This only adds,
+/// subtracts, multiplies and takes exact remainders, all in f64, and rounds once
+/// at the end. Multiples of 90 degrees come out as exactly 0, 1 or -1.
 fn sin_cos_degrees(degrees: f32) -> (f32, f32) {
-    match degrees % 360.0 {
-        0.0 => (0.0, 1.0),
-        90.0 | -270.0 => (1.0, 0.0),
-        180.0 | -180.0 => (0.0, -1.0),
-        270.0 | -90.0 => (-1.0, 0.0),
-        _ => (degrees * (std::f32::consts::PI / 180.0)).sin_cos(),
-    }
+    let within_turn = f64::from(degrees) % 360.0;
+    let quarters = (within_turn / 90.0).round();
+    let x = (within_turn - quarters * 90.0) * (std::f64::consts::PI / 180.0);
+    // At most 45 degrees are left, for which the terms of the Taylor series that
+    // are not here are too small to matter even in f64.
+    let square = x * x;
+    let series = |terms: [f64; 9]| terms.iter().rev().fold(0.0, |sum, t| sum * square + t);
+    let sin = x * series(SINE_TERMS);
+    let cos = series(COSINE_TERMS);
+    let (sin, cos) = match (quarters as i32).rem_euclid(4) {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    };
+    // Adding zero turns -0 into 0.
+    (sin as f32 + 0.0, cos as f32 + 0.0)
 }
 
-/// The brush for a piece of a model's collision shape. It has all the bevels
-/// that make sweeping a box against it exact.
+/// One over the factorials of 1, 3, 5 and so on, with alternating signs.
+const SINE_TERMS: [f64; 9] = [
+    1.0,
+    -1.0 / 6.0,
+    1.0 / 120.0,
+    -1.0 / 5_040.0,
+    1.0 / 362_880.0,
+    -1.0 / 39_916_800.0,
+    1.0 / 6_227_020_800.0,
+    -1.0 / 1_307_674_368_000.0,
+    1.0 / 355_687_428_096_000.0,
+];
+
+/// One over the factorials of 0, 2, 4 and so on, with alternating signs.
+const COSINE_TERMS: [f64; 9] = [
+    1.0,
+    -1.0 / 2.0,
+    1.0 / 24.0,
+    -1.0 / 720.0,
+    1.0 / 40_320.0,
+    -1.0 / 3_628_800.0,
+    1.0 / 479_001_600.0,
+    -1.0 / 87_178_291_200.0,
+    1.0 / 20_922_789_888_000.0,
+];
+
+/// The brush for a piece of a model's collision shape. It has the bevels that
+/// make a player-sized box stop where the shape itself would stop it, to within
+/// about a hundredth of a unit. Where faces meet at so small an angle that they
+/// are merged into one, it can be up to a tenth.
 ///
 /// `None` if the piece is flat or if it, or its placement, is not usable. Points
 /// and triangles need not be valid.
@@ -253,7 +295,9 @@ fn sides_of(
         return None;
     }
     let (mut sides, edges) = faces(points, triangles)?;
-    if sides.len() < 4 || !encloses(&sides) {
+    let edges: Vec<_> = edges.iter().filter(|e| !e.is_inside_face()).collect();
+    // The last of these takes by far the longest.
+    if sides.len() < 4 || edges.len() > MAX_EDGES || !encloses(&sides) {
         return None;
     }
 
@@ -267,10 +311,6 @@ fn sides_of(
 
     // With these, the sides include all the directions that the solid's sum with
     // a box can face in.
-    let edges: Vec<_> = edges.iter().filter(|e| !e.is_inside_face()).collect();
-    if edges.len() > MAX_EDGES {
-        return None;
-    }
     for Edge { ends, .. } in edges {
         let along = ends[1] - ends[0];
         let length = along.length();
@@ -284,7 +324,7 @@ fn sides_of(
                 continue;
             }
             for normal in [cross / size, -cross / size] {
-                if find_same(&sides, normal, ends).is_some() {
+                if find_same(&sides, normal, SAME_BEVEL_NORMAL, ends).is_some() {
                     continue;
                 }
                 if let Some(dist) = supporting(points, normal, ends[0]) {
@@ -326,7 +366,7 @@ fn faces(points: &[Vec3], triangles: &[[u16; 3]]) -> Option<(Vec<BrushSide>, Vec
             normal = -normal;
         }
 
-        let index = if let Some(known) = find_same(&sides, normal, &[a, b, c]) {
+        let index = if let Some(known) = find_same(&sides, normal, SAME_FACE_NORMAL, &[a, b, c]) {
             known
         } else if let Some(dist) = supporting(points, normal, a) {
             sides.push(side(normal, dist, false));
@@ -372,9 +412,14 @@ fn side(normal: Vec3, dist: f32, bevel: bool) -> BrushSide {
 ///
 /// Comparing at the corners rather than at the origin keeps large faces that
 /// meet at a very small angle apart.
-fn find_same(sides: &[BrushSide], normal: Vec3, corners: &[Vec3]) -> Option<usize> {
+fn find_same(
+    sides: &[BrushSide],
+    normal: Vec3,
+    same_normal: f32,
+    corners: &[Vec3],
+) -> Option<usize> {
     sides.iter().position(|s| {
-        s.normal.distance(normal) <= SAME_NORMAL
+        s.normal.distance(normal) <= same_normal
             && corners
                 .iter()
                 .all(|c| (s.dist - s.normal.dot(*c)).abs() <= SAME_DISTANCE)
@@ -544,6 +589,16 @@ mod tests {
     /// them hit, missed and started inside.
     #[track_caller]
     fn compare(piece: &ConvexPiece, at: &Placement, seed: u32) -> [usize; 3] {
+        compare_within(ROUNDED, piece, at, seed)
+    }
+
+    #[track_caller]
+    fn compare_within(
+        tolerance: f64,
+        piece: &ConvexPiece,
+        at: &Placement,
+        seed: u32,
+    ) -> [usize; 3] {
         const EPSILON: f64 = DIST_EPSILON as f64;
         const STEPS: u32 = 250;
 
@@ -564,11 +619,11 @@ mod tests {
 
             let at_start = gap_at(0.0);
             if found.start_solid {
-                assert!(at_start <= ROUNDED, "{at_start}: {context}");
+                assert!(at_start <= tolerance, "{at_start}: {context}");
                 seen[2] += 1;
                 continue;
             }
-            assert!(at_start >= -ROUNDED, "{at_start}: {context}");
+            assert!(at_start >= -tolerance, "{at_start}: {context}");
 
             // On the way to where it stops, a box never comes closer than it is
             // there. If nothing stops it, it may touch but not overlap.
@@ -577,11 +632,11 @@ mod tests {
             for step in 0..=STEPS {
                 let t = f64::from(found.fraction) * f64::from(step) / f64::from(STEPS);
                 let gap = gap_at(t);
-                assert!(gap >= least - ROUNDED, "{gap} at {t}: {context}");
+                assert!(gap >= least - tolerance, "{gap} at {t}: {context}");
             }
             if hit {
                 let gap = gap_at(f64::from(found.fraction));
-                assert!((gap - least).abs() <= ROUNDED, "{gap}: {context}");
+                assert!((gap - least).abs() <= tolerance, "{gap}: {context}");
                 let normal = found.normal.as_dvec3();
                 assert!((normal.length() - 1.0).abs() < 1e-6, "{context}");
                 seen[0] += 1;
@@ -702,6 +757,55 @@ mod tests {
     }
 
     #[test]
+    fn sine_and_cosine_are_the_same_everywhere() {
+        // Worked out with 60 digits and rounded to f32 once.
+        let expected = [
+            (0.0, 0x0000_0000, 0x3f80_0000),
+            (30.0, 0x3f00_0000, 0x3f5d_b3d7),
+            (45.0, 0x3f35_04f3, 0x3f35_04f3),
+            (60.0, 0x3f5d_b3d7, 0x3f00_0000),
+            (90.0, 0x3f80_0000, 0x0000_0000),
+            (123.456, 0x3f55_954d, 0xbf0d_21c4),
+            (-17.25, 0xbe97_d44c, 0x3f74_7c30),
+            (359.9, 0xbae4_c714, 0x3f7f_ffe6),
+            (720.5, 0x3c0e_f9be, 0x3f7f_fd81),
+            (1e6, 0xbf7c_1c5c, 0x3e31_d0d4),
+        ];
+        for (degrees, sin, cos) in expected {
+            let (found_sin, found_cos) = sin_cos_degrees(degrees);
+            let found = (found_sin.to_bits(), found_cos.to_bits());
+            assert_eq!(found, (sin, cos), "{degrees}: {found:08x?}");
+        }
+
+        for quarter in -40..=40 {
+            let expected = match i32::rem_euclid(quarter, 4) {
+                0 => (0.0, 1.0),
+                1 => (1.0, 0.0),
+                2 => (0.0, -1.0),
+                _ => (-1.0, 0.0),
+            };
+            assert_eq!(sin_cos_degrees(quarter as f32 * 90.0), expected);
+        }
+    }
+
+    #[test]
+    fn sine_and_cosine_agree_with_the_platform() {
+        let (mut most_ulps, mut most_apart) = (0, 0.0_f64);
+        for i in (0..=36_000).filter(|i| i % 9_000 != 0) {
+            let degrees = i as f32 / 100.0;
+            let (sin, cos) = sin_cos_degrees(degrees);
+            let (real_sin, real_cos) = f64::from(degrees).to_radians().sin_cos();
+            for (found, real) in [(sin, real_sin), (cos, real_cos)] {
+                let ulps = found.to_bits().abs_diff((real as f32).to_bits());
+                assert!(ulps <= 1, "{degrees}: {found} is not {real}");
+                most_ulps = most_ulps.max(ulps);
+                most_apart = most_apart.max((f64::from(found) - real).abs());
+            }
+        }
+        println!("at most {most_ulps} ulps and {most_apart:e} apart");
+    }
+
+    #[test]
     fn pitch_and_roll_follow_the_engine_convention() {
         assert_eq!(angle_matrix(vec3(90., 0., 0.)) * Vec3::X, Vec3::NEG_Z);
         assert_eq!(angle_matrix(vec3(0., 0., 90.)) * Vec3::Y, Vec3::Z);
@@ -763,6 +867,18 @@ mod tests {
         .enumerate()
         {
             let seen = compare(&piece, at, seed as u32);
+            assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_barely_tilted_box_is_swept_closely() {
+        // Every edge bevel is almost a face or an axial bevel, but not the same.
+        let piece = box_piece(Vec3::splat(-32.), Vec3::splat(32.));
+        for (seed, tilt) in [0.05, 0.115, 0.3].into_iter().enumerate() {
+            let at = turned(vec3(tilt, -tilt, tilt / 2.));
+            let tolerance = f64::from(SAME_DISTANCE) + ROUNDED;
+            let seen = compare_within(tolerance, &piece, &at, seed as u32);
             assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
         }
     }
