@@ -100,24 +100,29 @@ fn has_area(tri: &[Vec3; 3]) -> bool {
 /// The part of a sweep during which the box and the triangle overlap, narrowed
 /// one separating direction at a time.
 struct Overlap {
-    /// Where the box comes within DIST_EPSILON of the triangle; `None` while no
-    /// direction has kept them apart at the start.
-    enter: Option<f32>,
+    /// Where the box comes within DIST_EPSILON of the triangle, and the
+    /// direction that kept them apart until then. Below 0 if it starts closer
+    /// than that; `None` while no direction has kept them apart at the start.
+    enter: Option<(f32, Vec3)>,
     leave: f32,
 }
 
 impl Overlap {
-    /// Takes in a direction along which the box is `from` clear of the triangle
-    /// at the start and `to` at the end. False if it keeps them apart all along.
-    fn narrow(&mut self, from: f32, to: f32) -> bool {
+    /// Takes in a unit `direction` from the triangle to the box, along which they
+    /// are `from` apart at the start and `to` at the end. False if it keeps them
+    /// apart all along. Of directions that let the box in at the same moment,
+    /// the first one counts.
+    fn narrow(&mut self, direction: Vec3, from: f32, to: f32) -> bool {
         if from >= 0.0 && to <= 0.0 {
             // Touching without moving along this direction enters at once.
             let fraction = if from > to {
-                ((from - DIST_EPSILON) / (from - to)).max(0.0)
+                (from - DIST_EPSILON) / (from - to)
             } else {
                 0.0
             };
-            self.enter = Some(self.enter.map_or(fraction, |enter| enter.max(fraction)));
+            if self.enter.is_none_or(|(enter, _)| fraction > enter) {
+                self.enter = Some((fraction, direction));
+            }
         } else if to > 0.0 {
             if from > 0.0 {
                 return false;
@@ -141,11 +146,13 @@ impl Overlap {
 /// recorded as a hit at fraction 0 without a normal. Resting exactly against
 /// the face is not overlapping.
 ///
-/// The normal of a hit is the way the triangle faces, even if an edge or a
-/// corner was touched first: it tells the slope of the ground. Of displacement
-/// triangles hit at the same fraction, the one that faces the movement most
-/// squarely counts. A hit replaces the rest of the trace, so `entity` becomes
-/// `None`, and `contents` and `surface_flags` zero.
+/// As in the engine, the normal of a hit is the direction of first contact: the
+/// way the triangle faces only if the face was touched first, else the way a
+/// side of the box faces, or at right angles to the two edges that met. A box
+/// that comes down on a ridge therefore gets a normal that points straight up.
+/// Of displacement triangles hit at the same fraction, the one whose normal
+/// opposes the movement most counts. A hit replaces the rest of the trace, so
+/// `entity` becomes `None`, and `contents` and `surface_flags` zero.
 pub(crate) fn sweep_box_triangle(
     tri: &[Vec3; 3],
     start: Vec3,
@@ -177,30 +184,29 @@ pub(crate) fn sweep_box_triangle(
         enter: None,
         leave: 1.0,
     };
-    for axis in 0..3 {
+    // The order of the directions is the engine's; it decides between equals.
+    for axis in [2, 1, 0] {
+        let side = Vec3::AXES[axis];
         let (low, high) = (
             a[axis].min(b[axis]).min(c[axis]),
             a[axis].max(b[axis]).max(c[axis]),
         );
         let (above, below) = (mins[axis] - high, low - maxs[axis]);
-        if !overlap.narrow(above, above + delta[axis])
-            || !overlap.narrow(below, below - delta[axis])
+        if !overlap.narrow(-side, below, below - delta[axis])
+            || !overlap.narrow(side, above, above + delta[axis])
         {
             return false;
         }
     }
 
-    let front = clearance(normal);
-    let behind = clearance(-normal);
-    if behind >= 0.0 && front < 0.0 || !moving && front >= 0.0 {
-        return false;
-    }
-    if !overlap.narrow(front, front + approach) || !overlap.narrow(behind, behind - approach) {
-        return false;
-    }
-
-    for (from, to, opposite) in [(a, b, c), (b, c, a), (c, a, b)] {
-        for axis in Vec3::AXES {
+    for axis in Vec3::AXES {
+        for (from, to, opposite) in [(c, a, b), (b, c, a), (a, b, c)] {
+            // Both triangles at a shared edge must see it run the same way.
+            let (from, to) = if from.to_array() < to.to_array() {
+                (from, to)
+            } else {
+                (to, from)
+            };
             // Parallel to the axis: the box's own sides cover this one.
             let Some(across) = (to - from).cross(axis).try_normalize() else {
                 continue;
@@ -212,17 +218,32 @@ pub(crate) fn sweep_box_triangle(
                 across
             };
             let clear = clearance(outward);
-            if !overlap.narrow(clear, clear + outward.dot(delta)) {
+            if !overlap.narrow(outward, clear, clear + outward.dot(delta)) {
                 return false;
             }
         }
     }
 
+    let front = clearance(normal);
+    let behind = clearance(-normal);
+    if behind >= 0.0 && front < 0.0 || !moving && front >= 0.0 {
+        return false;
+    }
+    if !overlap.narrow(normal, front, front + approach)
+        || !overlap.narrow(-normal, behind, behind - approach)
+    {
+        return false;
+    }
+
     let (fraction, normal) = if moving {
-        match overlap.enter {
-            Some(enter) if enter < overlap.leave + OVERLAP_SLOP => (enter, normal),
-            _ => return false,
+        let Some((enter, direction)) = overlap.enter else {
+            return false;
+        };
+        let enter = enter.max(0.0);
+        if enter >= overlap.leave + OVERLAP_SLOP {
+            return false;
         }
+        (enter, direction)
     } else {
         // Nothing keeps them apart.
         trace.start_solid = true;
@@ -311,6 +332,10 @@ mod tests {
 
     fn normal(tri: &[Vec3; 3]) -> Vec3 {
         (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize()
+    }
+
+    fn assert_close(a: Vec3, b: Vec3, tolerance: f32) {
+        assert!(a.abs_diff_eq(b, tolerance), "{a} is not close to {b}");
     }
 
     #[test]
@@ -439,16 +464,15 @@ mod tests {
         let mesh = ridge();
         let t = drop_at(&mesh, 64., 64., WIDE_MINS, WIDE_MAXS);
         assert!((t.endpos.z - (32.0 + DIST_EPSILON)).abs() < 1e-3);
-        // The slope of a face, not the straight-up direction of the contact.
-        assert!((t.normal.z - FRAC_1_SQRT_2).abs() < 1e-3);
-        assert!(t.normal.x.abs() > 0.7);
+        // The bottom of the box touches first, not the slope of a face.
+        assert_eq!(t.normal, Vec3::Z);
     }
 
     #[test]
     fn wide_box_rests_on_a_peak() {
         let t = drop_at(&hill(32.0), 60., 68., WIDE_MINS, WIDE_MAXS);
         assert!((t.endpos.z - (32.0 + DIST_EPSILON)).abs() < 1e-3);
-        assert!((t.normal.z - FRAC_1_SQRT_2).abs() < 1e-3);
+        assert_eq!(t.normal, Vec3::Z);
     }
 
     #[test]
@@ -467,7 +491,9 @@ mod tests {
         // The edge climbs at 45 degrees and passes z = 44 at y = -6.
         let height = 44.0 + 4.0 + DIST_EPSILON * std::f32::consts::SQRT_2;
         assert!((t.endpos.z - height).abs() < 1e-3, "{}", t.endpos.z);
-        assert_eq!(t.normal, Vec3::X);
+        // At right angles to both edges, away from the triangle.
+        let expected = vec3(0., -FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+        assert_close(t.normal, expected, 1e-6);
     }
 
     #[test]
@@ -647,6 +673,67 @@ mod tests {
     }
 
     #[test]
+    fn sloped_crease_reports_its_edge_in_either_order() {
+        let (top, low) = (vec3(64., 64., 29.25), vec3(96., 96., 14.5));
+        let gentle = [top, vec3(96., 64., 15.75), low];
+        let steep = [top, low, vec3(64., 96., -24.)];
+        let start = vec3(85.000824, 84.98931, 100.);
+        let end = start - Vec3::Z * 150.0;
+        for tris in [[gentle, steep], [steep, gentle]] {
+            let mut t = Trace::miss(end);
+            for tri in &tris {
+                sweep_box_triangle(tri, start, end, MINS, MAXS, &mut t);
+            }
+            // The side of the box that runs along y crosses the shared edge,
+            // which falls 14.75 over 32 in x.
+            let expected = vec3(14.75, 0., 32.).normalize();
+            assert_close(t.normal, expected, 1e-6);
+        }
+    }
+
+    #[test]
+    fn closest_opposing_direction_wins_between_hits_at_zero() {
+        // Within the epsilon of both the flat part and the 45 degree ramp.
+        let heights = [0., 0., 0., 32., 64.];
+        let mut mesh = DispMesh::from_bsp(&terrain(std::array::from_fn(|i| heights[i % 5])));
+        let mesh = mesh.as_mut().unwrap();
+        let start = vec3(64.01 - 0.45, 50., 0.02);
+        for _ in 0..2 {
+            let t = sweep(mesh, start, start - Vec3::Z * 10.0, MINS, MAXS);
+            assert_eq!((t.fraction, t.normal), (0.0, Vec3::Z));
+            mesh.triangles.reverse();
+        }
+    }
+
+    #[test]
+    fn input_that_is_not_finite_gives_a_finite_fraction() {
+        let mesh = hill(32.0);
+        let (start, end) = (vec3(60., 64., 100.), vec3(60., 64., -50.));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for bad in [Vec3::splat(bad), vec3(bad, 0., 0.), vec3(0., 0., bad)] {
+                let cases = [
+                    (start + bad, end, MINS, MAXS),
+                    (start, end + bad, MINS, MAXS),
+                    (start + bad, end + bad, MINS, MAXS),
+                    (start, end, MINS + bad, MAXS),
+                    (start, end, MINS, MAXS + bad),
+                    (start, start, MINS + bad, MAXS + bad),
+                ];
+                for (start, end, mins, maxs) in cases {
+                    let mut t = Trace::miss(end);
+                    for i in 0..32 {
+                        mesh.sweep(i, start, end, mins, maxs, &mut t);
+                    }
+                    assert!(
+                        (0.0..=1.0).contains(&t.fraction),
+                        "{start} {end} {mins} {maxs}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tie_with_a_brush_hit_is_left_alone() {
         let (start, end) = (vec3(40., 40., 50.), vec3(40., 40., -50.));
         let brush = Trace {
@@ -816,7 +903,15 @@ mod tests {
                     .any(|f| touches(f, -ROUNDING));
                 assert!(!blocked, "case {case} hit too late");
                 assert!(!touches(t.fraction, -ROUNDING), "case {case} ends inside");
-                assert!(t.normal.abs_diff_eq(normal(&tri), 1e-5));
+                // The normal is a direction that still keeps them apart, by
+                // DIST_EPSILON unless they started closer than that.
+                assert!(t.normal.is_normalized() && t.normal.dot(end - start) <= 0.0);
+                let reach = tri.map(|v| v.dot(t.normal)).into_iter();
+                let gap = t.endpos.dot(t.normal) + support(maxs, mins, t.normal)
+                    - reach.fold(f32::NEG_INFINITY, f32::max);
+                assert!(gap <= DIST_EPSILON + ROUNDING, "case {case} gap {gap}");
+                let least = if t.fraction > 0.0 { DIST_EPSILON } else { 0.0 };
+                assert!(gap >= least - ROUNDING, "case {case} gap {gap}");
                 hits += 1;
             } else {
                 let shrink = -DIST_EPSILON - ROUNDING;
