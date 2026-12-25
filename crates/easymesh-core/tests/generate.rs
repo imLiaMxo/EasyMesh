@@ -166,6 +166,48 @@ fn output_is_deterministic() {
     }
 }
 
+/// The 64-bit FNV-1a hash.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The written files have to be the same on every machine and in every version.
+/// If a digest is different, the output for the same map and options has changed.
+/// That must be deliberate, and the commit that updates the digest has to say
+/// why. (The size of the map file is in the output, so a change to `MapBuilder`
+/// can show here too.)
+#[test]
+fn output_matches_the_pinned_digests() {
+    let bumps = |a: usize, b: usize| ((a * 7 + b * 13) % 5) as f32 * 9.0;
+    let terrain = hill(player_start(MapBuilder::new(), "0 0 200"), 300.0, bumps);
+    let defaults = GenOptions::default();
+    for (name, map, opts, pinned) in [
+        (
+            "everything, with ladders",
+            everything(),
+            with_ladders(),
+            0x5e6c_dd8e_bc9e_44a4,
+        ),
+        (
+            "everything",
+            everything(),
+            defaults.clone(),
+            0x7bd7_5d54_5b50_7f45,
+        ),
+        (
+            "displacement floor",
+            terrain,
+            defaults,
+            0x5343_81a4_18fb_f19c,
+        ),
+    ] {
+        let found = digest(&nav_bytes(&gen_with(map, &opts, &mut NoControl).unwrap()));
+        assert_eq!(found, pinned, "{name}: the digest is now {found:#018x}");
+    }
+}
+
 #[test]
 fn every_generated_mesh_validates() {
     for (name, map) in [
