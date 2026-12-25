@@ -29,7 +29,7 @@ pub enum BspError {
     Lzma { lump: usize },
     #[error("lump {lump} refers to an index that does not exist")]
     BadIndex { lump: usize },
-    #[error("lump {lump} has more records than the engine allows")]
+    #[error("lump {lump} is larger than any map needs")]
     TooMany { lump: usize },
 }
 
@@ -50,7 +50,7 @@ pub struct Bsp {
 impl Bsp {
     pub fn parse(bytes: &[u8]) -> Result<Bsp, BspError> {
         let lumps = Lumps::new(bytes)?;
-        let entities = parse_entities(&lumps.lump(lumps::LUMP_ENTITIES)?);
+        let entities = parse_entities(&lumps.lump(lumps::LUMP_ENTITIES, lumps::MAX_ENTITIES_SIZE)?);
         let geometry = Geometry::read(&lumps)?;
         Ok(Bsp {
             version: lumps.version,

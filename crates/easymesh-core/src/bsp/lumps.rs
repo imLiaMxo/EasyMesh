@@ -42,6 +42,27 @@ pub(crate) const BRUSHSIDE_SIZE: usize = 8;
 pub(crate) const DISPINFO_SIZE: usize = 176;
 pub(crate) const DISP_VERT_SIZE: usize = 20;
 
+// The most records that the engine allows in each lump. Without them, a small
+// file could expand into any amount of output: lumps can be compressed, and
+// records can share what they point at.
+pub(crate) const MAX_PLANES: usize = 65_536;
+pub(crate) const MAX_VERTEXES: usize = 65_536;
+pub(crate) const MAX_NODES: usize = 65_536;
+pub(crate) const MAX_TEXINFOS: usize = 32_768;
+pub(crate) const MAX_FACES: usize = 65_536;
+pub(crate) const MAX_LEAFS: usize = 65_536;
+pub(crate) const MAX_EDGES: usize = 256_000;
+pub(crate) const MAX_SURFEDGES: usize = 512_000;
+pub(crate) const MAX_MODELS: usize = 1024;
+pub(crate) const MAX_LEAFBRUSHES: usize = 65_536;
+pub(crate) const MAX_BRUSHES: usize = 32_768;
+pub(crate) const MAX_BRUSHSIDES: usize = 655_360;
+pub(crate) const MAX_DISPINFOS: usize = 32_768;
+/// As many as if every displacement had the highest power.
+pub(crate) const MAX_DISP_VERTS: usize = MAX_DISPINFOS * 17 * 17;
+/// Of text. The engine has no such limit, but no real map comes close.
+pub(crate) const MAX_ENTITIES_SIZE: usize = 32 << 20;
+
 pub(crate) const HEADER_LUMPS: usize = 64;
 /// Ident, version, the lump directory and the map revision.
 pub(crate) const HEADER_SIZE: usize = 8 + HEADER_LUMPS * LUMP_ENTRY_SIZE + 4;
@@ -55,8 +76,6 @@ const MAX_VERSION: u32 = 21;
 pub(crate) const LZMA_ID: &[u8; 4] = b"LZMA";
 /// Id, actual size, compressed size and five property bytes.
 const LZMA_HEADER_SIZE: usize = 17;
-/// No real lump comes close; a larger claimed size is a corrupt file.
-const MAX_LUMP_SIZE: u32 = 256 << 20;
 
 /// A `.bsp` whose header and lump directory have been checked.
 pub(crate) struct Lumps<'a> {
@@ -98,9 +117,19 @@ impl<'a> Lumps<'a> {
     }
 
     /// The contents of lump `lump`, decompressed if it was stored with LZMA.
-    pub fn lump(&self, lump: usize) -> Result<Cow<'a, [u8]>, BspError> {
+    /// Fails if they are longer than `max_size` bytes.
+    pub fn lump(&self, lump: usize, max_size: usize) -> Result<Cow<'a, [u8]>, BspError> {
         let data = *self.data.get(lump).ok_or(BspError::BadIndex { lump })?;
-        if !data.starts_with(LZMA_ID) {
+        let packed = data.starts_with(LZMA_ID);
+        let size = if packed {
+            u32_at(data, 4).ok_or(BspError::Lzma { lump })? as usize
+        } else {
+            data.len()
+        };
+        if size > max_size {
+            return Err(BspError::TooMany { lump });
+        }
+        if !packed {
             return Ok(Cow::Borrowed(data));
         }
         decompress(data)
@@ -119,12 +148,10 @@ fn slice_of(bytes: &[u8], entry: usize) -> Option<&[u8]> {
     bytes.get(offset..offset.checked_add(length)?)
 }
 
-/// Unpacks Source's LZMA wrapper around a lump.
+/// Unpacks Source's LZMA wrapper around a lump. The result is never longer than
+/// the size it claims.
 fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     let actual_size = u32_at(data, 4)?;
-    if actual_size > MAX_LUMP_SIZE {
-        return None;
-    }
     let packed_size = u32_at(data, 8)? as usize;
     let properties = data.get(12..LZMA_HEADER_SIZE)?;
     let stream = data.get(LZMA_HEADER_SIZE..LZMA_HEADER_SIZE.checked_add(packed_size)?)?;
@@ -224,10 +251,14 @@ mod tests {
         lzma_lump(actual_size, out.len() as u32 - 13, &rest)
     }
 
-    fn read(lump: &[u8]) -> Result<Vec<u8>, BspError> {
+    fn read_up_to(max_size: usize, lump: &[u8]) -> Result<Vec<u8>, BspError> {
         let file = file_with(lump);
         let lumps = Lumps::new(&file)?;
-        lumps.lump(0).map(Cow::into_owned)
+        lumps.lump(0, max_size).map(Cow::into_owned)
+    }
+
+    fn read(lump: &[u8]) -> Result<Vec<u8>, BspError> {
+        read_up_to(usize::MAX, lump)
     }
 
     #[test]
@@ -240,10 +271,19 @@ mod tests {
         for lump in [
             b"LZMA".to_vec(),
             lzma_lump(4, u32::MAX, &[0; 16]),
-            lzma_lump(MAX_LUMP_SIZE + 1, 11, &[0; 16]),
             packed(b"hello", 500),
         ] {
             assert!(matches!(read(&lump), Err(BspError::Lzma { lump: 0 })));
+        }
+    }
+
+    /// Nothing is wrong with these but their size.
+    #[test]
+    fn lumps_longer_than_the_limit_are_refused() {
+        for lump in [b"hello hello".to_vec(), packed(b"hello hello", 11)] {
+            assert_eq!(read_up_to(11, &lump).unwrap(), b"hello hello");
+            let result = read_up_to(10, &lump);
+            assert!(matches!(result, Err(BspError::TooMany { lump: 0 })));
         }
     }
 

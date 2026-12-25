@@ -64,25 +64,33 @@ pub(super) struct Geometry {
 
 impl Geometry {
     pub fn read(lumps: &Lumps) -> Result<Self, BspError> {
-        let planes = read_lump(lumps, LUMP_PLANES, PLANE_SIZE, |r| {
+        let planes = read_lump(lumps, LUMP_PLANES, PLANE_SIZE, MAX_PLANES, |r| {
             Ok(BspPlane {
                 normal: r.vec3(0),
                 dist: r.f32(12),
             })
         })?;
-        let texinfo_flags = read_lump(lumps, LUMP_TEXINFO, TEXINFO_SIZE, |r| Ok(r.u32(64)))?;
-        let brush_sides = read_lump(lumps, LUMP_BRUSHSIDES, BRUSHSIDE_SIZE, |r| {
-            let plane = r.u16(0);
-            if usize::from(plane) >= planes.len() {
-                return Err(bad_index(LUMP_BRUSHSIDES));
-            }
-            Ok(BspBrushSide {
-                plane: plane.into(),
-                surface_flags: surface_flags(&texinfo_flags, r.i16(2), LUMP_BRUSHSIDES)?,
-                bevel: r.i16(6) != 0,
-            })
+        let texinfo_flags = read_lump(lumps, LUMP_TEXINFO, TEXINFO_SIZE, MAX_TEXINFOS, |r| {
+            Ok(r.u32(64))
         })?;
-        let brushes = read_lump(lumps, LUMP_BRUSHES, BRUSH_SIZE, |r| {
+        let brush_sides = read_lump(
+            lumps,
+            LUMP_BRUSHSIDES,
+            BRUSHSIDE_SIZE,
+            MAX_BRUSHSIDES,
+            |r| {
+                let plane = r.u16(0);
+                if usize::from(plane) >= planes.len() {
+                    return Err(bad_index(LUMP_BRUSHSIDES));
+                }
+                Ok(BspBrushSide {
+                    plane: plane.into(),
+                    surface_flags: surface_flags(&texinfo_flags, r.i16(2), LUMP_BRUSHSIDES)?,
+                    bevel: r.i16(6) != 0,
+                })
+            },
+        )?;
+        let brushes = read_lump(lumps, LUMP_BRUSHES, BRUSH_SIZE, MAX_BRUSHES, |r| {
             Ok(BspBrush {
                 sides: range(r.u32(0), r.u32(4), brush_sides.len(), LUMP_BRUSHES)?,
                 contents: r.u32(8),
@@ -100,11 +108,6 @@ impl Geometry {
     }
 }
 
-/// The engine's limits. Records can share what they point at, so without a cap
-/// a small file could expand into any amount of output.
-const MAX_MODELS: usize = 1024;
-const MAX_DISPLACEMENTS: usize = 32_768;
-
 fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspError> {
     // Leaves used to end with a cube of ambient light.
     let leaf_size = match lumps.lump_version(LUMP_LEAFS) {
@@ -112,20 +115,28 @@ fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspEr
         _ => LEAF_SIZE,
     };
     let mut tree = BrushTree {
-        nodes: read_lump(lumps, LUMP_NODES, NODE_SIZE, |r| Ok([r.i32(4), r.i32(8)]))?,
-        leaves: read_lump(lumps, LUMP_LEAFS, leaf_size, |r| {
+        nodes: read_lump(lumps, LUMP_NODES, NODE_SIZE, MAX_NODES, |r| {
+            Ok([r.i32(4), r.i32(8)])
+        })?,
+        leaves: read_lump(lumps, LUMP_LEAFS, leaf_size, MAX_LEAFS, |r| {
             Ok((r.u16(24).into(), r.u16(26).into()))
         })?,
-        leaf_brushes: read_lump(lumps, LUMP_LEAFBRUSHES, LEAFBRUSH_SIZE, |r| {
-            let brush = r.u16(0);
-            if usize::from(brush) >= brush_count {
-                return Err(bad_index(LUMP_LEAFBRUSHES));
-            }
-            Ok(brush.into())
-        })?,
+        leaf_brushes: read_lump(
+            lumps,
+            LUMP_LEAFBRUSHES,
+            LEAFBRUSH_SIZE,
+            MAX_LEAFBRUSHES,
+            |r| {
+                let brush = r.u16(0);
+                if usize::from(brush) >= brush_count {
+                    return Err(bad_index(LUMP_LEAFBRUSHES));
+                }
+                Ok(brush.into())
+            },
+        )?,
         visited: Vec::new(),
     };
-    read_capped_lump(lumps, LUMP_MODELS, MODEL_SIZE, MAX_MODELS, |r| {
+    read_lump(lumps, LUMP_MODELS, MODEL_SIZE, MAX_MODELS, |r| {
         Ok(BspModel {
             mins: r.vec3(0),
             maxs: r.vec3(12),
@@ -205,19 +216,29 @@ fn read_displacements(
     lumps: &Lumps,
     texinfo_flags: &[u32],
 ) -> Result<Vec<BspDisplacement>, BspError> {
-    let vertexes = read_lump(lumps, LUMP_VERTEXES, VERTEX_SIZE, |r| Ok(r.vec3(0)))?;
-    let edges = read_lump(lumps, LUMP_EDGES, EDGE_SIZE, |r| Ok([r.u16(0), r.u16(2)]))?;
-    let surfedges = read_lump(lumps, LUMP_SURFEDGES, SURFEDGE_SIZE, |r| Ok(r.i32(0)))?;
-    let faces = read_lump(lumps, LUMP_FACES, FACE_SIZE, |r| {
+    let vertexes = read_lump(lumps, LUMP_VERTEXES, VERTEX_SIZE, MAX_VERTEXES, |r| {
+        Ok(r.vec3(0))
+    })?;
+    let edges = read_lump(lumps, LUMP_EDGES, EDGE_SIZE, MAX_EDGES, |r| {
+        Ok([r.u16(0), r.u16(2)])
+    })?;
+    let surfedges = read_lump(lumps, LUMP_SURFEDGES, SURFEDGE_SIZE, MAX_SURFEDGES, |r| {
+        Ok(r.i32(0))
+    })?;
+    let faces = read_lump(lumps, LUMP_FACES, FACE_SIZE, MAX_FACES, |r| {
         Ok(Face {
             first_edge: r.u32(4),
             edge_count: r.i16(8),
             texinfo: r.i16(10),
         })
     })?;
-    let offsets = read_lump(lumps, LUMP_DISP_VERTS, DISP_VERT_SIZE, |r| {
-        Ok(r.vec3(0) * r.f32(12))
-    })?;
+    let offsets = read_lump(
+        lumps,
+        LUMP_DISP_VERTS,
+        DISP_VERT_SIZE,
+        MAX_DISP_VERTS,
+        |r| Ok(r.vec3(0) * r.f32(12)),
+    )?;
 
     let corner = |surfedge: i32| {
         let edge = edges
@@ -231,45 +252,38 @@ fn read_displacements(
             .ok_or(bad_index(LUMP_EDGES))
     };
 
-    read_capped_lump(
-        lumps,
-        LUMP_DISPINFO,
-        DISPINFO_SIZE,
-        MAX_DISPLACEMENTS,
-        |r| {
-            let power = r.u32(20);
-            if !DISP_POWERS.contains(&power) {
-                return Err(bad_index(LUMP_DISPINFO));
-            }
-            let per_side = (1 << power) + 1;
-            let offsets =
-                &offsets[range(r.u32(12), per_side * per_side, offsets.len(), LUMP_DISPINFO)?];
+    read_lump(lumps, LUMP_DISPINFO, DISPINFO_SIZE, MAX_DISPINFOS, |r| {
+        let power = r.u32(20);
+        if !DISP_POWERS.contains(&power) {
+            return Err(bad_index(LUMP_DISPINFO));
+        }
+        let per_side = (1 << power) + 1;
+        let offsets =
+            &offsets[range(r.u32(12), per_side * per_side, offsets.len(), LUMP_DISPINFO)?];
 
-            let face = faces
-                .get(usize::from(r.u16(36)))
-                .ok_or(bad_index(LUMP_DISPINFO))?;
-            // Only four-sided faces can carry a displacement.
-            if face.edge_count != 4 {
-                return Err(bad_index(LUMP_FACES));
-            }
-            let mut corners = [Vec3::ZERO; 4];
-            let face_edges = range(face.first_edge, 4, surfedges.len(), LUMP_FACES)?;
-            for (slot, &surfedge) in corners.iter_mut().zip(&surfedges[face_edges]) {
-                *slot = corner(surfedge)?;
-            }
-            start_at_nearest(&mut corners, r.vec3(0));
+        let face = faces
+            .get(usize::from(r.u16(36)))
+            .ok_or(bad_index(LUMP_DISPINFO))?;
+        // Only four-sided faces can carry a displacement.
+        if face.edge_count != 4 {
+            return Err(bad_index(LUMP_FACES));
+        }
+        let mut corners = [Vec3::ZERO; 4];
+        let face_edges = range(face.first_edge, 4, surfedges.len(), LUMP_FACES)?;
+        for (slot, &surfedge) in corners.iter_mut().zip(&surfedges[face_edges]) {
+            *slot = corner(surfedge)?;
+        }
+        start_at_nearest(&mut corners, r.vec3(0));
 
-            let flags = r.u32(24);
-            Ok(BspDisplacement {
-                power,
-                contents: r.u32(32),
-                surface_flags: surface_flags(texinfo_flags, face.texinfo, LUMP_FACES)?,
-                no_hull_collision: flags & DISP_HAS_FLAGS != 0
-                    && flags & DISP_NO_HULL_COLLISION != 0,
-                verts: displaced_grid(&corners, per_side as usize, offsets),
-            })
-        },
-    )
+        let flags = r.u32(24);
+        Ok(BspDisplacement {
+            power,
+            contents: r.u32(32),
+            surface_flags: surface_flags(texinfo_flags, face.texinfo, LUMP_FACES)?,
+            no_hull_collision: flags & DISP_HAS_FLAGS != 0 && flags & DISP_NO_HULL_COLLISION != 0,
+            verts: displaced_grid(&corners, per_side as usize, offsets),
+        })
+    })
 }
 
 /// Rotates `corners` so the one nearest `start` comes first.
@@ -322,28 +336,16 @@ fn bad_index(lump: usize) -> BspError {
     BspError::BadIndex { lump }
 }
 
+/// Reads every record of a lump. Fails if there are more than `max`.
 fn read_lump<T>(
-    lumps: &Lumps,
-    lump: usize,
-    record_size: usize,
-    read: impl FnMut(Record) -> Result<T, BspError>,
-) -> Result<Vec<T>, BspError> {
-    read_capped_lump(lumps, lump, record_size, usize::MAX, read)
-}
-
-/// Like [`read_lump`], but fails if there are more than `max` records.
-fn read_capped_lump<T>(
     lumps: &Lumps,
     lump: usize,
     record_size: usize,
     max: usize,
     read: impl FnMut(Record) -> Result<T, BspError>,
 ) -> Result<Vec<T>, BspError> {
-    let data = lumps.lump(lump)?;
+    let data = lumps.lump(lump, max * record_size)?;
     let records = records(&data, record_size, lump)?;
-    if data.len() / record_size > max {
-        return Err(BspError::TooMany { lump });
-    }
     records.map(read).collect()
 }
 
@@ -773,6 +775,61 @@ mod tests {
         }
         replace(&mut b, LUMP_LEAFS, 1, &leaves);
         assert_eq!(Bsp::parse(&b).unwrap().models[0].brushes, [0, 1, 2]);
+    }
+
+    /// Models and displacements have tests of their own below.
+    #[test]
+    fn every_lump_is_capped() {
+        let map = MapBuilder::new()
+            .solid_box(Vec3::ZERO, Vec3::ONE)
+            .displacement(QUAD, 2, &[0.0; 25])
+            .build();
+        for (capped, size, max) in [
+            (LUMP_ENTITIES, 1, 32 << 20),
+            (LUMP_PLANES, PLANE_SIZE, 65_536),
+            (LUMP_VERTEXES, VERTEX_SIZE, 65_536),
+            (LUMP_NODES, NODE_SIZE, 65_536),
+            (LUMP_TEXINFO, TEXINFO_SIZE, 32_768),
+            (LUMP_FACES, FACE_SIZE, 65_536),
+            (LUMP_LEAFS, LEAF_SIZE, 65_536),
+            (LUMP_EDGES, EDGE_SIZE, 256_000),
+            (LUMP_SURFEDGES, SURFEDGE_SIZE, 512_000),
+            (LUMP_LEAFBRUSHES, LEAFBRUSH_SIZE, 65_536),
+            (LUMP_BRUSHES, BRUSH_SIZE, 32_768),
+            (LUMP_BRUSHSIDES, BRUSHSIDE_SIZE, 655_360),
+            (LUMP_DISP_VERTS, DISP_VERT_SIZE, 9_469_952),
+        ] {
+            let assert_too_many = |file: &[u8]| match Bsp::parse(file) {
+                Err(BspError::TooMany { lump }) => assert_eq!(lump, capped),
+                Err(error) => panic!("lump {capped}: {error}"),
+                Ok(_) => panic!("lump {capped}: accepted"),
+            };
+            let mut b = map.clone();
+            // Refused for the size it claims, before it is unpacked.
+            let mut claim = LZMA_ID.to_vec();
+            claim.extend(((size * max + 1) as u32).to_le_bytes());
+            replace(&mut b, capped, 1, &claim);
+            assert_too_many(&b);
+
+            // This one would need hundreds of megabytes.
+            if capped == LUMP_DISP_VERTS {
+                continue;
+            }
+            // As many as are allowed, then one more.
+            let start = lump_start(&map, capped);
+            let length = u32_at(&map, entry(capped) + 4).unwrap() as usize;
+            let mut data = map[start..start + length].to_vec();
+            for (count, allowed) in [(max, true), (max + 1, false)] {
+                data.resize(count * size, 0);
+                let mut b = map.clone();
+                replace(&mut b, capped, 1, &data);
+                if allowed {
+                    assert!(Bsp::parse(&b).is_ok(), "lump {capped}");
+                } else {
+                    assert_too_many(&b);
+                }
+            }
+        }
     }
 
     #[test]
