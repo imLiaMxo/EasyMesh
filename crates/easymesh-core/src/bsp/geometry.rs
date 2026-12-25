@@ -1,0 +1,694 @@
+//! Brushes, brush models and displacements.
+
+use std::ops::Range;
+
+use glam::Vec3;
+
+use super::lumps::*;
+use super::BspError;
+
+/// The points `p` with `normal · p == dist`.
+#[derive(Debug, Clone)]
+pub struct BspPlane {
+    pub normal: Vec3,
+    pub dist: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BspBrushSide {
+    /// Index into `Bsp::planes`; the normal points out of the brush.
+    pub plane: u32,
+    pub surface_flags: u32,
+    /// Added by the map compiler for box collision, not part of the shape.
+    pub bevel: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BspBrush {
+    /// Range of `Bsp::brush_sides`.
+    pub sides: Range<usize>,
+    pub contents: u32,
+}
+
+/// The world (model 0) or the brushes of one brush entity.
+#[derive(Debug, Clone)]
+pub struct BspModel {
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub origin: Vec3,
+    /// Indices into `Bsp::brushes`, ascending and without duplicates.
+    pub brushes: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BspDisplacement {
+    /// The surface is a grid of `2^power` by `2^power` cells.
+    pub power: u32,
+    pub contents: u32,
+    pub surface_flags: u32,
+    pub no_hull_collision: bool,
+    /// `(2^power + 1)^2` world positions. Numbering the base face's corners
+    /// from the start corner, rows advance from corner 0 to corner 1 and the
+    /// vertices of a row run from the 0-1 edge to the 3-2 edge.
+    pub verts: Vec<Vec3>,
+}
+
+/// Everything this module reads from a map.
+pub(super) struct Geometry {
+    pub planes: Vec<BspPlane>,
+    pub brush_sides: Vec<BspBrushSide>,
+    pub brushes: Vec<BspBrush>,
+    pub models: Vec<BspModel>,
+    pub displacements: Vec<BspDisplacement>,
+}
+
+impl Geometry {
+    pub fn read(lumps: &Lumps) -> Result<Self, BspError> {
+        let planes = read_lump(lumps, LUMP_PLANES, PLANE_SIZE, |r| {
+            Ok(BspPlane {
+                normal: r.vec3(0),
+                dist: r.f32(12),
+            })
+        })?;
+        let texinfo_flags = read_lump(lumps, LUMP_TEXINFO, TEXINFO_SIZE, |r| Ok(r.u32(64)))?;
+        let brush_sides = read_lump(lumps, LUMP_BRUSHSIDES, BRUSHSIDE_SIZE, |r| {
+            let plane = r.u16(0);
+            if usize::from(plane) >= planes.len() {
+                return Err(bad_index(LUMP_BRUSHSIDES));
+            }
+            Ok(BspBrushSide {
+                plane: plane.into(),
+                surface_flags: surface_flags(&texinfo_flags, r.i16(2), LUMP_BRUSHSIDES)?,
+                bevel: r.i16(6) != 0,
+            })
+        })?;
+        let brushes = read_lump(lumps, LUMP_BRUSHES, BRUSH_SIZE, |r| {
+            Ok(BspBrush {
+                sides: range(r.u32(0), r.u32(4), brush_sides.len(), LUMP_BRUSHES)?,
+                contents: r.u32(8),
+            })
+        })?;
+        let models = read_models(lumps, brushes.len())?;
+        let displacements = read_displacements(lumps, &texinfo_flags)?;
+        Ok(Geometry {
+            planes,
+            brush_sides,
+            brushes,
+            models,
+            displacements,
+        })
+    }
+}
+
+fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspError> {
+    // Leaves used to end with a cube of ambient light.
+    let leaf_size = match lumps.lump_version(LUMP_LEAFS) {
+        0 => LEAF_SIZE_WITH_AMBIENT,
+        _ => LEAF_SIZE,
+    };
+    let mut tree = BrushTree {
+        nodes: read_lump(lumps, LUMP_NODES, NODE_SIZE, |r| Ok([r.i32(4), r.i32(8)]))?,
+        leaves: read_lump(lumps, LUMP_LEAFS, leaf_size, |r| {
+            Ok((r.u16(24).into(), r.u16(26).into()))
+        })?,
+        leaf_brushes: read_lump(lumps, LUMP_LEAFBRUSHES, LEAFBRUSH_SIZE, |r| {
+            let brush = r.u16(0);
+            if usize::from(brush) >= brush_count {
+                return Err(bad_index(LUMP_LEAFBRUSHES));
+            }
+            Ok(brush.into())
+        })?,
+        visited: Vec::new(),
+    };
+    read_lump(lumps, LUMP_MODELS, MODEL_SIZE, |r| {
+        Ok(BspModel {
+            mins: r.vec3(0),
+            maxs: r.vec3(12),
+            origin: r.vec3(24),
+            brushes: tree.brushes_under(r.i32(36))?,
+        })
+    })
+}
+
+/// The node tree that sorts a map's brushes into leaves.
+struct BrushTree {
+    /// Two children each. A negative child `c` is leaf `-(c + 1)`.
+    nodes: Vec<[i32; 2]>,
+    /// First entry and entry count in `leaf_brushes`.
+    leaves: Vec<(u32, u32)>,
+    leaf_brushes: Vec<u32>,
+    /// Nodes reached in the current walk. No two parents share a node, so
+    /// reaching one twice means the tree is corrupt.
+    visited: Vec<bool>,
+}
+
+impl BrushTree {
+    /// Every brush in the leaves below `head`, ascending.
+    fn brushes_under(&mut self, head: i32) -> Result<Vec<u32>, BspError> {
+        self.visited.clear();
+        self.visited.resize(self.nodes.len(), false);
+
+        let mut found = Vec::new();
+        // Each entry keeps the lump that named it, for error reports.
+        let mut pending = vec![(head, LUMP_MODELS)];
+        while let Some((child, named_by)) = pending.pop() {
+            if let Ok(node) = usize::try_from(child) {
+                let children = *self.nodes.get(node).ok_or(bad_index(named_by))?;
+                if std::mem::replace(&mut self.visited[node], true) {
+                    return Err(bad_index(named_by));
+                }
+                pending.extend(children.map(|c| (c, LUMP_NODES)));
+            } else {
+                // `!c` is `-(c + 1)` without the overflow.
+                let leaf = !child as usize;
+                let &(first, count) = self.leaves.get(leaf).ok_or(bad_index(named_by))?;
+                let entries = range(first, count, self.leaf_brushes.len(), LUMP_LEAFS)?;
+                found.extend_from_slice(&self.leaf_brushes[entries]);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Ok(found)
+    }
+}
+
+/// Lowest and highest grid power the map compiler produces.
+const DISP_POWERS: std::ops::RangeInclusive<u32> = 2..=4;
+/// Set when the "minimum tessellation" field holds collision flags instead.
+const DISP_HAS_FLAGS: u32 = 0x8000_0000;
+const DISP_NO_HULL_COLLISION: u32 = 0x4;
+
+struct Face {
+    first_edge: u32,
+    edge_count: i16,
+    texinfo: i16,
+}
+
+fn read_displacements(
+    lumps: &Lumps,
+    texinfo_flags: &[u32],
+) -> Result<Vec<BspDisplacement>, BspError> {
+    let vertexes = read_lump(lumps, LUMP_VERTEXES, VERTEX_SIZE, |r| Ok(r.vec3(0)))?;
+    let edges = read_lump(lumps, LUMP_EDGES, EDGE_SIZE, |r| Ok([r.u16(0), r.u16(2)]))?;
+    let surfedges = read_lump(lumps, LUMP_SURFEDGES, SURFEDGE_SIZE, |r| Ok(r.i32(0)))?;
+    let faces = read_lump(lumps, LUMP_FACES, FACE_SIZE, |r| {
+        Ok(Face {
+            first_edge: r.u32(4),
+            edge_count: r.i16(8),
+            texinfo: r.i16(10),
+        })
+    })?;
+    let offsets = read_lump(lumps, LUMP_DISP_VERTS, DISP_VERT_SIZE, |r| {
+        Ok(r.vec3(0) * r.f32(12))
+    })?;
+
+    let corner = |surfedge: i32| {
+        let edge = edges
+            .get(surfedge.unsigned_abs() as usize)
+            .ok_or(bad_index(LUMP_SURFEDGES))?;
+        // A negative entry walks the edge backwards.
+        let vertex = edge[usize::from(surfedge < 0)];
+        vertexes
+            .get(usize::from(vertex))
+            .copied()
+            .ok_or(bad_index(LUMP_EDGES))
+    };
+
+    read_lump(lumps, LUMP_DISPINFO, DISPINFO_SIZE, |r| {
+        let power = r.u32(20);
+        if !DISP_POWERS.contains(&power) {
+            return Err(bad_index(LUMP_DISPINFO));
+        }
+        let per_side = (1 << power) + 1;
+        let offsets =
+            &offsets[range(r.u32(12), per_side * per_side, offsets.len(), LUMP_DISPINFO)?];
+
+        let face = faces
+            .get(usize::from(r.u16(36)))
+            .ok_or(bad_index(LUMP_DISPINFO))?;
+        // Only four-sided faces can carry a displacement.
+        if face.edge_count != 4 {
+            return Err(bad_index(LUMP_FACES));
+        }
+        let mut corners = [Vec3::ZERO; 4];
+        let face_edges = range(face.first_edge, 4, surfedges.len(), LUMP_FACES)?;
+        for (slot, &surfedge) in corners.iter_mut().zip(&surfedges[face_edges]) {
+            *slot = corner(surfedge)?;
+        }
+        start_at_nearest(&mut corners, r.vec3(0));
+
+        let flags = r.u32(24);
+        Ok(BspDisplacement {
+            power,
+            contents: r.u32(32),
+            surface_flags: surface_flags(texinfo_flags, face.texinfo, LUMP_FACES)?,
+            no_hull_collision: flags & DISP_HAS_FLAGS != 0 && flags & DISP_NO_HULL_COLLISION != 0,
+            verts: displaced_grid(&corners, per_side as usize, offsets),
+        })
+    })
+}
+
+/// Rotates `corners` so the one nearest `start` comes first.
+fn start_at_nearest(corners: &mut [Vec3; 4], start: Vec3) {
+    let mut nearest = 0;
+    for i in 1..corners.len() {
+        if corners[i].distance_squared(start) < corners[nearest].distance_squared(start) {
+            nearest = i;
+        }
+    }
+    corners.rotate_left(nearest);
+}
+
+/// Spreads a grid over the quad and moves each vertex by its offset. The order
+/// of operations matches the engine's, so the rounding does too.
+fn displaced_grid(corners: &[Vec3; 4], per_side: usize, offsets: &[Vec3]) -> Vec<Vec3> {
+    let step = 1.0 / (per_side - 1) as f32;
+    let left_step = (corners[1] - corners[0]) * step;
+    let right_step = (corners[2] - corners[3]) * step;
+    offsets
+        .iter()
+        .enumerate()
+        .map(|(i, &offset)| {
+            let (row, column) = ((i / per_side) as f32, (i % per_side) as f32);
+            let left = left_step * row + corners[0];
+            let right = right_step * row + corners[3];
+            left + (right - left) * step * column + offset
+        })
+        .collect()
+}
+
+/// The flags of texinfo `index`; a negative index means the surface has none.
+fn surface_flags(texinfo_flags: &[u32], index: i16, lump: usize) -> Result<u32, BspError> {
+    match usize::try_from(index) {
+        Ok(index) => texinfo_flags.get(index).copied().ok_or(bad_index(lump)),
+        Err(_) => Ok(0),
+    }
+}
+
+/// `first..first + count`, if that lies within `len` items.
+fn range(first: u32, count: u32, len: usize, lump: usize) -> Result<Range<usize>, BspError> {
+    first
+        .checked_add(count)
+        .filter(|&end| end as usize <= len)
+        .map(|end| first as usize..end as usize)
+        .ok_or(bad_index(lump))
+}
+
+fn bad_index(lump: usize) -> BspError {
+    BspError::BadIndex { lump }
+}
+
+fn read_lump<T>(
+    lumps: &Lumps,
+    lump: usize,
+    record_size: usize,
+    read: impl FnMut(Record) -> Result<T, BspError>,
+) -> Result<Vec<T>, BspError> {
+    let data = lumps.lump(lump)?;
+    let records = records(&data, record_size, lump)?;
+    records.map(read).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{vec3, Vec3};
+
+    use super::*;
+    use crate::bsp::{Bsp, BspError, MapBuilder};
+    use crate::collision::{CONTENTS_GRATE, CONTENTS_SOLID, SURF_SKY, SURF_SKY2D};
+
+    const QUAD: [Vec3; 4] = [
+        vec3(0., 0., 0.),
+        vec3(0., 128., 0.),
+        vec3(128., 128., 0.),
+        vec3(128., 0., 0.),
+    ];
+
+    /// `QUAD` as a power 2 displacement with one raised vertex.
+    fn raised(vertex: usize) -> Vec<u8> {
+        let mut heights = [0.0; 25];
+        heights[vertex] = 40.0;
+        MapBuilder::new().displacement(QUAD, 2, &heights).build()
+    }
+
+    fn entry(lump: usize) -> usize {
+        8 + lump * 16
+    }
+
+    fn lump_start(file: &[u8], lump: usize) -> usize {
+        u32_at(file, entry(lump)).unwrap() as usize
+    }
+
+    /// Overwrites part of a lump in place.
+    fn patch(file: &mut [u8], lump: usize, at: usize, bytes: &[u8]) {
+        let start = lump_start(file, lump) + at;
+        file[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Points a lump's directory entry at new contents.
+    fn replace(file: &mut Vec<u8>, lump: usize, version: u32, data: &[u8]) {
+        let fields = [file.len() as u32, data.len() as u32, version, 0];
+        for (i, field) in fields.iter().enumerate() {
+            let at = entry(lump) + i * 4;
+            file[at..at + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        file.extend_from_slice(data);
+    }
+
+    fn assert_bad_index(file: &[u8], expected: usize) {
+        match Bsp::parse(file) {
+            Err(BspError::BadIndex { lump }) => assert_eq!(lump, expected),
+            other => panic!("expected a bad index in lump {expected}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn box_becomes_six_sided_brush_in_model_zero() {
+        let b = MapBuilder::new()
+            .solid_box(vec3(-64., -64., -16.), vec3(64., 64., 0.))
+            .build();
+        let bsp = Bsp::parse(&b).unwrap();
+        assert_eq!(bsp.brushes.len(), 1);
+        assert_eq!(bsp.brushes[0].sides.len(), 6);
+        assert_eq!(bsp.brushes[0].contents, CONTENTS_SOLID);
+        assert_eq!(bsp.models[0].brushes, vec![0]);
+        assert_eq!(bsp.models[0].mins, vec3(-64., -64., -16.));
+        assert_eq!(bsp.models[0].maxs, vec3(64., 64., 0.));
+        let sides = &bsp.brush_sides[bsp.brushes[0].sides.clone()];
+        assert!(sides.iter().all(|s| !s.bevel));
+        let top = sides
+            .iter()
+            .map(|s| &bsp.planes[s.plane as usize])
+            .find(|p| p.normal.z > 0.9)
+            .unwrap();
+        assert_eq!(top.dist, 0.0);
+    }
+
+    #[test]
+    fn brush_keeps_its_planes_and_bounds() {
+        let slope = vec3(0.6, 0., 0.8);
+        let planes = [
+            (slope, 0.0),
+            (Vec3::NEG_Z, 48.0),
+            (Vec3::NEG_X, 0.0),
+            (Vec3::Y, 8.0),
+            (Vec3::NEG_Y, 8.0),
+        ];
+        let bsp = Bsp::parse(&MapBuilder::new().brush(&planes, CONTENTS_GRATE).build()).unwrap();
+        assert_eq!(bsp.brushes[0].contents, CONTENTS_GRATE);
+        let read: Vec<_> = bsp.brush_sides[bsp.brushes[0].sides.clone()]
+            .iter()
+            .map(|s| &bsp.planes[s.plane as usize])
+            .map(|p| (p.normal, p.dist))
+            .collect();
+        assert_eq!(read, planes);
+        let model = &bsp.models[0];
+        assert!(model.mins.abs_diff_eq(vec3(0., -8., -48.), 1e-3));
+        assert!(model.maxs.abs_diff_eq(vec3(64., 8., 0.), 1e-3));
+    }
+
+    #[test]
+    fn brush_entity_gets_its_own_model() {
+        let (mins, maxs) = (vec3(100., 0., 0.), vec3(108., 64., 96.));
+        let b = MapBuilder::new()
+            .solid_box(vec3(-64., -64., -16.), vec3(64., 64., 0.))
+            .brush_entity(
+                &[("classname", "func_door")],
+                &[(mins, maxs, CONTENTS_SOLID)],
+            )
+            .build();
+        let bsp = Bsp::parse(&b).unwrap();
+        assert_eq!(bsp.models.len(), 2);
+        assert_eq!(bsp.models[0].brushes, [0]);
+        assert_eq!(bsp.models[1].brushes, [1]);
+        assert_eq!((bsp.models[1].mins, bsp.models[1].maxs), (mins, maxs));
+        assert_eq!(bsp.models[1].origin, Vec3::ZERO);
+        let door = bsp.entities.iter().find(|e| e.classname() == "func_door");
+        assert_eq!(door.unwrap().brush_model(), Some(1));
+    }
+
+    #[test]
+    fn surface_flags_reach_the_sides() {
+        let (mins, maxs) = (Vec3::ZERO, vec3(8., 8., 8.));
+        let b = MapBuilder::new()
+            .solid_box(mins, maxs)
+            .box_with(mins, maxs, CONTENTS_SOLID, SURF_SKY)
+            .build();
+        let bsp = Bsp::parse(&b).unwrap();
+        let flags = |brush: usize| {
+            bsp.brush_sides[bsp.brushes[brush].sides.clone()]
+                .iter()
+                .map(|s| s.surface_flags)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(0), [0; 6]);
+        assert_eq!(flags(1), [SURF_SKY; 6]);
+    }
+
+    #[test]
+    fn side_without_texinfo_has_no_flags_and_bevels_are_marked() {
+        let mut b = MapBuilder::new()
+            .box_with(Vec3::ZERO, Vec3::ONE, CONTENTS_SOLID, SURF_SKY)
+            .build();
+        patch(&mut b, LUMP_BRUSHSIDES, 2, &(-1_i16).to_le_bytes());
+        patch(&mut b, LUMP_BRUSHSIDES, 6, &1_i16.to_le_bytes());
+        let bsp = Bsp::parse(&b).unwrap();
+        assert_eq!(bsp.brush_sides[0].surface_flags, 0);
+        assert!(bsp.brush_sides[0].bevel);
+        assert_eq!(bsp.brush_sides[1].surface_flags, SURF_SKY);
+        assert!(!bsp.brush_sides[1].bevel);
+    }
+
+    #[test]
+    fn flat_displacement_has_expected_grid() {
+        let b = MapBuilder::new().displacement(QUAD, 2, &[0.0; 25]).build();
+        let d = &Bsp::parse(&b).unwrap().displacements[0];
+        assert_eq!(d.power, 2);
+        assert_eq!(d.contents, CONTENTS_SOLID);
+        assert!(!d.no_hull_collision);
+        assert_eq!(d.verts.len(), 25);
+        assert!(d
+            .verts
+            .iter()
+            .all(|v| v.z == 0.0 && (v.x / 32.0).fract() == 0.0 && (v.y / 32.0).fract() == 0.0));
+        // Rows advance from corner 0 to corner 1, columns towards corner 3.
+        assert_eq!(d.verts[0], QUAD[0]);
+        assert_eq!(d.verts[4], QUAD[3]);
+        assert_eq!(d.verts[20], QUAD[1]);
+        assert_eq!(d.verts[24], QUAD[2]);
+    }
+
+    #[test]
+    fn raised_displacement_vertex() {
+        let d = &Bsp::parse(&raised(12)).unwrap().displacements[0];
+        assert_eq!(d.verts[12], vec3(64., 64., 40.));
+        assert_eq!(d.verts.iter().filter(|v| v.z != 0.0).count(), 1);
+    }
+
+    #[test]
+    fn off_centre_raised_vertex_is_on_its_row_and_column() {
+        // Row 1 of 4 towards (0,128), column 3 of 4 towards (128,0).
+        let d = &Bsp::parse(&raised(8)).unwrap().displacements[0];
+        assert_eq!(d.verts[8], vec3(96., 32., 40.));
+    }
+
+    #[test]
+    fn displacement_starts_at_the_corner_nearest_its_start_position() {
+        // The same face, listed from its third corner.
+        let mut b = raised(8);
+        let edges: Vec<u8> = [3_i32, 4, 1, 2]
+            .iter()
+            .flat_map(|e| e.to_le_bytes())
+            .collect();
+        replace(&mut b, LUMP_SURFEDGES, 0, &edges);
+        let d = &Bsp::parse(&b).unwrap().displacements[0];
+        assert_eq!(d.verts[8], vec3(96., 32., 40.));
+    }
+
+    #[test]
+    fn negative_surfedges_run_backwards() {
+        // The same corners in the opposite order, which swaps rows and columns.
+        let mut b = raised(8);
+        let edges: Vec<u8> = [-4_i32, -3, -2, -1]
+            .iter()
+            .flat_map(|e| e.to_le_bytes())
+            .collect();
+        replace(&mut b, LUMP_SURFEDGES, 0, &edges);
+        let d = &Bsp::parse(&b).unwrap().displacements[0];
+        assert_eq!(d.verts[8], vec3(32., 96., 40.));
+    }
+
+    #[test]
+    fn displacement_surface_flags_come_from_its_face() {
+        let mut b = raised(0);
+        patch(&mut b, LUMP_TEXINFO, 64, &SURF_SKY2D.to_le_bytes());
+        let d = &Bsp::parse(&b).unwrap().displacements[0];
+        assert_eq!(d.surface_flags, SURF_SKY2D);
+    }
+
+    #[test]
+    fn no_hull_collision_needs_the_marker_bit() {
+        for (min_tess, expected) in [
+            (0x8000_0004_u32, true),
+            (0x8000_000e, true),
+            (0x8000_000a, false),
+            // An old map: a real tessellation level, not flags.
+            (4, false),
+        ] {
+            let mut b = raised(0);
+            patch(&mut b, LUMP_DISPINFO, 24, &min_tess.to_le_bytes());
+            let d = &Bsp::parse(&b).unwrap().displacements[0];
+            assert_eq!(d.no_hull_collision, expected, "{min_tess:#x}");
+        }
+    }
+
+    #[test]
+    fn several_displacements_use_their_own_faces_and_vertices() {
+        let moved = QUAD.map(|c| c + vec3(512., 0., 64.));
+        let b = MapBuilder::new()
+            .displacement(QUAD, 2, &[1.0; 25])
+            .displacement(moved, 3, &[2.0; 81])
+            .build();
+        let bsp = Bsp::parse(&b).unwrap();
+        assert_eq!(bsp.displacements[0].verts[24], vec3(128., 128., 1.));
+        assert_eq!(bsp.displacements[1].verts.len(), 81);
+        assert_eq!(bsp.displacements[1].verts[80], vec3(640., 128., 66.));
+    }
+
+    #[test]
+    fn out_of_range_plane_index_is_bad_index() {
+        let mut b = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE).build();
+        patch(&mut b, LUMP_BRUSHSIDES, 0, &u16::MAX.to_le_bytes());
+        assert_bad_index(&b, LUMP_BRUSHSIDES);
+    }
+
+    #[test]
+    fn every_other_index_is_checked() {
+        let far = 0x7fff_u16.to_le_bytes();
+        let far_edge = 0x7fff_ffff_u32.to_le_bytes();
+        let lowest = i32::MIN.to_le_bytes();
+        let minus_one = (-1_i32).to_le_bytes();
+        let cases: &[(usize, usize, &[u8])] = &[
+            (LUMP_BRUSHSIDES, 2, &far),
+            (LUMP_BRUSHES, 0, &far_edge),
+            (LUMP_BRUSHES, 0, &minus_one),
+            (LUMP_BRUSHES, 4, &minus_one),
+            (LUMP_LEAFBRUSHES, 0, &far),
+            (LUMP_LEAFS, 24, &far),
+            (LUMP_LEAFS, 26, &far),
+            (LUMP_MODELS, 36, &far_edge),
+            (LUMP_MODELS, 36, &lowest),
+            (LUMP_DISPINFO, 12, &minus_one),
+            (LUMP_DISPINFO, 20, &minus_one),
+            (LUMP_DISPINFO, 20, &[0; 4]),
+            (LUMP_DISPINFO, 36, &far),
+            (LUMP_FACES, 4, &minus_one),
+            (LUMP_FACES, 8, &[5, 0]),
+            (LUMP_FACES, 10, &far),
+            (LUMP_SURFEDGES, 0, &far_edge),
+            (LUMP_SURFEDGES, 0, &lowest),
+            (LUMP_EDGES, 4, &far),
+        ];
+        let map = MapBuilder::new()
+            .solid_box(Vec3::ZERO, Vec3::ONE)
+            .displacement(QUAD, 2, &[0.0; 25])
+            .build();
+        for &(lump, at, bytes) in cases {
+            let mut b = map.clone();
+            patch(&mut b, lump, at, bytes);
+            assert_bad_index(&b, lump);
+        }
+    }
+
+    #[test]
+    fn partial_records_are_a_bad_lump_size() {
+        let map = MapBuilder::new()
+            .solid_box(Vec3::ZERO, Vec3::ONE)
+            .displacement(QUAD, 2, &[0.0; 25])
+            .build();
+        for expected in [
+            LUMP_PLANES,
+            LUMP_VERTEXES,
+            LUMP_NODES,
+            LUMP_TEXINFO,
+            LUMP_FACES,
+            LUMP_LEAFS,
+            LUMP_EDGES,
+            LUMP_SURFEDGES,
+            LUMP_MODELS,
+            LUMP_LEAFBRUSHES,
+            LUMP_BRUSHES,
+            LUMP_BRUSHSIDES,
+            LUMP_DISPINFO,
+            LUMP_DISP_VERTS,
+        ] {
+            let mut b = map.clone();
+            replace(&mut b, expected, 1, &[0; 1]);
+            match Bsp::parse(&b) {
+                Err(BspError::BadLumpSize { lump }) => assert_eq!(lump, expected),
+                other => panic!("lump {expected}: {other:?}"),
+            }
+        }
+    }
+
+    /// A map with three world brushes under a real node tree.
+    fn tree_map(children: &[[i32; 2]]) -> Vec<u8> {
+        let mut b = MapBuilder::new()
+            .solid_box(Vec3::ZERO, Vec3::ONE)
+            .solid_box(Vec3::ZERO, Vec3::ONE)
+            .solid_box(Vec3::ZERO, Vec3::ONE)
+            .build();
+        let mut nodes = Vec::new();
+        for pair in children {
+            let mut node = [0; 32];
+            node[4..8].copy_from_slice(&pair[0].to_le_bytes());
+            node[8..12].copy_from_slice(&pair[1].to_le_bytes());
+            nodes.extend_from_slice(&node);
+        }
+        replace(&mut b, LUMP_NODES, 0, &nodes);
+        let leaf_brushes: Vec<u8> = [2_u16, 1, 1, 0]
+            .iter()
+            .flat_map(|b| b.to_le_bytes())
+            .collect();
+        replace(&mut b, LUMP_LEAFBRUSHES, 0, &leaf_brushes);
+        replace(&mut b, LUMP_LEAFS, 1, &leaves(32));
+        patch(&mut b, LUMP_MODELS, 36, &0_i32.to_le_bytes());
+        b
+    }
+
+    /// Leaves holding brushes {}, {2, 1} and {1, 0} in records of `size` bytes.
+    fn leaves(size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (first, count) in [(0_u16, 0_u16), (0, 2), (2, 2)] {
+            let mut leaf = vec![0; size];
+            leaf[24..26].copy_from_slice(&first.to_le_bytes());
+            leaf[26..28].copy_from_slice(&count.to_le_bytes());
+            out.extend(leaf);
+        }
+        out
+    }
+
+    #[test]
+    fn model_brushes_come_from_every_leaf_under_its_node() {
+        // Leaf 0 may appear any number of times.
+        let bsp = Bsp::parse(&tree_map(&[[1, -1], [-1, 2], [-2, -3]])).unwrap();
+        assert_eq!(bsp.models[0].brushes, [0, 1, 2]);
+        let bsp = Bsp::parse(&tree_map(&[[-1, -3]])).unwrap();
+        assert_eq!(bsp.models[0].brushes, [0, 1]);
+    }
+
+    #[test]
+    fn leaves_with_ambient_light_are_longer() {
+        let mut b = tree_map(&[[-2, -3]]);
+        replace(&mut b, LUMP_LEAFS, 0, &leaves(56));
+        assert_eq!(Bsp::parse(&b).unwrap().models[0].brushes, [0, 1, 2]);
+    }
+
+    #[test]
+    fn broken_node_trees_are_bad_indices() {
+        for children in [[0, -1], [1, -1], [-1, -4], [i32::MIN, -1]] {
+            assert_bad_index(&tree_map(&[children]), LUMP_NODES);
+        }
+        assert_bad_index(&tree_map(&[[1, -1], [0, -1]]), LUMP_NODES);
+    }
+}

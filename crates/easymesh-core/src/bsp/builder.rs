@@ -2,13 +2,11 @@
 
 use glam::Vec3;
 
-use super::lumps::{HEADER_LUMPS, HEADER_SIZE, IDENT, LUMP_ENTITIES, LZMA_ID};
+use super::lumps::*;
+use crate::collision::CONTENTS_SOLID;
 
 const VERSION: u32 = 20;
-const CONTENTS_SOLID: u32 = 0x1;
 
-// The geometry is stored here but not written to the file yet.
-#[allow(dead_code)]
 struct Brush {
     /// Outward normal and distance of each side.
     planes: Vec<(Vec3, f32)>,
@@ -31,9 +29,28 @@ impl Brush {
             surface_flags,
         }
     }
+
+    /// Where three sides meet, leaving out points that another side cuts off.
+    fn corners(&self) -> Vec<Vec3> {
+        let mut corners = Vec::new();
+        for (i, &(n1, d1)) in self.planes.iter().enumerate() {
+            for (j, &(n2, d2)) in self.planes.iter().enumerate().skip(i + 1) {
+                for &(n3, d3) in &self.planes[j + 1..] {
+                    let det = n1.dot(n2.cross(n3));
+                    if det.abs() < 1e-6 {
+                        continue;
+                    }
+                    let point = (n2.cross(n3) * d1 + n3.cross(n1) * d2 + n1.cross(n2) * d3) / det;
+                    if self.planes.iter().all(|(n, d)| n.dot(point) <= d + 0.01) {
+                        corners.push(point);
+                    }
+                }
+            }
+        }
+        corners
+    }
 }
 
-#[allow(dead_code)]
 struct Displacement {
     corners: [Vec3; 4],
     power: u32,
@@ -96,7 +113,16 @@ impl MapBuilder {
         self
     }
 
+    /// A solid displacement over the quad `corners`, whose first corner is the
+    /// start position.
+    ///
+    /// `heights` holds `(2^power + 1)^2` upward offsets, one row after the
+    /// other. Rows advance from corner 0 to corner 1. Within a row, vertices
+    /// run from the edge between corners 0 and 1 to the edge between corners
+    /// 3 and 2, so `heights[1]` is next to corner 0 on the way to corner 3.
     pub fn displacement(mut self, corners: [Vec3; 4], power: u32, heights: &[f32]) -> Self {
+        let per_side = (1 << power) + 1;
+        assert_eq!(heights.len(), per_side * per_side, "one height per vertex");
         self.displacements.push(Displacement {
             corners,
             power,
@@ -113,7 +139,111 @@ impl MapBuilder {
     pub fn build(self) -> Vec<u8> {
         let mut lumps = vec![Vec::new(); HEADER_LUMPS];
         lumps[LUMP_ENTITIES] = self.entity_lump();
+        let mut texinfo = TexinfoTable::default();
+        self.write_models(&mut lumps, &mut texinfo);
+        self.write_displacements(&mut lumps, &mut texinfo);
+        lumps[LUMP_TEXINFO] = texinfo.lump();
         write_file(&lumps, self.compress)
+    }
+
+    /// Every model gets one leaf that lists all of its brushes, so the map
+    /// needs no nodes.
+    fn write_models(&self, lumps: &mut [Vec<u8>], texinfo: &mut TexinfoTable) {
+        let ground: Vec<Vec3> = self.displacements.iter().flat_map(|d| d.corners).collect();
+        let world = (&self.world, ground);
+        let others = self.models.iter().map(|brushes| (brushes, Vec::new()));
+
+        let mut plane_count = 0_u16;
+        let mut side_count = 0;
+        let mut brush_count = 0_u16;
+        for (leaf, (brushes, mut points)) in std::iter::once(world).chain(others).enumerate() {
+            let first_brush = brush_count;
+            let mut leaf_contents = 0;
+            for brush in brushes {
+                let sides = brush.planes.len() as i32;
+                put(&mut lumps[LUMP_BRUSHES], &[side_count, sides]);
+                put(&mut lumps[LUMP_BRUSHES], &[brush.contents]);
+                for &(normal, dist) in &brush.planes {
+                    // Planes are stored in pairs that face opposite ways.
+                    for (normal, dist) in [(normal, dist), (-normal, -dist)] {
+                        put(&mut lumps[LUMP_PLANES], &normal.to_array());
+                        put(&mut lumps[LUMP_PLANES], &[dist]);
+                        // The axis type, which readers work out themselves.
+                        put(&mut lumps[LUMP_PLANES], &[0_u32]);
+                    }
+                    // Plane, texinfo, no displacement, not a bevel.
+                    let side = [plane_count, texinfo.index(brush.surface_flags), 0, 0];
+                    put(&mut lumps[LUMP_BRUSHSIDES], &side);
+                    plane_count += 2;
+                }
+                put(&mut lumps[LUMP_LEAFBRUSHES], &[brush_count]);
+                side_count += sides;
+                brush_count += 1;
+                leaf_contents |= brush.contents;
+                points.extend(brush.corners());
+            }
+
+            let mut record = [0; LEAF_SIZE];
+            set(&mut record, 0, leaf_contents);
+            set(&mut record, 24, first_brush);
+            set(&mut record, 26, brush_count - first_brush);
+            lumps[LUMP_LEAFS].extend(record);
+
+            let first = points.first().copied().unwrap_or_default();
+            let mins = points.iter().fold(first, |a, &b| a.min(b));
+            let maxs = points.iter().fold(first, |a, &b| a.max(b));
+            for corner in [mins, maxs, Vec3::ZERO] {
+                put(&mut lumps[LUMP_MODELS], &corner.to_array());
+            }
+            // The leaf as head node, then no faces.
+            put(&mut lumps[LUMP_MODELS], &[-(leaf as i32 + 1), 0, 0]);
+        }
+    }
+
+    /// Every displacement gets a face with four vertices and edges of its own.
+    fn write_displacements(&self, lumps: &mut [Vec<u8>], texinfo: &mut TexinfoTable) {
+        if !self.displacements.is_empty() {
+            // Edge 0 is never used, because it has no negative.
+            put(&mut lumps[LUMP_EDGES], &[0_u16; 2]);
+        }
+        let mut first_vert = 0;
+        for (i, disp) in self.displacements.iter().enumerate() {
+            let first = i as u16 * 4;
+            for corner in 0..4 {
+                put(
+                    &mut lumps[LUMP_VERTEXES],
+                    &disp.corners[usize::from(corner)].to_array(),
+                );
+                let edge = [first + corner, first + (corner + 1) % 4];
+                put(&mut lumps[LUMP_EDGES], &edge);
+                put(&mut lumps[LUMP_SURFEDGES], &[i32::from(first + corner) + 1]);
+            }
+
+            let mut face = [0; FACE_SIZE];
+            set(&mut face, 4, u32::from(first));
+            set(&mut face, 8, 4_u16);
+            set(&mut face, 10, texinfo.index(0));
+            set(&mut face, 12, i as u16);
+            lumps[LUMP_FACES].extend(face);
+
+            let mut info = [0; DISPINFO_SIZE];
+            for (axis, value) in disp.corners[0].to_array().into_iter().enumerate() {
+                set(&mut info, axis * 4, value);
+            }
+            set(&mut info, 12, first_vert);
+            set(&mut info, 20, disp.power);
+            // Collision flags are present, and none is set.
+            set(&mut info, 24, 0x8000_0000_u32);
+            set(&mut info, 32, CONTENTS_SOLID);
+            set(&mut info, 36, i as u16);
+            lumps[LUMP_DISPINFO].extend(info);
+
+            for &height in &disp.heights {
+                // Direction, distance, alpha.
+                put(&mut lumps[LUMP_DISP_VERTS], &[0., 0., 1., height, 0.]);
+            }
+            first_vert += disp.heights.len() as u32;
+        }
     }
 
     fn entity_lump(&self) -> Vec<u8> {
@@ -129,6 +259,60 @@ impl MapBuilder {
         text.push('\0');
         text.into_bytes()
     }
+}
+
+/// The distinct surface flags in use, one texinfo record each.
+#[derive(Default)]
+struct TexinfoTable(Vec<u32>);
+
+impl TexinfoTable {
+    fn index(&mut self, surface_flags: u32) -> u16 {
+        let index = self.0.iter().position(|&f| f == surface_flags);
+        index.unwrap_or_else(|| {
+            self.0.push(surface_flags);
+            self.0.len() - 1
+        }) as u16
+    }
+
+    fn lump(&self) -> Vec<u8> {
+        let mut lump = Vec::new();
+        for &flags in &self.0 {
+            let mut record = [0; TEXINFO_SIZE];
+            set(&mut record, 64, flags);
+            lump.extend(record);
+        }
+        lump
+    }
+}
+
+/// A number stored little-endian in a lump.
+trait Field: Copy {
+    fn bytes(self) -> impl AsRef<[u8]>;
+}
+
+macro_rules! fields {
+    ($($number:ty),*) => {$(
+        impl Field for $number {
+            fn bytes(self) -> impl AsRef<[u8]> {
+                self.to_le_bytes()
+            }
+        }
+    )*};
+}
+fields!(u16, i32, u32, f32);
+
+/// Appends `values` to a lump.
+fn put<T: Field>(lump: &mut Vec<u8>, values: &[T]) {
+    for value in values {
+        lump.extend_from_slice(value.bytes().as_ref());
+    }
+}
+
+/// Overwrites the field at byte `at` of a record.
+fn set<T: Field>(record: &mut [u8], at: usize, value: T) {
+    let bytes = value.bytes();
+    let bytes = bytes.as_ref();
+    record[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
 fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -154,7 +338,14 @@ fn write_file(lumps: &[Vec<u8>], compress: bool) -> Vec<u8> {
             (lump.clone(), 0)
         };
         file.resize(file.len().next_multiple_of(4), 0);
-        let entry = [file.len() as u32, stored.len() as u32, 0, uncompressed_size];
+        // The leaf and face formats written here are version 1 of theirs.
+        let version = u32::from(matches!(i, LUMP_LEAFS | LUMP_FACES));
+        let entry = [
+            file.len() as u32,
+            stored.len() as u32,
+            version,
+            uncompressed_size,
+        ];
         for (field, value) in entry.iter().enumerate() {
             let at = 8 + i * 16 + field * 4;
             file[at..at + 4].copy_from_slice(&value.to_le_bytes());

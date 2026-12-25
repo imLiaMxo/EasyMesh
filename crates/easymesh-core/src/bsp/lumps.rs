@@ -3,9 +3,45 @@
 use std::borrow::Cow;
 use std::io::Read;
 
+use glam::Vec3;
+
 use super::BspError;
 
 pub(crate) const LUMP_ENTITIES: usize = 0;
+pub(crate) const LUMP_PLANES: usize = 1;
+pub(crate) const LUMP_VERTEXES: usize = 3;
+pub(crate) const LUMP_NODES: usize = 5;
+pub(crate) const LUMP_TEXINFO: usize = 6;
+pub(crate) const LUMP_FACES: usize = 7;
+pub(crate) const LUMP_LEAFS: usize = 10;
+pub(crate) const LUMP_EDGES: usize = 12;
+pub(crate) const LUMP_SURFEDGES: usize = 13;
+pub(crate) const LUMP_MODELS: usize = 14;
+pub(crate) const LUMP_LEAFBRUSHES: usize = 17;
+pub(crate) const LUMP_BRUSHES: usize = 18;
+pub(crate) const LUMP_BRUSHSIDES: usize = 19;
+pub(crate) const LUMP_DISPINFO: usize = 26;
+pub(crate) const LUMP_DISP_VERTS: usize = 33;
+
+// Record sizes, including the padding the map compiler leaves in.
+pub(crate) const PLANE_SIZE: usize = 20;
+pub(crate) const VERTEX_SIZE: usize = 12;
+pub(crate) const NODE_SIZE: usize = 32;
+pub(crate) const TEXINFO_SIZE: usize = 72;
+pub(crate) const FACE_SIZE: usize = 56;
+/// Leaf lump version 1.
+pub(crate) const LEAF_SIZE: usize = 32;
+/// Leaf lump version 0, found in BSP version 19.
+pub(crate) const LEAF_SIZE_WITH_AMBIENT: usize = 56;
+pub(crate) const EDGE_SIZE: usize = 4;
+pub(crate) const SURFEDGE_SIZE: usize = 4;
+pub(crate) const MODEL_SIZE: usize = 48;
+pub(crate) const LEAFBRUSH_SIZE: usize = 2;
+pub(crate) const BRUSH_SIZE: usize = 12;
+pub(crate) const BRUSHSIDE_SIZE: usize = 8;
+pub(crate) const DISPINFO_SIZE: usize = 176;
+pub(crate) const DISP_VERT_SIZE: usize = 20;
+
 pub(crate) const HEADER_LUMPS: usize = 64;
 /// Ident, version, the lump directory and the map revision.
 pub(crate) const HEADER_SIZE: usize = 8 + HEADER_LUMPS * LUMP_ENTRY_SIZE + 4;
@@ -26,6 +62,7 @@ const MAX_LUMP_SIZE: u32 = 256 << 20;
 pub(crate) struct Lumps<'a> {
     pub version: u32,
     data: [&'a [u8]; HEADER_LUMPS],
+    lump_versions: [u32; HEADER_LUMPS],
 }
 
 impl<'a> Lumps<'a> {
@@ -42,11 +79,22 @@ impl<'a> Lumps<'a> {
         }
 
         let mut data: [&[u8]; HEADER_LUMPS] = [&[]; HEADER_LUMPS];
-        for (lump, slot) in data.iter_mut().enumerate() {
+        let mut lump_versions = [0; HEADER_LUMPS];
+        for lump in 0..HEADER_LUMPS {
             let entry = 8 + lump * LUMP_ENTRY_SIZE;
-            *slot = slice_of(bytes, entry).ok_or(BspError::Truncated { lump })?;
+            data[lump] = slice_of(bytes, entry).ok_or(BspError::Truncated { lump })?;
+            lump_versions[lump] = u32_at(bytes, entry + 8).ok_or(BspError::Truncated { lump })?;
         }
-        Ok(Lumps { version, data })
+        Ok(Lumps {
+            version,
+            data,
+            lump_versions,
+        })
+    }
+
+    /// The format version of lump `lump`, which is separate from the map's.
+    pub fn lump_version(&self, lump: usize) -> u32 {
+        self.lump_versions[lump]
     }
 
     /// The contents of lump `lump`, decompressed if it was stored with LZMA.
@@ -98,17 +146,50 @@ pub(crate) fn u32_at(data: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// Splits a lump into records of `size` bytes each. `size` must not be zero.
-// Only tests call this until the geometry lumps are read.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn records(
     data: &[u8],
     size: usize,
     lump: usize,
-) -> Result<std::slice::ChunksExact<'_, u8>, BspError> {
+) -> Result<impl Iterator<Item = Record<'_>>, BspError> {
     if !data.len().is_multiple_of(size) {
         return Err(BspError::BadLumpSize { lump });
     }
-    Ok(data.chunks_exact(size))
+    Ok(data.chunks_exact(size).map(Record))
+}
+
+/// One fixed-size record. The accessors take a byte offset, which must lie
+/// within the size that was given to [`records`].
+#[derive(Clone, Copy)]
+pub(crate) struct Record<'a>(&'a [u8]);
+
+impl Record<'_> {
+    fn array<const N: usize>(self, at: usize) -> [u8; N] {
+        std::array::from_fn(|i| self.0[at + i])
+    }
+
+    pub fn u16(self, at: usize) -> u16 {
+        u16::from_le_bytes(self.array(at))
+    }
+
+    pub fn i16(self, at: usize) -> i16 {
+        i16::from_le_bytes(self.array(at))
+    }
+
+    pub fn u32(self, at: usize) -> u32 {
+        u32::from_le_bytes(self.array(at))
+    }
+
+    pub fn i32(self, at: usize) -> i32 {
+        i32::from_le_bytes(self.array(at))
+    }
+
+    pub fn f32(self, at: usize) -> f32 {
+        f32::from_le_bytes(self.array(at))
+    }
+
+    pub fn vec3(self, at: usize) -> Vec3 {
+        Vec3::new(self.f32(at), self.f32(at + 4), self.f32(at + 8))
+    }
 }
 
 #[cfg(test)]

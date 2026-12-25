@@ -3,12 +3,16 @@
 #[cfg(any(test, feature = "test-support"))]
 mod builder;
 mod entities;
+mod geometry;
 mod lumps;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use builder::MapBuilder;
 pub use entities::{parse_entities, Entity};
+pub use geometry::{BspBrush, BspBrushSide, BspDisplacement, BspModel, BspPlane};
 pub(crate) use lumps::Lumps;
+
+use geometry::Geometry;
 
 /// Why a `.bsp` could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -33,17 +37,29 @@ pub struct Bsp {
     pub version: u32,
     pub file_size: u32,
     pub entities: Vec<Entity>,
+    pub planes: Vec<BspPlane>,
+    pub brush_sides: Vec<BspBrushSide>,
+    pub brushes: Vec<BspBrush>,
+    /// Model 0 is the world; brush entities refer to the others by number.
+    pub models: Vec<BspModel>,
+    pub displacements: Vec<BspDisplacement>,
 }
 
 impl Bsp {
     pub fn parse(bytes: &[u8]) -> Result<Bsp, BspError> {
         let lumps = Lumps::new(bytes)?;
         let entities = parse_entities(&lumps.lump(lumps::LUMP_ENTITIES)?);
+        let geometry = Geometry::read(&lumps)?;
         Ok(Bsp {
             version: lumps.version,
             // Lump offsets are 32-bit, so a real map never reaches the limit.
             file_size: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
             entities,
+            planes: geometry.planes,
+            brush_sides: geometry.brush_sides,
+            brushes: geometry.brushes,
+            models: geometry.models,
+            displacements: geometry.displacements,
         })
     }
 }
@@ -57,6 +73,20 @@ mod tests {
         MapBuilder::new()
             .solid_box(vec3(-64., -64., -16.), vec3(64., 64., 0.))
             .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")])
+            .brush_entity(
+                &[("classname", "func_door")],
+                &[(vec3(0., 0., 0.), vec3(8., 8., 8.), 1)],
+            )
+            .displacement(
+                [
+                    vec3(0., 0., 0.),
+                    vec3(0., 128., 0.),
+                    vec3(128., 128., 0.),
+                    vec3(128., 0., 0.),
+                ],
+                2,
+                &[0.0; 25],
+            )
     }
 
     /// Byte offset of lump `i`'s directory entry.
@@ -166,16 +196,31 @@ mod tests {
         let plain = sample().build();
         let packed = sample().compress_lumps(true).build();
         assert_eq!(&packed[1036..1040], b"LZMA");
-        assert_eq!(
-            Bsp::parse(&packed).unwrap().entities,
-            Bsp::parse(&plain).unwrap().entities
-        );
+        let packed = Bsp::parse(&packed).unwrap();
+        let plain = Bsp::parse(&plain).unwrap();
+        assert_eq!(packed.entities, plain.entities);
+        assert_eq!(packed.brushes.len(), 2);
+        assert_eq!(packed.models[1].brushes, plain.models[1].brushes);
+        assert_eq!(packed.displacements[0].verts, plain.displacements[0].verts);
     }
 
     #[test]
     fn corrupt_compressed_lumps_never_panic() {
         let b = sample().compress_lumps(true).build();
         for i in 1036..b.len() {
+            for flip in [0x01, 0x80, 0xff] {
+                let mut bad = b.clone();
+                bad[i] ^= flip;
+                let _ = Bsp::parse(&bad);
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_directory_and_geometry_never_panic() {
+        let b = sample().build();
+        // Every directory byte, then every lump byte.
+        for i in 4..b.len() {
             for flip in [0x01, 0x80, 0xff] {
                 let mut bad = b.clone();
                 bad[i] ^= flip;
