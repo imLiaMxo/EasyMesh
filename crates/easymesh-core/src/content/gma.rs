@@ -24,6 +24,10 @@ const LATEST_VERSION: u8 = 3;
 /// search for a missing NUL early.
 const MAX_STRING: usize = 4096;
 
+/// Longest description, without its NUL. It holds the author's own text, so
+/// real addons' run long. It is skipped, not kept: this only bounds the scan.
+const MAX_DESCRIPTION: usize = 1024 * 1024;
+
 /// What one archive may make this source allocate or read.
 struct Limits {
     /// Files listed, including those left out of the index. It bounds the time
@@ -327,10 +331,10 @@ impl<R: BufRead> Scanner<R> {
         }
     }
 
-    /// A NUL-terminated string, without the NUL.
-    fn string(&mut self) -> Result<Vec<u8>, OpenError> {
+    /// A NUL-terminated string of at most `max` bytes, without the NUL.
+    fn string(&mut self, max: usize) -> Result<Vec<u8>, OpenError> {
         let mut string = Vec::new();
-        let longest = MAX_STRING as u64 + 1;
+        let longest = max as u64 + 1;
         (&mut self.reader)
             .take(longest)
             .read_until(0, &mut string)?;
@@ -357,11 +361,11 @@ fn parse(reader: impl BufRead, limits: &Limits) -> Result<Index, OpenError> {
     scan.array::<16>()?;
     if version > 1 {
         // Required content, ended by an empty string.
-        while !scan.string()?.is_empty() {}
+        while !scan.string(MAX_STRING)?.is_empty() {}
     }
-    let title = String::from_utf8_lossy(&scan.string()?).into_owned();
-    scan.string()?; // Description.
-    scan.string()?; // Author.
+    let title = String::from_utf8_lossy(&scan.string(MAX_STRING)?).into_owned();
+    scan.string(MAX_DESCRIPTION)?; // Description.
+    scan.string(MAX_STRING)?; // Author.
     scan.array::<4>()?; // Addon version.
 
     let mut entries = BTreeMap::new();
@@ -374,7 +378,7 @@ fn parse(reader: impl BufRead, limits: &Limits) -> Result<Index, OpenError> {
         if count > limits.entries {
             return Err("the file list has too many entries".into());
         }
-        let name = scan.string()?;
+        let name = scan.string(MAX_STRING)?;
         let size = i64::from_le_bytes(scan.array()?);
         // Without its size, no later file could be found.
         let size = u64::try_from(size).map_err(|_| "a file has a negative size")?;
@@ -795,6 +799,25 @@ mod tests {
         let named = |n: usize| hand_built(&[(&"a".repeat(n), 0)], b"");
         assert!(open_bytes(&named(MAX_STRING)).is_ok());
         assert_eq!(open_error(&named(MAX_STRING + 1), &LIMITS), WHAT);
+    }
+
+    #[test]
+    fn a_description_may_be_long_but_not_without_limit() {
+        let described = |length: usize| {
+            let plain = hand_built(&[("a.txt", 5)], b"hello");
+            // `d` and its NUL, the description, follow the title.
+            assert_eq!(plain[24..26], *b"d\0");
+            let description = vec![b'd'; length];
+            [&plain[..24], &description, &plain[25..]].concat()
+        };
+        for length in [100_000, MAX_DESCRIPTION] {
+            let source = open_bytes(&described(length)).unwrap();
+            assert_reads(&source, &[("a.txt", b"hello")]);
+        }
+        assert_eq!(
+            open_error(&described(MAX_DESCRIPTION + 1), &LIMITS),
+            "a string is unterminated or too long"
+        );
     }
 
     #[test]
