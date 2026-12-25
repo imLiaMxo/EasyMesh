@@ -987,11 +987,15 @@ Added during execution. Timing in Task 15 showed `merge_generated_areas` taking 
 
 Found while building and reviewing this plan; none blocks using the core, each belongs to the plan named.
 
-**First task of the next plan (map content and props)**
-- Cap the total grid vertices of all displacements. A crafted 11 KB file with 131,072 displacement records sharing one vertex block makes the collision world use about 7 GB. Suggested cap: 2.4 million vertices (about 0.5 GB peak).
-- Cap the nodes visited by all models together at the node count (a crafted 904 KB file took 51 s to parse).
+**Done since the review**
+- Total displacement grid vertices are capped at 4,194,304 and node visits across models at nodes plus models; the crafted files from the review are now refused in milliseconds.
+- `save.rs` and the README say what the fallback path can leave behind.
+- GitHub builds and tests every push on Windows and attaches `easymesh-cli.exe`; the whole suite, including the pinned output digests, passes there.
+
+**First tasks of the next plan (map content and props)**
 - Speed up `build_areas` with identical results (about 11 s at 103,000 nodes on flat maps; needs its own design and a differential test, as the merge speed-up had).
-- Say in `save.rs` and the README what the fallback path can leave behind.
+- Budget the total leaf-brush entries read across all models (4,096 models sharing large leaves still take a few seconds to parse); reuse the 1,048,576 model-brush budget.
+- The save fallback is taken whenever the old file cannot be hard-linked, not only on filesystems without hard links; word the docs that way.
 
 **Map content and props (step 2)**
 - Entity rules: movers that are non-solid by spawnflag, `func_vehicleclip`, `func_brush` StartDisabled, `func_simpleladder` solidity (keep its bounds if it becomes non-solid), index order on exact ties (world, displacements, then entities).
