@@ -8,6 +8,7 @@ pub mod gen;
 mod lzma;
 pub mod nav;
 pub mod save;
+pub mod steam;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testmaps;

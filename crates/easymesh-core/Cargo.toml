@@ -14,6 +14,9 @@ glam = "0.29"
 lzma-rs = "0.3"
 thiserror = "2"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 # Integration tests need `testmaps` and `MapBuilder`.
 easymesh-core = { path = ".", features = ["test-support"] }

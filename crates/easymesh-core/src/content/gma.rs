@@ -202,16 +202,26 @@ impl Source for GmaSource {
     }
 }
 
+/// Whether an addon can be read in place, rather than having to be unpacked
+/// into memory first.
+pub(crate) fn is_plain_addon(file: &Path) -> io::Result<bool> {
+    has_magic(&mut File::open(file)?)
+}
+
+/// Takes the first bytes of a file and says whether they are an addon's.
+fn has_magic(file: &mut File) -> io::Result<bool> {
+    let mut magic = Vec::with_capacity(MAGIC.len());
+    file.take(MAGIC.len() as u64).read_to_end(&mut magic)?;
+    Ok(magic == MAGIC)
+}
+
 /// Indexes an archive, reading no more of a plain one than its header and file
 /// list.
 fn load(path: &Path, limits: &Limits) -> Result<(Data, Index), OpenError> {
     let mut file = File::open(path)?;
-    let mut magic = Vec::with_capacity(MAGIC.len());
-    (&mut file)
-        .take(MAGIC.len() as u64)
-        .read_to_end(&mut magic)?;
+    let is_plain = has_magic(&mut file)?;
     file.seek(SeekFrom::Start(0))?;
-    if magic == MAGIC {
+    if is_plain {
         let index = parse(BufReader::new(file), limits)?;
         return Ok((Data::File(path.to_path_buf()), index));
     }

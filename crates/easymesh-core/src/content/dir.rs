@@ -170,7 +170,7 @@ fn find_entry(directory: &Path, wanted: &str) -> io::Result<Option<OsString>> {
 }
 
 /// Turns "there is nothing at that path" into `None`, keeping real failures.
-fn absent_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+pub(crate) fn absent_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e)

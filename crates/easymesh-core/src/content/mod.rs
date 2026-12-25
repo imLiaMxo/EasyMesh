@@ -4,13 +4,18 @@ use std::path::Path;
 
 mod dir;
 mod gma;
+mod kv;
 mod vpk;
 mod zip;
 
+pub(crate) use dir::absent_as_none;
 pub use dir::DirSource;
+pub(crate) use gma::is_plain_addon;
 pub use gma::GmaSource;
 #[cfg(any(test, feature = "test-support"))]
 pub use gma::{write_gma, write_gma_with};
+pub(crate) use kv::MAX_KV_TEXT;
+pub use kv::{parse_kv, Kv, KvValue};
 pub use vpk::VpkSource;
 #[cfg(any(test, feature = "test-support"))]
 pub use vpk::{write_vpk, write_vpk_with_preload};
