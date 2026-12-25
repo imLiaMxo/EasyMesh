@@ -6,7 +6,7 @@ use super::seed::find_ground_for_node;
 use super::*;
 use crate::bsp::{Bsp, MapBuilder};
 use crate::collision::{SolidOptions, World};
-use crate::nav::{Dir, NavLadder};
+use crate::nav::{Dir, NavAttr, NavLadder};
 use crate::testmaps::{
     empty_room, fence, flat_room, ladder_room, low_ceiling, platform_room, ramp_room, staircase,
     two_levels,
@@ -399,6 +399,26 @@ pub fn remove_some_links(areas: &mut AreaStore, random: &mut Random) {
         for other in linked {
             if random.below(10) == 0 {
                 areas.disconnect(id, other);
+            }
+        }
+    }
+}
+
+/// Changes some nodes in ways that keep areas apart but are rare in samples.
+pub fn spoil_some_nodes(nodes: &mut NodeStore, random: &mut Random) {
+    for _ in 0..=random.below(12) {
+        let id = NodeId(random.below(nodes.len() as u32));
+        let node = nodes.get_mut(id);
+        let side = random.below(4) as usize;
+        match random.below(6) {
+            0 => node.to[side] = None,
+            1 => node.blocked[side] = true,
+            2 => node.obstacle_height[side] = random.pick(&[18.0, 30.0]),
+            3 => node.attributes = NavAttr::CLIFF,
+            4 => node.pos.z += random.pick(&[-6.0, -4.0, 4.0, 6.0]),
+            _ => {
+                node.crouch[side] = true;
+                node.attributes |= NavAttr::CROUCH;
             }
         }
     }
