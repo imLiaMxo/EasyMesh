@@ -65,7 +65,7 @@ impl Generated {
         let mut draft = Draft::sample(&world, &bsp.entities, opts, seeds, &mut NoControl)
             .expect("nothing cancels");
         for pass in &PASSES[..MERGED] {
-            pass(&mut draft, &world, opts);
+            pass.run(&mut draft, &world, opts, &mut || false).unwrap();
         }
         let Draft {
             nodes,
@@ -88,7 +88,8 @@ impl Generated {
             ladders: std::mem::take(&mut self.ladders),
         };
         for pass in &PASSES[MERGED..] {
-            pass(&mut draft, &self.world, opts);
+            pass.run(&mut draft, &self.world, opts, &mut || false)
+                .unwrap();
             assert_links_consistent(&draft.areas);
         }
         self.nodes = draft.nodes;

@@ -78,9 +78,154 @@ impl Default for GenOptions {
     }
 }
 
+impl GenOptions {
+    /// Says which option is outside the range that generation works with.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=200).contains(&self.area_max_size) {
+            let value = self.area_max_size;
+            return Err(format!("area_max_size must be 1 to 200, not {value}"));
+        }
+        // Written so that NaN fails too.
+        let part_of_one = |v: f32| v > 0.0 && v <= 1.0;
+        for (name, value) in [
+            ("slope_limit", self.slope_limit),
+            ("coplanar_slope_limit", self.coplanar_slope_limit),
+            (
+                "coplanar_slope_limit_displacement",
+                self.coplanar_slope_limit_displacement,
+            ),
+        ] {
+            if !part_of_one(value) {
+                return Err(format!("{name} must be above 0 and at most 1, not {value}"));
+            }
+        }
+        let tolerance = self.slope_tolerance;
+        if tolerance.is_nan() || tolerance < 0.0 {
+            return Err(format!(
+                "slope_tolerance must be 0 or more, not {tolerance}"
+            ));
+        }
+        if self.displacement_test < 0 {
+            let value = self.displacement_test;
+            return Err(format!("displacement_test must be 0 or more, not {value}"));
+        }
+        self.hull.validate()
+    }
+}
+
+impl HullOptions {
+    fn validate(&self) -> Result<(), String> {
+        // Names every field, so that a new one cannot be forgotten here.
+        let HullOptions {
+            half_width,
+            height,
+            half_height,
+            crouch_height,
+            step_height,
+            jump_height,
+            jump_crouch_height,
+            death_drop,
+            climb_up_height,
+            cliff_height,
+        } = *self;
+        for (name, value) in [
+            ("half_width", half_width),
+            ("height", height),
+            ("half_height", half_height),
+            ("crouch_height", crouch_height),
+            ("step_height", step_height),
+            ("jump_height", jump_height),
+            ("jump_crouch_height", jump_crouch_height),
+            ("death_drop", death_drop),
+            ("climb_up_height", climb_up_height),
+            ("cliff_height", cliff_height),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} must be a number above 0, not {value}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sets an option to each value and checks which ones are let through. A
+    /// refusal has to name the option.
+    fn check<T: Copy + std::fmt::Debug>(
+        name: &str,
+        set: impl Fn(&mut GenOptions, T),
+        good: &[T],
+        bad: &[T],
+    ) {
+        let validate = |&value: &T| {
+            let mut opts = GenOptions::default();
+            set(&mut opts, value);
+            opts.validate()
+        };
+        for value in good {
+            assert_eq!(validate(value), Ok(()), "{name} {value:?}");
+        }
+        for value in bad {
+            let why = validate(value).expect_err(name);
+            assert!(why.starts_with(&format!("{name} ")), "{name}: {why}");
+        }
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        assert_eq!(GenOptions::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn whole_numbers_have_bounds() {
+        let bad = [0, -1, 201, i32::MIN, i32::MAX];
+        check("area_max_size", |o, v| o.area_max_size = v, &[1, 200], &bad);
+        let good = [0, 1, i32::MAX];
+        let set = |o: &mut GenOptions, v| o.displacement_test = v;
+        check("displacement_test", set, &good, &[-1, i32::MIN]);
+    }
+
+    #[test]
+    fn slopes_have_bounds() {
+        type Set = fn(&mut GenOptions, f32);
+        let limits: [(&str, Set); 3] = [
+            ("slope_limit", |o, v| o.slope_limit = v),
+            ("coplanar_slope_limit", |o, v| o.coplanar_slope_limit = v),
+            ("coplanar_slope_limit_displacement", |o, v| {
+                o.coplanar_slope_limit_displacement = v
+            }),
+        ];
+        let bad = [0.0, -0.5, 1.001, f32::NAN, f32::INFINITY];
+        for (name, set) in limits {
+            check(name, set, &[0.001, 1.0], &bad);
+        }
+        let set = |o: &mut GenOptions, v| o.slope_tolerance = v;
+        check("slope_tolerance", set, &[0.0, 0.5], &[-0.001, f32::NAN]);
+    }
+
+    #[test]
+    fn hull_numbers_are_finite_and_positive() {
+        type Set = fn(&mut HullOptions, f32);
+        let numbers: [(&str, Set); 10] = [
+            ("half_width", |h, v| h.half_width = v),
+            ("height", |h, v| h.height = v),
+            ("half_height", |h, v| h.half_height = v),
+            ("crouch_height", |h, v| h.crouch_height = v),
+            ("step_height", |h, v| h.step_height = v),
+            ("jump_height", |h, v| h.jump_height = v),
+            ("jump_crouch_height", |h, v| h.jump_crouch_height = v),
+            ("death_drop", |h, v| h.death_drop = v),
+            ("climb_up_height", |h, v| h.climb_up_height = v),
+            ("cliff_height", |h, v| h.cliff_height = v),
+        ];
+        let bad = [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for (name, set) in numbers {
+            check(name, |o, v| set(&mut o.hull, v), &[0.5, 100.0], &bad);
+        }
+    }
 
     #[test]
     fn defaults_are_gmods() {

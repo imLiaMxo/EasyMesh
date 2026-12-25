@@ -83,7 +83,8 @@ pub struct Progress {
 pub trait GenControl {
     fn progress(&mut self, _p: Progress) {}
 
-    /// Asked after every call of `progress`.
+    /// Asked after every call of `progress`, and now and then during the area
+    /// passes that can take long.
     fn cancelled(&self) -> bool {
         false
     }
@@ -96,6 +97,9 @@ impl GenControl for NoControl {}
 
 #[derive(Debug, thiserror::Error)]
 pub enum GenError {
+    /// See [`GenOptions::validate`].
+    #[error("invalid options: {0}")]
+    InvalidOptions(String),
     /// There is no spawn, or no walkable ground could be found from it.
     #[error("no usable spawn point")]
     NoSeed,
@@ -104,6 +108,16 @@ pub enum GenError {
     /// The mesh would not be safe to load, which is a mistake in EasyMesh.
     #[error(transparent)]
     Invalid(#[from] NavError),
+}
+
+/// A pass gave up because it was asked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
+
+impl From<Stopped> for GenError {
+    fn from(_: Stopped) -> GenError {
+        GenError::Cancelled
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,25 +149,51 @@ struct Draft {
     ladders: Vec<NavLadder>,
 }
 
-type Pass = fn(&mut Draft, &World, &GenOptions);
+/// A step from the nodes to the finished areas.
+enum Pass {
+    Quick(fn(&mut Draft, &World, &GenOptions)),
+    /// Can take seconds on a large map, so it asks whether to stop.
+    Slow(SlowPass),
+}
+
+type SlowPass =
+    fn(&mut Draft, &World, &GenOptions, &mut dyn FnMut() -> bool) -> Result<(), Stopped>;
+
+impl Pass {
+    fn run(
+        &self,
+        draft: &mut Draft,
+        world: &World,
+        opts: &GenOptions,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Stopped> {
+        match self {
+            Pass::Quick(pass) => pass(draft, world, opts),
+            Pass::Slow(pass) => pass(draft, world, opts, stop)?,
+        }
+        Ok(())
+    }
+}
 
 /// What turns nodes into the finished areas, in the engine's order.
 ///
 /// `post_process_cliff_areas` is not here: the engine runs it only when asked
 /// to by a console command of its own.
 const PASSES: [Pass; 12] = [
-    |d, world, opts| build_areas(&mut d.nodes, &mut d.areas, world, opts),
-    |d, world, opts| connect_generated_areas(&d.nodes, &mut d.areas, world, opts),
-    |d, world, opts| mark_player_clip_areas(&mut d.areas, world, opts),
-    |d, world, opts| mark_jump_areas(&mut d.areas, world, opts),
-    |d, _, opts| merge_generated_areas(&mut d.nodes, &mut d.areas, opts),
-    |d, world, opts| split_areas_under_overhangs(&mut d.nodes, &mut d.areas, world, opts),
-    |d, world, opts| square_up_areas(&mut d.nodes, &mut d.areas, world, opts),
-    |d, world, opts| mark_stair_areas(&mut d.areas, world, opts),
-    |d, world, opts| stitch_and_remove_jump_areas(&mut d.areas, world, opts),
-    |d, world, opts| handle_obstacle_top_areas(&d.nodes, &mut d.areas, world, opts),
-    |d, world, opts| fix_up_generated_areas(&d.nodes, &mut d.areas, world, opts),
-    |d, world, opts| connect_ladders(&mut d.ladders, &mut d.areas, world, opts),
+    Pass::Slow(|d, world, opts, stop| build_areas(&mut d.nodes, &mut d.areas, world, opts, stop)),
+    Pass::Quick(|d, world, opts| connect_generated_areas(&d.nodes, &mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| mark_player_clip_areas(&mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| mark_jump_areas(&mut d.areas, world, opts)),
+    Pass::Slow(|d, _, opts, stop| merge_generated_areas(&mut d.nodes, &mut d.areas, opts, stop)),
+    Pass::Quick(|d, world, opts| {
+        split_areas_under_overhangs(&mut d.nodes, &mut d.areas, world, opts)
+    }),
+    Pass::Quick(|d, world, opts| square_up_areas(&mut d.nodes, &mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| mark_stair_areas(&mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| stitch_and_remove_jump_areas(&mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| handle_obstacle_top_areas(&d.nodes, &mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| fix_up_generated_areas(&d.nodes, &mut d.areas, world, opts)),
+    Pass::Quick(|d, world, opts| connect_ladders(&mut d.ladders, &mut d.areas, world, opts)),
 ];
 
 impl Draft {
@@ -210,6 +250,7 @@ pub fn generate(
     opts: &GenOptions,
     ctl: &mut dyn GenControl,
 ) -> Result<GenOutput, GenError> {
+    opts.validate().map_err(GenError::InvalidOptions)?;
     let choice = find_seeds(world, &bsp.entities, opts);
     if choice.seeds.is_empty() {
         return Err(GenError::NoSeed);
@@ -217,7 +258,7 @@ pub fn generate(
     let mut draft = Draft::sample(world, &bsp.entities, opts, choice.seeds, ctl)?;
     for (done, pass) in PASSES.iter().enumerate() {
         checkpoint(ctl, Phase::CreatingAreas, done, Some(PASSES.len()))?;
-        pass(&mut draft, world, opts);
+        pass.run(&mut draft, world, opts, &mut || ctl.cancelled())?;
     }
     checkpoint(ctl, Phase::Finishing, 0, None)?;
 

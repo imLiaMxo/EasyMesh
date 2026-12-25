@@ -5,7 +5,7 @@ use glam::{vec3, Vec3};
 use super::area::AreaStore;
 use super::node::{Node, NodeId, NodeStore};
 use super::options::GenOptions;
-use super::GENERATION_STEP_SIZE;
+use super::{Stopped, GENERATION_STEP_SIZE};
 use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, WALK_THRU_EVERYTHING};
 use crate::nav::{Corner, Dir, NavAttr};
 
@@ -14,11 +14,25 @@ use crate::nav::{Corner, Dir, NavAttr};
 /// Every size is tried at every node, newest node first, before the next
 /// smaller size. Sizes start at the largest square and get narrower and shorter
 /// in turn, so areas are square or one cell longer, north to south, than wide.
-pub fn build_areas(nodes: &mut NodeStore, areas: &mut AreaStore, world: &World, opts: &GenOptions) {
+///
+/// `stop` is asked now and then whether to give up, which leaves the areas
+/// unfinished.
+pub fn build_areas(
+    nodes: &mut NodeStore,
+    areas: &mut AreaStore,
+    world: &World,
+    opts: &GenOptions,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), Stopped> {
+    const NODES_PER_POLL: usize = 4096;
+
     let (mut width, mut height) = (opts.area_max_size, opts.area_max_size);
     let mut uncovered = nodes.len();
     while uncovered > 0 && width > 0 && height > 0 {
-        for node in nodes.iter_newest_first() {
+        for (i, node) in nodes.iter_newest_first().enumerate() {
+            if i % NODES_PER_POLL == 0 && stop() {
+                return Err(Stopped);
+            }
             if fits(nodes, world, opts, node, width, height) {
                 uncovered -= build_area(nodes, areas, opts, node, width, height);
             }
@@ -30,6 +44,7 @@ pub fn build_areas(nodes: &mut NodeStore, areas: &mut AreaStore, world: &World, 
         }
     }
     areas.rebuild_grid();
+    Ok(())
 }
 
 /// The node that a link in this direction leads to.
@@ -280,7 +295,7 @@ mod tests {
         while sampler.step() {}
         let mut nodes = sampler.into_nodes();
         let mut areas = AreaStore::default();
-        build_areas(&mut nodes, &mut areas, &world, &opts);
+        build_areas(&mut nodes, &mut areas, &world, &opts, &mut || false).unwrap();
         (nodes, areas)
     }
 
@@ -372,7 +387,10 @@ mod tests {
 
         fn build_in(&mut self, map: MapBuilder, opts: &GenOptions) -> AreaStore {
             let mut areas = AreaStore::default();
-            build_areas(&mut self.nodes, &mut areas, &load(map).1, opts);
+            build_areas(&mut self.nodes, &mut areas, &load(map).1, opts, &mut || {
+                false
+            })
+            .unwrap();
             areas
         }
 
@@ -602,7 +620,14 @@ mod tests {
         let mut nodes = NodeStore::default();
         let mut areas = AreaStore::default();
         let world = load(MapBuilder::new()).1;
-        build_areas(&mut nodes, &mut areas, &world, &GenOptions::default());
+        build_areas(
+            &mut nodes,
+            &mut areas,
+            &world,
+            &GenOptions::default(),
+            &mut || false,
+        )
+        .unwrap();
         assert!(areas.ids().is_empty());
         assert_eq!(areas.area_at(Vec3::ZERO, 50.0), None);
     }

@@ -168,8 +168,9 @@ impl<'a> Sampler<'a> {
         let (world, opts) = (self.world, self.opts);
         let on_grid = vec3(snap_to_grid(from.x), snap_to_grid(from.y), from.z);
         let target = moved(on_grid, dir, GENERATION_STEP_SIZE);
-        // The engine's maps have nothing out there, but a file can say
-        // anything, and far enough out a step is lost to rounding.
+        // EasyMesh's own guard, which the engine's generator does not have.
+        // Valid maps have nothing out there, but a file can say anything, and
+        // far enough out a step is lost to rounding.
         if !is_in_map(target) {
             return None;
         }

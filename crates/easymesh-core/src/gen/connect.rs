@@ -8,7 +8,7 @@ use super::build::{is_linked_both_ways, next};
 use super::node::{NodeId, NodeStore};
 use super::options::GenOptions;
 use super::sample::{moved, trace};
-use super::GENERATION_STEP_SIZE;
+use super::{Stopped, GENERATION_STEP_SIZE};
 use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY};
 use crate::nav::{Corner, Dir, NavAttr};
 
@@ -225,8 +225,19 @@ fn is_jump_area(area: &Area, world: &World, opts: &GenOptions) -> bool {
 ///
 /// The result depends on the order, which is the engine's: the oldest area that
 /// can take in a neighbour does so, and then the search starts over.
-pub fn merge_generated_areas(nodes: &mut NodeStore, areas: &mut AreaStore, opts: &GenOptions) {
+///
+/// `stop` is asked before every merge whether to give up, which leaves the rest
+/// unmerged.
+pub fn merge_generated_areas(
+    nodes: &mut NodeStore,
+    areas: &mut AreaStore,
+    opts: &GenOptions,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), Stopped> {
     while let Some((keep, absorb, side)) = find_merge(nodes, areas, opts) {
+        if stop() {
+            return Err(Stopped);
+        }
         let far = areas.get(absorb).corner_nodes;
         let kept = areas.get_mut(keep);
         for corner in corners_on(side) {
@@ -234,6 +245,7 @@ pub fn merge_generated_areas(nodes: &mut NodeStore, areas: &mut AreaStore, opts:
         }
         areas.finish_merge(keep, absorb, nodes);
     }
+    Ok(())
 }
 
 /// The next area that can take in a neighbour, that neighbour, and the side it
@@ -303,7 +315,7 @@ mod tests {
         while sampler.step() {}
         let mut nodes = sampler.into_nodes();
         let mut areas = AreaStore::default();
-        build_areas(&mut nodes, &mut areas, world, opts);
+        build_areas(&mut nodes, &mut areas, world, opts, &mut || false).unwrap();
         (nodes, areas)
     }
 
@@ -321,7 +333,7 @@ mod tests {
         assert_links_consistent(areas);
         mark_player_clip_areas(areas, world, opts);
         mark_jump_areas(areas, world, opts);
-        merge_generated_areas(nodes, areas, opts);
+        merge_generated_areas(nodes, areas, opts, &mut || false).unwrap();
         assert_links_consistent(areas);
     }
 
@@ -985,7 +997,7 @@ mod tests {
                 area_max_size,
                 ..GenOptions::default()
             };
-            merge_generated_areas(&mut self.nodes, &mut self.areas, &opts);
+            merge_generated_areas(&mut self.nodes, &mut self.areas, &opts, &mut || false).unwrap();
             assert_links_consistent(&self.areas);
             all(&self.areas)
                 .into_iter()

@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -263,6 +264,60 @@ fn every_report_is_a_chance_to_cancel() {
         assert!(matches!(result, Err(GenError::Cancelled)), "{reports}");
         assert_eq!(ctl.seen.len(), reports);
     }
+}
+
+/// Wants to cancel at the `after`th question since area pass `pass` began.
+struct StopInside {
+    pass: u64,
+    after: usize,
+    started: bool,
+    asked: Cell<usize>,
+}
+
+impl GenControl for StopInside {
+    fn progress(&mut self, p: Progress) {
+        assert!(!self.started, "went on to {p:?}");
+        self.started = p.phase == Phase::CreatingAreas && p.current == self.pass;
+    }
+
+    fn cancelled(&self) -> bool {
+        self.asked.set(self.asked.get() + usize::from(self.started));
+        self.asked.get() >= self.after
+    }
+}
+
+#[test]
+fn slow_passes_can_be_cancelled_inside() {
+    // Building areas, then merging them. The first question in each is asked
+    // before the pass begins.
+    for (pass, half) in [(0, 1000.0), (4, 400.0)] {
+        for after in [2, 10] {
+            let mut ctl = StopInside {
+                pass,
+                after,
+                started: false,
+                asked: Cell::new(0),
+            };
+            let map = pillars(open_floor(half), half, 200.0, 40.0);
+            let result = gen_with(map, &GenOptions::default(), &mut ctl);
+            assert!(matches!(result, Err(GenError::Cancelled)), "pass {pass}");
+            assert_eq!(ctl.asked.get(), after, "asked again after stopping");
+        }
+    }
+}
+
+#[test]
+fn invalid_options_are_an_error() {
+    let opts = GenOptions {
+        area_max_size: 0,
+        ..GenOptions::default()
+    };
+    // Checked before the map, which has no spawn.
+    let result = gen_with(empty_room(), &opts, &mut NoControl);
+    let Err(GenError::InvalidOptions(why)) = result else {
+        panic!("{result:?}");
+    };
+    assert!(why.contains("area_max_size"), "{why}");
 }
 
 #[test]
