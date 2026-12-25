@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::content::{ContentPath, SearchPath};
 use crate::props::{
     box_to_brush, piece_to_brush, read_collision, read_model_header, ConvexPiece, Hull,
-    ModelHeader, Placement, PropSolid, SkipReason,
+    ModelHeader, ModelOutcome, ModelResult, Placement, PropKind, PropSolid, SkipReason,
 };
 
 use super::brush::Brush;
@@ -93,6 +93,27 @@ struct Model {
     header: Result<ModelHeader, SkipReason>,
     /// The pieces of its collision shape, once a prop has needed them.
     pieces: Option<Result<Vec<ConvexPiece>, SkipReason>>,
+    /// The source of the model file, if it was read.
+    source: Option<String>,
+    /// Whether parts of `pieces` are missing.
+    damaged: bool,
+}
+
+/// How a prop ended up, as far as it tells entries of the report apart.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Fate {
+    Loaded { bounding_box: bool },
+    Skipped(SkipReason),
+    LeftOut,
+}
+
+/// The props with one model, kind and fate.
+#[derive(Default)]
+struct Tally {
+    placements: usize,
+    /// The most of any of them.
+    pieces: usize,
+    boxed: usize,
 }
 
 /// What a model looks like in one place, for props that repeat it exactly.
@@ -115,7 +136,7 @@ pub(super) struct PropLoader<'a> {
     /// Position in `models`.
     numbers: BTreeMap<ContentPath, usize>,
     placed: BTreeMap<PlacedKey, Result<Placed, SkipReason>>,
-    skipped: BTreeMap<(String, SkipReason), usize>,
+    tallies: BTreeMap<(String, PropKind, Fate), Tally>,
     /// How many pieces were replaced by a box, counted for every prop.
     boxed_pieces: usize,
     /// What there was too much of, and how many props that leaves out.
@@ -135,6 +156,7 @@ pub(super) struct Outcome {
     pub boxed_pieces: usize,
     pub damaged_models: usize,
     pub warnings: Vec<String>,
+    pub models: Vec<ModelOutcome>,
 }
 
 impl<'a> PropLoader<'a> {
@@ -145,7 +167,7 @@ impl<'a> PropLoader<'a> {
             models: Vec::new(),
             numbers: BTreeMap::new(),
             placed: BTreeMap::new(),
-            skipped: BTreeMap::new(),
+            tallies: BTreeMap::new(),
             boxed_pieces: 0,
             stopped: None,
             failed_reads: 0,
@@ -160,38 +182,57 @@ impl<'a> PropLoader<'a> {
     pub fn place(
         &mut self,
         model: &str,
+        kind: PropKind,
         solid: PropSolid,
         at: &Placement,
         owner: Option<Owner>,
         brushes: &mut Vec<SolidBrush>,
     ) -> bool {
-        if let Some((_, left_out)) = &mut self.stopped {
-            *left_out += 1;
-            return false;
-        }
         let first = brushes.len();
         let path = ContentPath::new(model);
+        let name = match &path {
+            Some(path) => path.as_str(),
+            None if model.is_empty() => "(no model given)",
+            None => model,
+        };
+        if let Some((_, left_out)) = &mut self.stopped {
+            *left_out += 1;
+            self.tally(name, kind, Fate::LeftOut);
+            return false;
+        }
         let refusal = match self.try_place(path.as_ref(), solid, at, owner, brushes) {
             Ok(boxed) => {
                 self.boxed_pieces += boxed;
+                let bounding_box = solid == PropSolid::BoundingBox;
+                let tally = self.tally(name, kind, Fate::Loaded { bounding_box });
+                tally.pieces = tally.pieces.max(brushes.len() - first);
+                tally.boxed = tally.boxed.max(boxed);
                 return true;
             }
             Err(refusal) => refusal,
         };
         brushes.truncate(first);
-        match refusal {
-            Refusal::Skip(reason) => {
-                let name = match &path {
-                    Some(path) => path.as_str(),
-                    None if model.is_empty() => "(no model given)",
-                    None => model,
-                };
-                *self.skipped.entry((name.to_owned(), reason)).or_default() += 1;
+        let fate = match refusal {
+            Refusal::Skip(reason) => Fate::Skipped(reason),
+            Refusal::Stop(what) => {
+                self.stopped = Some((what, 1));
+                Fate::LeftOut
             }
-            Refusal::Stop(what) => self.stopped = Some((what, 1)),
-            Refusal::Unresolved => self.unresolved += 1,
-        }
+            Refusal::Unresolved => {
+                self.unresolved += 1;
+                Fate::LeftOut
+            }
+        };
+        self.tally(name, kind, fate);
         false
+    }
+
+    /// Counts a prop.
+    fn tally(&mut self, name: &str, kind: PropKind, fate: Fate) -> &mut Tally {
+        let tally = self.tallies.entry((name.to_owned(), kind, fate));
+        let tally = tally.or_default();
+        tally.placements += 1;
+        tally
     }
 
     pub fn finish(self) -> Outcome {
@@ -219,9 +260,38 @@ impl<'a> PropLoader<'a> {
                 props_were(count)
             ));
         }
-        let skipped = self.skipped.into_iter();
+        let mut skipped: BTreeMap<(String, SkipReason), usize> = BTreeMap::new();
+        let mut models = Vec::new();
+        for ((name, kind, fate), tally) in self.tallies {
+            let known = ContentPath::new(&name)
+                .and_then(|path| self.numbers.get(&path))
+                .map(|&number| &self.models[number]);
+            let result = match fate {
+                Fate::Loaded { bounding_box } => ModelResult::Loaded {
+                    pieces: tally.pieces,
+                    boxed: tally.boxed,
+                    damaged: !bounding_box && known.is_some_and(|m| m.damaged),
+                    bounding_box,
+                },
+                Fate::Skipped(reason) => {
+                    let key = (name.clone(), reason.clone());
+                    *skipped.entry(key).or_default() += tally.placements;
+                    ModelResult::Skipped(reason)
+                }
+                Fate::LeftOut => ModelResult::LeftOut,
+            };
+            models.push(ModelOutcome {
+                source: known.and_then(|m| m.source.clone()),
+                model: name,
+                kind,
+                placements: tally.placements,
+                result,
+            });
+        }
+        let skipped = skipped.into_iter();
         Outcome {
             skipped: skipped.map(|((m, reason), n)| (m, reason, n)).collect(),
+            models,
             left_out: self.unresolved + self.stopped.map_or(0, |(_, count)| count),
             boxed_pieces: self.boxed_pieces,
             damaged_models: self.damaged_models,
@@ -324,8 +394,12 @@ impl<'a> PropLoader<'a> {
         if let Some(&known) = self.numbers.get(path) {
             return Ok(known);
         }
+        let mut source = None;
         let header = match self.read(path, SkipReason::ModelNotFound) {
-            Ok(bytes) => read_model_header(&bytes).map_err(SkipReason::ModelUnreadable),
+            Ok((bytes, name)) => {
+                source = Some(name.to_owned());
+                read_model_header(&bytes).map_err(SkipReason::ModelUnreadable)
+            }
             Err(Refusal::Skip(reason)) => Err(reason),
             Err(other) => return Err(other),
         };
@@ -334,6 +408,8 @@ impl<'a> PropLoader<'a> {
             path: path.clone(),
             header,
             pieces: None,
+            source,
+            damaged: false,
         });
         self.numbers.insert(path.clone(), number);
         Ok(number)
@@ -357,7 +433,7 @@ impl<'a> PropLoader<'a> {
         let Model { path, header, .. } = &self.models[model];
         let checksum = header.as_ref().map_err(Clone::clone)?.checksum;
         let path = path.with_extension("phy");
-        let bytes = self.read(&path, SkipReason::CollisionNotFound)?;
+        let (bytes, _) = self.read(&path, SkipReason::CollisionNotFound)?;
         let collision = read_collision(&bytes).map_err(SkipReason::CollisionUnreadable)?;
         if collision.checksum != checksum {
             return Err(SkipReason::ChecksumMismatch.into());
@@ -375,12 +451,17 @@ impl<'a> PropLoader<'a> {
         let size = pieces.iter().map(size).sum();
         take(&mut self.limits.shape_bytes, size, "memory")?;
         self.damaged_models += usize::from(is_damaged);
+        self.models[model].damaged = is_damaged;
         Ok(pieces)
     }
 
     /// Like `SearchPath::read`, but counts every source that fails, even if a
-    /// later one has the file.
-    fn read(&mut self, path: &ContentPath, missing: SkipReason) -> Result<Vec<u8>, Refusal> {
+    /// later one has the file. Returns the name of the source too.
+    fn read(
+        &mut self,
+        path: &ContentPath,
+        missing: SkipReason,
+    ) -> Result<(Vec<u8>, &'a str), Refusal> {
         take(&mut self.limits.work, LOOKUP_WORK, "work")?;
         let mut first_error = None;
         for source in self.content.sources() {
@@ -391,7 +472,7 @@ impl<'a> PropLoader<'a> {
                 Ok(Some(bytes)) => {
                     let work = bytes.len() as u64 * BYTE_WORK;
                     take(&mut self.limits.work, work, "work")?;
-                    return Ok(bytes);
+                    return Ok((bytes, source.name()));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -440,7 +521,7 @@ mod tests {
     use crate::bsp::{Bsp, MapBuilder};
     use crate::collision::{SolidOptions, World};
     use crate::content::{map_search_path, ContentError, Source};
-    use crate::props::{write_mdl, write_phy, LoadReport};
+    use crate::props::{write_mdl, write_phy, LoadReport, ModelResult};
     use crate::testmaps::box_piece;
 
     const POST: &str = "models/post.mdl";
@@ -511,6 +592,12 @@ mod tests {
             );
             assert_eq!(report.warnings, [expected]);
             assert_eq!(report.left_out, 3);
+            let listed = |wanted: fn(&ModelResult) -> bool| -> usize {
+                let models = report.models.iter().filter(|m| wanted(&m.result));
+                models.map(|m| m.placements).sum()
+            };
+            assert_eq!(listed(|r| *r == ModelResult::LeftOut), 3);
+            assert_eq!(listed(|r| matches!(r, ModelResult::Loaded { .. })), 1);
         }
 
         // These stop before the first one.

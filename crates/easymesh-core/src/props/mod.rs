@@ -61,6 +61,49 @@ pub enum SkipReason {
     BadPlacement,
 }
 
+/// The kind of a prop, which decides the option that it takes to collide with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PropKind {
+    Static,
+    /// Fixed props that are entities, and doors.
+    Dynamic,
+    Loose,
+}
+
+/// What became of the props that show one model, are of one kind and ended up
+/// the same way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOutcome {
+    /// As in `LoadReport::skipped`.
+    pub model: String,
+    pub kind: PropKind,
+    /// How many props this is about.
+    pub placements: usize,
+    pub result: ModelResult,
+    /// The source that the model file was read from; `None` if it was not read.
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelResult {
+    /// The props are in the world.
+    Loaded {
+        /// The collision brushes of a prop. If props differ in this or in
+        /// `boxed`, the largest number is given.
+        pieces: usize,
+        /// How many of those are only the box around their piece.
+        boxed: usize,
+        /// Parts of the collision file could not be read.
+        damaged: bool,
+        /// They collide with the box around the model, so their collision file
+        /// was not read.
+        bounding_box: bool,
+    },
+    Skipped(SkipReason),
+    /// A limit was reached, which a warning explains.
+    LeftOut,
+}
+
 /// What became of the props when a map's collision world was made.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadReport {
@@ -85,6 +128,9 @@ pub struct LoadReport {
     pub damaged_models: usize,
     /// Things that concern the props as a whole, for the user to read.
     pub warnings: Vec<String>,
+    /// Every prop that was to be in the world, placed or not. In order of model,
+    /// then kind.
+    pub models: Vec<ModelOutcome>,
 }
 
 /// How a prop collides.

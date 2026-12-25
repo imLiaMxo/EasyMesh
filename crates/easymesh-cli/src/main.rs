@@ -1,5 +1,6 @@
-//! The command-line tool: `generate` and `info`.
+//! The command-line tool: `generate`, `info`, `props` and `where`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,12 +10,13 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use clap::{Args, Parser, Subcommand};
 use easymesh_core::{
-    generate,
+    generate, map_search_path,
     nav::{NAV_SUBVERSION, NAV_VERSION},
     read_nav,
     save::save_replacing,
-    write_nav, Bsp, GenControl, GenError, GenOptions, NavMesh, Phase, Progress, SolidOptions,
-    World,
+    steam::{self, GmodInstall},
+    write_nav, Bsp, GenControl, GenError, GenOptions, LoadReport, ModelOutcome, ModelResult,
+    NavMesh, Phase, Progress, PropError, PropKind, SearchPath, SkipReason, SolidOptions, World,
 };
 use time::OffsetDateTime;
 
@@ -35,6 +37,30 @@ enum Command {
         #[arg(value_name = "FILE.nav")]
         file: PathBuf,
     },
+    /// List what became of each prop model of a map
+    Props {
+        #[arg(value_name = "MAP.bsp")]
+        map: PathBuf,
+        #[command(flatten)]
+        game: GameArgs,
+    },
+    /// Show where Garry's Mod and other games were found
+    Where {
+        /// The GarrysMod folder, instead of looking for it
+        #[arg(long, value_name = "FOLDER")]
+        game: Option<PathBuf>,
+    },
+}
+
+/// Where the game's content comes from.
+#[derive(Args)]
+struct GameArgs {
+    /// The GarrysMod folder [default: found through Steam]
+    #[arg(long, value_name = "FOLDER", conflicts_with = "no_game")]
+    game: Option<PathBuf>,
+    /// Use only the files packed into the map
+    #[arg(long)]
+    no_game: bool,
 }
 
 // The values are checked by the library, so negative ones are let through to it.
@@ -63,18 +89,30 @@ struct GenerateArgs {
     /// Do not make areas on the tops of fences
     #[arg(long)]
     no_fence_tops: bool,
+    #[command(flatten)]
+    game: GameArgs,
+    /// Do not collide with static props
+    #[arg(long)]
+    no_static_props: bool,
+    /// Also collide with fixed entity props and prop doors
+    #[arg(long)]
+    dynamic_props: bool,
+    /// Also collide with loose physics props
+    #[arg(long)]
+    loose_props: bool,
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Generate(args) => run_generate(&args),
         Command::Info { file } => run_info(&file),
+        Command::Props { map, game } => run_props(&map, &game),
+        Command::Where { game } => run_where(game.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            // There is nowhere left to report a failure to write this.
-            let _ = writeln!(io::stderr(), "error: {error:#}");
+            note(&format!("error: {error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -96,7 +134,9 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     }
     let solid = SolidOptions {
         brush_entities: !args.no_brush_entities,
-        ..SolidOptions::default()
+        static_props: !args.no_static_props,
+        dynamic_props: args.dynamic_props,
+        loose_props: args.loose_props,
     };
 
     let map = &args.map;
@@ -107,9 +147,9 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     if would_overwrite(&path, map) {
         bail!("the output would overwrite the map itself");
     }
-    let bytes = fs::read(map).with_context(|| format!("cannot read {}", map.display()))?;
-    let bsp = Bsp::parse(&bytes).with_context(|| map.display().to_string())?;
-    let world = World::from_bsp(&bsp, &solid);
+    let install = find_install(&args.game)?;
+    let bsp = read_map(map)?;
+    let (world, report) = load_world(&bsp, install.as_ref(), &solid);
     let out = generate(&bsp, &world, &opts, &mut Reporter::default()).map_err(name_flags)?;
 
     // All of it is made before the disk is touched.
@@ -131,7 +171,245 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     if stats.seed_fallback {
         summary += &format!("started from {} (no info_player_start)\n", stats.seed_class);
     }
+    summary += &describe_props(&report);
     print(&summary)
+}
+
+fn read_map(map: &Path) -> anyhow::Result<Bsp> {
+    let bytes = fs::read(map).with_context(|| format!("cannot read {}", map.display()))?;
+    Bsp::parse(&bytes).with_context(|| map.display().to_string())
+}
+
+/// The install in a folder that the user picked, with every library that Steam
+/// is known to have.
+fn install_at(folder: &Path) -> anyhow::Result<GmodInstall> {
+    let Some(mut install) = GmodInstall::from_root(folder.to_path_buf()) else {
+        bail!(
+            "{} is not a Garry's Mod folder (expected garrysmod/garrysmod_dir.vpk inside it)",
+            folder.display()
+        );
+    };
+    install.add_libraries(&steam::detect().libraries);
+    Ok(install)
+}
+
+/// The install to take content from, if any.
+fn find_install(args: &GameArgs) -> anyhow::Result<Option<GmodInstall>> {
+    match &args.game {
+        _ if args.no_game => Ok(None),
+        Some(folder) => install_at(folder).map(Some),
+        None => Ok(steam::detect().gmod),
+    }
+}
+
+/// Makes the collision world of a map and tells the user what was wrong on the
+/// way.
+fn load_world(
+    bsp: &Bsp,
+    install: Option<&GmodInstall>,
+    options: &SolidOptions,
+) -> (World, LoadReport) {
+    let (game, game_warnings) = match install {
+        Some(install) => install.search_path(),
+        None => {
+            note("game content: not found (props without packed models are ignored)");
+            (SearchPath::default(), Vec::new())
+        }
+    };
+    let (content, map_warning) = map_search_path(bsp, game);
+    map_warning
+        .iter()
+        .chain(&game_warnings)
+        .for_each(|w| warn(w));
+    let (world, report) = World::from_bsp_with_content(bsp, &content, options);
+    report.warnings.iter().for_each(|w| warn(w));
+    (world, report)
+}
+
+/// The lines of the `generate` summary that are about props.
+fn describe_props(report: &LoadReport) -> String {
+    let mut text = format!(
+        "props: {} static, {} dynamic, {} loose\n",
+        report.static_props, report.dynamic_props, report.loose_props
+    );
+    let skipped: usize = report.skipped.iter().map(|(.., count)| count).sum();
+    if skipped > 0 {
+        let models: BTreeSet<&str> = report.skipped.iter().map(|(m, ..)| m.as_str()).collect();
+        text += &format!(
+            "skipped: {skipped} props across {} models (run \"easymesh-cli props\" for the list)\n",
+            models.len()
+        );
+    }
+    if report.left_out > 0 {
+        text += &format!(
+            "left out: {} props (limits reached; see warnings)\n",
+            report.left_out
+        );
+    }
+    if report.damaged_models > 0 {
+        text += &format!(
+            "damaged: {} models lost part of their collision\n",
+            report.damaged_models
+        );
+    }
+    text
+}
+
+fn run_props(map: &Path, game: &GameArgs) -> anyhow::Result<()> {
+    let install = find_install(game)?;
+    let bsp = read_map(map)?;
+    let everything = SolidOptions {
+        brush_entities: true,
+        static_props: true,
+        dynamic_props: true,
+        loose_props: true,
+    };
+    let (_, report) = load_world(&bsp, install.as_ref(), &everything);
+    print(&list_models(report.models))
+}
+
+/// What `props` prints: a line for each entry, most placements first, with tabs
+/// between the columns, then the totals.
+fn list_models(mut models: Vec<ModelOutcome>) -> String {
+    // Stable, so the kinds of a model stay in their order.
+    models.sort_by(|a, b| {
+        let by_count = b.placements.cmp(&a.placements);
+        by_count.then_with(|| a.model.cmp(&b.model))
+    });
+    let mut text = String::new();
+    let (mut ok, mut skipped, mut left_out) = (0, 0, 0);
+    for entry in &models {
+        let count = entry.placements;
+        match entry.result {
+            ModelResult::Loaded { .. } => ok += count,
+            ModelResult::Skipped(_) => skipped += count,
+            ModelResult::LeftOut => left_out += count,
+        }
+        let kind = match entry.kind {
+            PropKind::Static => "static",
+            PropKind::Dynamic => "dynamic",
+            PropKind::Loose => "loose",
+        };
+        text += &format!(
+            "{count}\t{kind}\t{}\t{}\t[{}]\n",
+            one_line(&describe_result(&entry.result)),
+            one_line(&entry.model),
+            one_line(entry.source.as_deref().unwrap_or("-")),
+        );
+    }
+    let names: BTreeSet<&str> = models.iter().map(|m| m.model.as_str()).collect();
+    text += &format!(
+        "\n{} models, {} placements: {ok} ok, {skipped} skipped, {left_out} left out\n",
+        names.len(),
+        ok + skipped + left_out
+    );
+    text
+}
+
+/// The outcome column of `props`.
+fn describe_result(result: &ModelResult) -> String {
+    match result {
+        &ModelResult::Loaded {
+            pieces,
+            boxed,
+            damaged,
+            bounding_box,
+        } => {
+            let mut text = format!("ok {pieces} pieces");
+            if bounding_box {
+                text += " (bounding box)";
+            }
+            if boxed > 0 {
+                text += &format!(" ({boxed} boxed)");
+            }
+            if damaged {
+                text += " (damaged)";
+            }
+            text
+        }
+        ModelResult::Skipped(reason) => describe_skip(reason),
+        ModelResult::LeftOut => "left out (see warnings)".to_owned(),
+    }
+}
+
+fn describe_skip(reason: &SkipReason) -> String {
+    match reason {
+        SkipReason::ModelNotFound => "model not found".to_owned(),
+        SkipReason::ModelUnreadable(why) => format!("model unreadable: {why}"),
+        SkipReason::CollisionNotFound => "collision file not found".to_owned(),
+        SkipReason::CollisionUnreadable(PropError::UnsupportedCollision(what)) => {
+            format!("collision file unreadable: {what}")
+        }
+        SkipReason::CollisionUnreadable(why) => format!("collision file unreadable: {why}"),
+        SkipReason::ChecksumMismatch => "model and collision do not match".to_owned(),
+        SkipReason::NoUsablePieces => "no usable collision pieces".to_owned(),
+        SkipReason::ContentUnreadable(why) => format!("could not be read: {why}"),
+        SkipReason::BadPlacement => "position, angles or scale not usable".to_owned(),
+    }
+}
+
+fn run_where(game: Option<&Path>) -> anyhow::Result<()> {
+    let (install, libraries, tried) = match game {
+        Some(folder) => {
+            let install = install_at(folder)?;
+            let libraries = install.libraries.clone();
+            (Some(install), libraries, Vec::new())
+        }
+        None => {
+            let found = steam::detect();
+            let libraries = match &found.gmod {
+                Some(install) => install.libraries.clone(),
+                None => found.libraries,
+            };
+            (found.gmod, libraries, found.tried)
+        }
+    };
+    let mut text = match &install {
+        Some(install) => format!("garrysmod: {}\n", shown(&install.root)),
+        None => "garrysmod: not found\n".to_owned(),
+    };
+    // A library that Steam lists may be on a drive that is not there.
+    for library in libraries.iter().filter(|l| l.is_dir()) {
+        text += &format!("library: {}\n", shown(library));
+    }
+    let mut sources = 0;
+    if let Some(install) = &install {
+        for game in install.other_games() {
+            text += &format!("game: {} ({})\n", game.name, shown(&game.root));
+        }
+        let (search, warnings) = install.search_path();
+        warnings.iter().for_each(|w| warn(w));
+        sources = search.sources().count();
+    }
+    text += &format!("sources: {sources}\n");
+    if install.is_none() {
+        text += "looked in:\n";
+        for place in &tried {
+            text += &format!("  {}\n", one_line(place));
+        }
+    }
+    print(&text)
+}
+
+/// A path as it is printed.
+fn shown(path: &Path) -> String {
+    one_line(&path.display().to_string())
+}
+
+/// Text from files and maps may hold characters that would break the layout of
+/// the output, or control the terminal.
+fn one_line(text: &str) -> String {
+    text.replace(char::is_control, "?")
+}
+
+/// Writes a line to stderr.
+fn note(line: &str) {
+    // There is nowhere left to report a failure to write this.
+    let _ = writeln!(io::stderr(), "{}", one_line(line));
+}
+
+fn warn(warning: &str) {
+    note(&format!("warning: {warning}"));
 }
 
 /// The time as it is put in the name of a backup.
@@ -281,6 +559,49 @@ mod tests {
         // 2026-03-04 05:06:07 UTC.
         let now = OffsetDateTime::from_unix_timestamp(1_772_600_767).unwrap();
         assert_eq!(backup_stamp(now), "2026-03-04_0506");
+    }
+
+    #[test]
+    fn skip_reasons_are_in_plain_words() {
+        let legacy = PropError::UnsupportedCollision("legacy solid");
+        for (reason, words) in [
+            (SkipReason::ModelNotFound, "model not found"),
+            (SkipReason::CollisionNotFound, "collision file not found"),
+            (
+                SkipReason::CollisionUnreadable(legacy),
+                "collision file unreadable: legacy solid",
+            ),
+            (
+                SkipReason::CollisionUnreadable(PropError::Truncated),
+                "collision file unreadable: the file is cut short or refers past its end",
+            ),
+            (
+                SkipReason::ModelUnreadable(PropError::UnsupportedModelVersion(9)),
+                "model unreadable: unsupported model version 9",
+            ),
+            (
+                SkipReason::ChecksumMismatch,
+                "model and collision do not match",
+            ),
+            (SkipReason::NoUsablePieces, "no usable collision pieces"),
+            (
+                SkipReason::BadPlacement,
+                "position, angles or scale not usable",
+            ),
+        ] {
+            assert_eq!(describe_skip(&reason), words);
+        }
+    }
+
+    #[test]
+    fn outcomes_mention_boxed_pieces_and_damage() {
+        let loaded = ModelResult::Loaded {
+            pieces: 3,
+            boxed: 2,
+            damaged: true,
+            bounding_box: false,
+        };
+        assert_eq!(describe_result(&loaded), "ok 3 pieces (2 boxed) (damaged)");
     }
 
     #[test]

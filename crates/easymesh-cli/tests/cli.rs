@@ -1,17 +1,22 @@
 //! Runs the built binary on maps in a temporary directory.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use easymesh_core::bsp::MapBuilder;
-use easymesh_core::testmaps::{empty_room, flat_room, ladder_room};
+use easymesh_core::content::write_vpk;
+use easymesh_core::props::{write_mdl, write_phy, ConvexPiece};
+use easymesh_core::testmaps::{box_piece, empty_room, flat_room, ladder_room};
+use glam::{vec3, Vec3};
 use tempfile::TempDir;
 
 fn run(dir: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_easymesh-cli"))
         .args(args)
         .current_dir(dir.path())
+        // Where Steam is looked for, but for the fixed place on Windows.
+        .env("HOME", dir.path())
         .output()
         .unwrap()
 }
@@ -71,15 +76,18 @@ fn assert_summary(line: &str, counts: &str, path: &str) {
 
 const FLAT: &str = "1 areas, 0 connections, 0 ladders, 225 nodes in ";
 const MAGIC: [u8; 4] = [0xCE, 0xFA, 0xED, 0xFE];
+const NO_PROPS: &str = "props: 0 static, 0 dynamic, 0 loose";
+const NOT_FOUND: &str = "game content: not found (props without packed models are ignored)";
 
 #[test]
 fn generate_writes_a_nav_next_to_the_map() {
     let dir = dir_with(flat_room());
-    let stdout = succeed(&dir, &["generate", "room.bsp"]);
-    let [line] = stdout.lines().collect::<Vec<_>>()[..] else {
+    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    let [line, props] = stdout.lines().collect::<Vec<_>>()[..] else {
         panic!("{stdout}");
     };
     assert_summary(line, FLAT, "room.nav");
+    assert_eq!(props, NO_PROPS);
     let nav = fs::read(dir.path().join("room.nav")).unwrap();
     assert_eq!(nav[..4], MAGIC);
 }
@@ -87,12 +95,15 @@ fn generate_writes_a_nav_next_to_the_map() {
 #[test]
 fn progress_goes_to_stderr_one_line_per_phase() {
     let dir = dir_with(flat_room());
-    let out = run(&dir, &["generate", "room.bsp"]);
+    let out = run(&dir, &["generate", "room.bsp", "--no-game"]);
     let lines: Vec<&str> = text(&out.stderr)
         .lines()
         .filter(|l| !l.starts_with("sampling: "))
         .collect();
-    assert_eq!(lines, ["sampling", "creating areas", "finishing"]);
+    assert_eq!(
+        lines,
+        [NOT_FOUND, "sampling", "creating areas", "finishing"]
+    );
 }
 
 #[test]
@@ -105,12 +116,12 @@ fn existing_nav_is_backed_up_not_overwritten() {
         names
     };
 
-    succeed(&dir, &["generate", "room.bsp"]);
+    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
     let first = backups();
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(fs::read(dir.path().join(&first[0])).unwrap(), b"old");
 
-    succeed(&dir, &["generate", "room.bsp"]);
+    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
     assert_eq!(backups().len(), 2);
     assert_eq!(fs::read(dir.path().join(&first[0])).unwrap(), b"old");
 }
@@ -119,8 +130,8 @@ fn existing_nav_is_backed_up_not_overwritten() {
 fn no_tmp_file_is_left_behind() {
     let dir = dir_with(flat_room());
     fs::write(dir.path().join("bad.bsp"), b"nonsense").unwrap();
-    succeed(&dir, &["generate", "room.bsp"]);
-    fail(&dir, &["generate", "bad.bsp"]);
+    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    fail(&dir, &["generate", "bad.bsp", "--no-game"]);
     let names = files(dir.path());
     assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
 }
@@ -130,7 +141,7 @@ fn no_tmp_file_is_left_behind() {
 fn a_tmp_file_that_is_already_there_is_left_alone() {
     let dir = dir_with(flat_room());
     fs::write(dir.path().join("room.nav.tmp"), b"mine").unwrap();
-    succeed(&dir, &["generate", "room.bsp"]);
+    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
     assert_eq!(fs::read(dir.path().join("room.nav.tmp")).unwrap(), b"mine");
     let nav = fs::read(dir.path().join("room.nav")).unwrap();
     assert_eq!(nav[..4], MAGIC);
@@ -141,7 +152,7 @@ fn a_tmp_file_that_is_already_there_is_left_alone() {
 fn failure_leaves_the_existing_nav_alone() {
     let dir = dir_with(empty_room());
     fs::write(dir.path().join("room.nav"), b"old").unwrap();
-    let error = fail(&dir, &["generate", "room.bsp"]);
+    let error = fail(&dir, &["generate", "room.bsp", "--no-game"]);
     assert!(error.contains("no usable spawn point"), "{error}");
     assert_eq!(fs::read(dir.path().join("room.nav")).unwrap(), b"old");
     assert_eq!(files(dir.path()), ["room.bsp", "room.nav"]);
@@ -150,7 +161,7 @@ fn failure_leaves_the_existing_nav_alone() {
 #[test]
 fn info_reports_counts() {
     let dir = dir_with(flat_room());
-    succeed(&dir, &["generate", "room.bsp"]);
+    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
     let size = fs::metadata(dir.path().join("room.bsp")).unwrap().len();
     let stdout = succeed(&dir, &["info", "room.nav"]);
     let lines: Vec<&str> = stdout.lines().collect();
@@ -212,7 +223,7 @@ fn info_on_something_else_is_a_clean_error() {
 fn not_a_bsp_is_a_clean_error() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("notes.bsp"), "just some text\n").unwrap();
-    let out = run(&dir, &["generate", "notes.bsp"]);
+    let out = run(&dir, &["generate", "notes.bsp", "--no-game"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         text(&out.stderr),
@@ -224,10 +235,10 @@ fn not_a_bsp_is_a_clean_error() {
 #[test]
 fn ladders_are_found_when_asked_for() {
     let dir = dir_with(ladder_room(128.0));
-    let stdout = succeed(&dir, &["generate", "room.bsp", "--ladders"]);
+    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game", "--ladders"]);
     assert!(stdout.contains(" 1 ladders, "), "{stdout}");
     assert!(succeed(&dir, &["info", "room.nav"]).contains("\nladders 1\n"));
-    let stdout = succeed(&dir, &["generate", "room.bsp"]);
+    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game"]);
     assert!(stdout.contains(" 0 ladders, "), "{stdout}");
 }
 
@@ -245,7 +256,10 @@ fn an_invalid_option_value_changes_nothing() {
             "--slope-limit must be above 0 and at most 1, not -0.5",
         ),
     ] {
-        let error = fail(&dir, &["generate", "room.bsp", args[0], args[1]]);
+        let error = fail(
+            &dir,
+            &["generate", "room.bsp", "--no-game", args[0], args[1]],
+        );
         assert_eq!(error, format!("error: invalid options: {name}"));
     }
     assert_eq!(fs::read(dir.path().join("room.nav")).unwrap(), b"old");
@@ -260,6 +274,7 @@ fn the_generation_flags_are_accepted() {
         &[
             "generate",
             "room.bsp",
+            "--no-game",
             "--no-brush-entities",
             "--no-spawn-fallback",
             "--no-fence-tops",
@@ -279,8 +294,8 @@ fn output_can_go_to_another_directory() {
     fs::create_dir(dir.path().join("maps")).unwrap();
     let path = Path::new("maps").join("other.nav");
     let path = path.to_str().unwrap();
-    let stdout = succeed(&dir, &["generate", "room.bsp", "-o", path]);
-    assert_summary(stdout.trim_end(), FLAT, path);
+    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game", "-o", path]);
+    assert_summary(stdout.lines().next().unwrap(), FLAT, path);
     assert_eq!(files(&dir.path().join("maps")), ["other.nav"]);
     assert_eq!(files(dir.path()), ["maps", "room.bsp"]);
 }
@@ -288,7 +303,16 @@ fn output_can_go_to_another_directory() {
 #[test]
 fn a_missing_output_directory_is_a_clean_error() {
     let dir = dir_with(flat_room());
-    let error = fail(&dir, &["generate", "room.bsp", "-o", "nowhere/room.nav"]);
+    let error = fail(
+        &dir,
+        &[
+            "generate",
+            "room.bsp",
+            "--no-game",
+            "-o",
+            "nowhere/room.nav",
+        ],
+    );
     assert!(error.contains("nowhere"), "{error}");
     assert_eq!(files(dir.path()), ["room.bsp"]);
 }
@@ -297,7 +321,7 @@ fn a_missing_output_directory_is_a_clean_error() {
 fn a_directory_is_not_replaced_by_the_output() {
     let dir = dir_with(flat_room());
     fs::create_dir(dir.path().join("maps")).unwrap();
-    let error = fail(&dir, &["generate", "room.bsp", "-o", "maps"]);
+    let error = fail(&dir, &["generate", "room.bsp", "--no-game", "-o", "maps"]);
     assert!(error.contains("is a directory"), "{error}");
     assert_eq!(files(dir.path()), ["maps", "room.bsp"]);
 }
@@ -309,16 +333,20 @@ fn a_fallback_spawn_is_reported() {
         ("origin", "-100 0 1"),
     ];
     let dir = dir_with(empty_room().entity(&spawn));
-    let stdout = succeed(&dir, &["generate", "room.bsp"]);
-    let [summary, note] = stdout.lines().collect::<Vec<_>>()[..] else {
+    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    let [summary, note, props] = stdout.lines().collect::<Vec<_>>()[..] else {
         panic!("{stdout}");
     };
+    assert_eq!(props, NO_PROPS);
     assert_summary(summary, FLAT, "room.nav");
     assert_eq!(
         note,
         "started from info_player_terrorist (no info_player_start)"
     );
-    let error = fail(&dir, &["generate", "room.bsp", "--no-spawn-fallback"]);
+    let error = fail(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--no-spawn-fallback"],
+    );
     assert!(error.contains("no usable spawn point"), "{error}");
 }
 
@@ -327,7 +355,7 @@ fn a_fallback_spawn_is_reported() {
 fn assert_refused(dir: &TempDir, map: &str, args: &[&str]) {
     let before = fs::read(dir.path().join(map)).unwrap();
     let names = files(dir.path());
-    let error = fail(dir, &[&["generate", map], args].concat());
+    let error = fail(dir, &[&["generate", map, "--no-game"], args].concat());
     assert_eq!(error, "error: the output would overwrite the map itself");
     assert_eq!(fs::read(dir.path().join(map)).unwrap(), before);
     assert_eq!(files(dir.path()), names);
@@ -368,4 +396,464 @@ fn usage_errors_exit_with_2() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(run(&dir, &["generate"]).status.code(), Some(2));
     assert_eq!(run(&dir, &["frobnicate"]).status.code(), Some(2));
+}
+
+// Names that no real install has, so that one cannot change the results.
+const PILLAR: &str = "models/easymesh_test/pillar.mdl";
+const BROKEN: &str = "models/easymesh_test/broken.mdl";
+const MISSING: &str = "models/easymesh_test/missing.mdl";
+const CHECKSUM: i32 = 77;
+/// The name of the fake install, relative to the directory of a test.
+const GAME: &str = "GarrysMod";
+
+/// 64 wide, 64 deep and 128 high.
+fn pillar() -> ConvexPiece {
+    box_piece(vec3(-32., -32., 0.), vec3(32., 32., 128.))
+}
+
+/// The two files of a model that collides as `pieces`.
+fn model_files(path: &str, pieces: Vec<ConvexPiece>) -> [(String, Vec<u8>); 2] {
+    let mdl = write_mdl(vec3(-32., -32., 0.), vec3(32., 32., 128.), CHECKSUM);
+    let phy = write_phy(CHECKSUM, &[pieces]);
+    [(path.to_owned(), mdl), (path.replace(".mdl", ".phy"), phy)]
+}
+
+/// Makes a Garry's Mod folder at `root` whose archive holds `files`.
+fn install(root: &Path, files: &[(String, Vec<u8>)]) -> PathBuf {
+    let garrysmod = root.join("garrysmod");
+    fs::create_dir_all(&garrysmod).unwrap();
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (&p[..], &b[..])).collect();
+    write_vpk(&garrysmod, "garrysmod", 2, &files, None);
+    root.to_owned()
+}
+
+/// A directory holding `room.bsp` and an install with the pillar model.
+fn dir_with_game(map: MapBuilder) -> TempDir {
+    let dir = dir_with(map);
+    install(&dir.path().join(GAME), &model_files(PILLAR, vec![pillar()]));
+    dir
+}
+
+fn static_prop(map: MapBuilder, model: &str) -> MapBuilder {
+    map.static_prop(model, Vec3::ZERO, Vec3::ZERO, 6)
+}
+
+fn entity_prop(class: &str, model: &str) -> MapBuilder {
+    let pairs = [
+        ("classname", class),
+        ("model", model),
+        ("solid", "6"),
+        ("origin", "0 0 0"),
+    ];
+    flat_room().entity(&pairs)
+}
+
+/// Generates and returns the lines of stdout and of stderr without progress.
+fn generate(dir: &TempDir, args: &[&str]) -> (Vec<String>, Vec<String>) {
+    let out = run(dir, &[&["generate", "room.bsp"], args].concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let lines = |bytes| text(bytes).lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut errors = lines(&out.stderr);
+    errors.retain(|l| !l.starts_with("sampling") && l != "creating areas" && l != "finishing");
+    (lines(&out.stdout), errors)
+}
+
+fn areas(stdout: &[String]) -> usize {
+    stdout[0].split_once(" areas, ").unwrap().0.parse().unwrap()
+}
+
+#[test]
+fn generate_with_a_game_folder_collides_with_props() {
+    let dir = dir_with_game(static_prop(flat_room(), PILLAR));
+    let (stdout, stderr) = generate(&dir, &["--game", GAME]);
+    assert!(areas(&stdout) > 1, "{stdout:?}");
+    assert_eq!(stdout[1..], ["props: 1 static, 0 dynamic, 0 loose"]);
+    assert!(stderr.is_empty(), "{stderr:?}");
+}
+
+#[test]
+fn no_game_gives_the_plain_mesh_and_says_so() {
+    let dir = dir_with_game(static_prop(flat_room(), PILLAR));
+    let (stdout, stderr) = generate(&dir, &["--no-game"]);
+    assert_eq!(areas(&stdout), 1);
+    assert_eq!(
+        stdout[1..],
+        [
+            NO_PROPS,
+            "skipped: 1 props across 1 models (run \"easymesh-cli props\" for the list)",
+        ]
+    );
+    assert_eq!(stderr, [NOT_FOUND]);
+}
+
+/// On Windows Steam has a fixed place, which a test cannot move.
+#[cfg(unix)]
+#[test]
+fn without_a_steam_install_generate_says_so_once() {
+    let dir = dir_with(flat_room());
+    let (stdout, stderr) = generate(&dir, &[]);
+    assert_eq!(areas(&stdout), 1);
+    assert_eq!(stderr, [NOT_FOUND]);
+}
+
+#[test]
+fn the_models_packed_into_the_map_need_no_game() {
+    let mut map = static_prop(flat_room(), PILLAR);
+    for (path, bytes) in model_files(PILLAR, vec![pillar()]) {
+        map = map.packed_file(&path, &bytes);
+    }
+    let dir = dir_with(map);
+    let (stdout, _) = generate(&dir, &["--no-game"]);
+    assert!(areas(&stdout) > 1, "{stdout:?}");
+    assert_eq!(stdout[1..], ["props: 1 static, 0 dynamic, 0 loose"]);
+}
+
+#[test]
+fn prop_switches_change_what_blocks() {
+    let check = |map: MapBuilder, flags: &[&str], blocked: bool, counts: &str| {
+        let dir = dir_with_game(map);
+        let (stdout, _) = generate(&dir, &[&["--game", GAME], flags].concat());
+        assert_eq!(areas(&stdout) > 1, blocked, "{flags:?} {stdout:?}");
+        assert_eq!(stdout[1], format!("props: {counts}"), "{flags:?}");
+    };
+    let none = "0 static, 0 dynamic, 0 loose";
+    let fixed = || static_prop(flat_room(), PILLAR);
+    check(fixed(), &["--no-static-props"], false, none);
+
+    let dynamic = || entity_prop("prop_dynamic", PILLAR);
+    check(dynamic(), &[], false, none);
+    check(dynamic(), &["--loose-props"], false, none);
+    check(
+        dynamic(),
+        &["--dynamic-props"],
+        true,
+        "0 static, 1 dynamic, 0 loose",
+    );
+
+    let loose = || entity_prop("prop_physics", PILLAR);
+    check(loose(), &[], false, none);
+    check(loose(), &["--dynamic-props"], false, none);
+    check(
+        loose(),
+        &["--loose-props"],
+        true,
+        "0 static, 0 dynamic, 1 loose",
+    );
+}
+
+#[test]
+fn skipped_props_are_summarised() {
+    let map = static_prop(static_prop(flat_room(), MISSING), BROKEN)
+        .static_prop(MISSING, Vec3::ONE, Vec3::ZERO, 6)
+        // The same model for another reason is not another model.
+        .static_prop(MISSING, vec3(f32::NAN, 0., 0.), Vec3::ZERO, 6);
+    let dir = dir_with_game(map);
+    let (stdout, stderr) = generate(&dir, &["--game", GAME]);
+    assert_eq!(
+        stdout[1..],
+        [
+            NO_PROPS,
+            "skipped: 4 props across 2 models (run \"easymesh-cli props\" for the list)",
+        ]
+    );
+    assert!(stderr.is_empty(), "{stderr:?}");
+}
+
+#[test]
+fn damaged_models_are_counted_and_warned_about() {
+    let flat = ConvexPiece {
+        points: vec![Vec3::ZERO; 4],
+        triangles: vec![[0, 1, 2]],
+    };
+    let dir = dir_with(static_prop(flat_room(), PILLAR));
+    let files = model_files(PILLAR, vec![pillar(), flat]);
+    install(&dir.path().join(GAME), &files);
+    let (stdout, stderr) = generate(&dir, &["--game", GAME]);
+    assert_eq!(
+        stdout[2..],
+        ["damaged: 1 models lost part of their collision"]
+    );
+    assert_eq!(
+        stderr,
+        ["warning: parts of the collision shape of 1 model are missing or damaged"]
+    );
+    let listed = succeed(&dir, &["props", "room.bsp", "--game", GAME]);
+    let line = format!("1\tstatic\tok 1 pieces (damaged)\t{PILLAR}\t[garrysmod_dir.vpk]");
+    assert_eq!(listed.lines().next(), Some(&line[..]));
+}
+
+/// The data of the archive is gone, so no model in it can be read, and after
+/// enough failures the rest are not tried.
+#[test]
+fn props_left_out_at_a_limit_are_counted_and_warned_about() {
+    let mut map = flat_room();
+    let mut files = Vec::new();
+    for i in 0..70 {
+        let path = format!("models/easymesh_test/gone{i:02}.mdl");
+        map = static_prop(map, &path);
+        files.push((path, vec![1; 8]));
+    }
+    let dir = dir_with(map);
+    let garrysmod = dir.path().join(GAME).join("garrysmod");
+    fs::create_dir_all(&garrysmod).unwrap();
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (&p[..], &b[..])).collect();
+    write_vpk(&garrysmod, "garrysmod", 2, &files, Some(100));
+    fs::remove_file(garrysmod.join("garrysmod_000.vpk")).unwrap();
+
+    let (stdout, stderr) = generate(&dir, &["--game", GAME]);
+    assert_eq!(
+        stdout[2..],
+        [
+            "skipped: 64 props across 64 models (run \"easymesh-cli props\" for the list)",
+            "left out: 6 props (limits reached; see warnings)",
+        ]
+    );
+    let warning = "warning: 6 props were left out, because 64 files with models could not be \
+                   read and no more were tried";
+    assert_eq!(stderr, [warning]);
+    let listed = succeed(&dir, &["props", "room.bsp", "--game", GAME]);
+    assert_eq!(
+        listed.lines().last(),
+        Some("70 models, 70 placements: 0 ok, 64 skipped, 6 left out")
+    );
+    assert!(listed.contains("\tleft out (see warnings)\t"), "{listed}");
+    assert!(listed.contains("\tcould not be read: "), "{listed}");
+}
+
+#[test]
+fn unreadable_static_props_are_a_warning() {
+    let dir = dir_with(static_prop(flat_room(), PILLAR));
+    let path = dir.path().join("room.bsp");
+    let mut bytes = fs::read(&path).unwrap();
+    // The length of the static props, after their id, flags, version and
+    // offset. One byte less leaves a record size that no version has.
+    let at = bytes.windows(4).position(|w| w == b"prps").unwrap();
+    bytes[at + 12] -= 1;
+    fs::write(&path, bytes).unwrap();
+    for args in [&["generate"][..], &["props"]] {
+        let out = run(&dir, &[args, &["room.bsp", "--no-game"]].concat());
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.starts_with("warning: ") && l.contains("-byte records is not supported")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn damaged_archives_are_warnings() {
+    let mut map = flat_room().packed_file("a.txt", b"a").build();
+    // The record that ends the archive.
+    let at = map.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+    map[at + 3] = 9;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("room.bsp"), map).unwrap();
+    let game = install(&dir.path().join(GAME), &[]);
+    fs::write(game.join("garrysmod/bad_dir.vpk"), "not a vpk").unwrap();
+
+    for command in ["generate", "props"] {
+        let out = run(&dir, &[command, "room.bsp", "--game", GAME]);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let warned = |what: &str| {
+            let mut lines = stderr.lines();
+            lines.any(|l| l.starts_with("warning: ") && l.contains(what))
+        };
+        assert!(warned("the files packed into the map"), "{stderr}");
+        assert!(warned("bad_dir.vpk was skipped"), "{stderr}");
+    }
+}
+
+#[test]
+fn props_lists_models_with_reasons() {
+    let map = static_prop(static_prop(flat_room(), PILLAR), MISSING)
+        .static_prop(PILLAR, Vec3::ONE, Vec3::ZERO, 6)
+        .static_prop(PILLAR, Vec3::ONE, Vec3::ZERO, 2)
+        // Props of every kind are listed without being asked for.
+        .entity(&[
+            ("classname", "prop_dynamic"),
+            ("model", PILLAR),
+            ("solid", "6"),
+        ])
+        .entity(&[("classname", "prop_physics"), ("model", BROKEN)])
+        // A name that would break the columns.
+        .entity(&[("classname", "prop_physics"), ("model", "a\tb/../c.mdl")]);
+    let dir = dir_with_game(map);
+    let stdout = succeed(&dir, &["props", "room.bsp", "--game", GAME]);
+    let vpk = "[garrysmod_dir.vpk]";
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            format!("2\tstatic\tok 1 pieces\t{PILLAR}\t{vpk}"),
+            "1\tloose\tmodel not found\ta?b/../c.mdl\t[-]".to_owned(),
+            format!("1\tloose\tmodel not found\t{BROKEN}\t[-]"),
+            format!("1\tstatic\tmodel not found\t{MISSING}\t[-]"),
+            format!("1\tstatic\tok 1 pieces (bounding box)\t{PILLAR}\t{vpk}"),
+            format!("1\tdynamic\tok 1 pieces\t{PILLAR}\t{vpk}"),
+            String::new(),
+            "4 models, 7 placements: 4 ok, 3 skipped, 0 left out".to_owned(),
+        ]
+    );
+    // Nothing is generated.
+    assert_eq!(files(dir.path()), [GAME, "room.bsp"]);
+}
+
+#[test]
+fn props_says_when_there_is_no_game() {
+    let dir = dir_with(flat_room());
+    let out = run(&dir, &["props", "room.bsp", "--no-game"]);
+    assert!(out.status.success());
+    assert_eq!(text(&out.stderr), format!("{NOT_FOUND}\n"));
+    assert_eq!(
+        text(&out.stdout),
+        "\n0 models, 0 placements: 0 ok, 0 skipped, 0 left out\n"
+    );
+}
+
+#[test]
+fn where_reports_the_picked_install() {
+    let dir = dir_with_game(flat_room());
+    let stdout = succeed(&dir, &["where", "--game", GAME]);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], format!("garrysmod: {GAME}"));
+    // The loose folder and the archive, and whatever a real Steam adds.
+    let sources = lines.iter().find_map(|l| l.strip_prefix("sources: "));
+    let sources: usize = sources.unwrap().parse().unwrap();
+    assert!(sources >= 2, "{stdout}");
+    assert!(!stdout.contains("looked in:"), "{stdout}");
+    if cfg!(unix) {
+        assert_eq!(lines[1..], ["sources: 2"]);
+    }
+}
+
+#[test]
+fn where_without_steam_says_what_was_tried() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(&dir, &["where"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.starts_with("garrysmod: "), "{stdout}");
+    if cfg!(unix) {
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines[..3],
+            ["garrysmod: not found", "sources: 0", "looked in:"]
+        );
+        let home = dir.path().to_str().unwrap();
+        let tried = &lines[3..];
+        assert!(!tried.is_empty());
+        assert!(
+            tried.iter().all(|l| l.starts_with(&format!("  {home}"))),
+            "{stdout}"
+        );
+        assert!(stdout.contains("appmanifest_4000.acf"), "{stdout}");
+    }
+}
+
+/// Puts a Steam in the home folder `dir`, with a second library that has
+/// Counter-Strike: Source and, if asked for, Garry's Mod.
+#[cfg(target_os = "linux")]
+fn steam(dir: &Path, with_gmod: bool) -> (PathBuf, PathBuf) {
+    let (main, games) = (dir.join(".steam/steam"), dir.join("games"));
+    let manifest = |library: &Path, id: u32, name: &str| {
+        let steamapps = library.join("steamapps");
+        fs::create_dir_all(steamapps.join("common").join(name)).unwrap();
+        let text = format!("\"AppState\" {{ \"installdir\" \"{name}\" }}");
+        fs::write(steamapps.join(format!("appmanifest_{id}.acf")), text).unwrap();
+        steamapps.join("common").join(name)
+    };
+    fs::create_dir_all(main.join("steamapps")).unwrap();
+    let list = format!(
+        "\"libraryfolders\" {{ \"1\" \"{}\" }}",
+        games.to_str().unwrap()
+    );
+    fs::write(main.join("steamapps/libraryfolders.vdf"), list).unwrap();
+    let css = manifest(&games, 240, "Counter-Strike Source");
+    fs::create_dir_all(css.join("cstrike")).unwrap();
+    if with_gmod {
+        let root = manifest(&games, 4000, GAME);
+        install(&root, &model_files(PILLAR, vec![pillar()]));
+    }
+    (main, games)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn where_lists_the_detected_install_libraries_and_games() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, games) = steam(dir.path(), true);
+    let common = games.join("steamapps/common");
+    let found = [
+        format!("garrysmod: {}", common.join(GAME).display()),
+        format!("library: {}", main.display()),
+        format!("library: {}", games.display()),
+        format!(
+            "game: Counter-Strike: Source ({})",
+            common.join("Counter-Strike Source").display()
+        ),
+        "sources: 3".to_owned(),
+    ];
+    let stdout = succeed(&dir, &["where"]);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), found);
+}
+
+/// A folder that is picked has the libraries that Steam knows of too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_picked_folder_outside_the_libraries_still_finds_other_games() {
+    let dir = dir_with(flat_room());
+    let (main, games) = steam(dir.path(), false);
+    let stdout = succeed(&dir, &["where"]);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[..5],
+        [
+            "garrysmod: not found".to_owned(),
+            format!("library: {}", main.display()),
+            format!("library: {}", games.display()),
+            "sources: 0".to_owned(),
+            "looked in:".to_owned(),
+        ]
+    );
+
+    install(&dir.path().join(GAME), &[]);
+    let stdout = succeed(&dir, &["where", "--game", GAME]);
+    assert!(
+        stdout.contains("game: Counter-Strike: Source ("),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("sources: 3\n"), "{stdout}");
+}
+
+#[test]
+fn a_wrong_game_folder_is_a_clean_error() {
+    let dir = dir_with(flat_room());
+    fs::create_dir(dir.path().join("empty")).unwrap();
+    for args in [
+        &["generate", "room.bsp"][..],
+        &["props", "room.bsp"],
+        &["where"],
+    ] {
+        let error = fail(&dir, &[args, &["--game", "empty"]].concat());
+        assert_eq!(
+            error,
+            "error: empty is not a Garry's Mod folder (expected garrysmod/garrysmod_dir.vpk \
+             inside it)"
+        );
+    }
+    assert_eq!(files(dir.path()), ["empty", "room.bsp"]);
+}
+
+#[test]
+fn game_and_no_game_cannot_both_be_given() {
+    let dir = dir_with(flat_room());
+    for command in ["generate", "props"] {
+        let out = run(&dir, &[command, "room.bsp", "--game", "x", "--no-game"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out.stderr).contains("cannot be used with"));
+    }
+    assert_eq!(files(dir.path()), ["room.bsp"]);
 }

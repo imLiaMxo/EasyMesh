@@ -150,6 +150,7 @@ dependencies = [
  "anyhow",
  "clap",
  "easymesh-core",
+ "glam",
  "tempfile",
  "time",
 ]

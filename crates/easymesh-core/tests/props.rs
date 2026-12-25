@@ -15,8 +15,8 @@ use easymesh_core::content::{ContentError, ContentPath, DirSource, Source};
 use easymesh_core::props::{write_mdl, write_phy, ConvexPiece, PropError};
 use easymesh_core::testmaps::fnv1a;
 use easymesh_core::{
-    generate, map_search_path, write_nav, Bsp, GenOptions, GenOutput, LoadReport, NavArea,
-    NoControl, SearchPath, SkipReason, SolidOptions, World,
+    generate, map_search_path, write_nav, Bsp, GenOptions, GenOutput, LoadReport, ModelOutcome,
+    ModelResult, NavArea, NoControl, PropKind, SearchPath, SkipReason, SolidOptions, World,
 };
 use glam::{vec3, Vec3};
 
@@ -94,6 +94,31 @@ fn counts(report: &LoadReport) -> (usize, usize, usize) {
     )
 }
 
+fn loaded(pieces: usize, boxed: usize) -> ModelResult {
+    ModelResult::Loaded {
+        pieces,
+        boxed,
+        damaged: false,
+        bounding_box: false,
+    }
+}
+
+fn outcome(
+    model: &str,
+    kind: PropKind,
+    placements: usize,
+    result: ModelResult,
+    source: Option<&str>,
+) -> ModelOutcome {
+    ModelOutcome {
+        model: model.to_owned(),
+        kind,
+        placements,
+        result,
+        source: source.map(str::to_owned),
+    }
+}
+
 fn prop_entity<'a>(class: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     let mut pairs = vec![("classname", class), ("model", PILLAR)];
     pairs.extend(extra);
@@ -110,9 +135,70 @@ fn a_static_prop_blocks_a_trace_where_its_collision_is() {
     assert_eq!(wall_at(&world, 90.), None);
     let expected = LoadReport {
         static_props: 1,
+        models: vec![outcome(
+            PILLAR,
+            PropKind::Static,
+            1,
+            loaded(1, 0),
+            Some("map"),
+        )],
         ..LoadReport::default()
     };
     assert_eq!(report, expected);
+}
+
+#[test]
+fn every_prop_is_listed_by_model_kind_and_result() {
+    let mut open = box_piece(Vec3::splat(-8.), Vec3::splat(8.));
+    open.triangles.truncate(10);
+    let flat = ConvexPiece {
+        points: vec![Vec3::ZERO; 4],
+        triangles: vec![[0, 1, 2]],
+    };
+    let map = model(flat_room(), PILLAR, pillar());
+    let map = model(map, "models/a.mdl", vec![open, pillar()[0].clone(), flat]);
+    let map = map
+        .static_prop(PILLAR, Vec3::ZERO, Vec3::ZERO, 6)
+        .static_prop(PILLAR, Vec3::ONE, Vec3::ZERO, 6)
+        .static_prop(PILLAR, Vec3::ONE, Vec3::ZERO, 2)
+        .static_prop(PILLAR, vec3(f32::NAN, 0., 0.), Vec3::ZERO, 6)
+        .static_prop("models/a.mdl", Vec3::ZERO, Vec3::ZERO, 6)
+        .static_prop("models/gone.mdl", Vec3::ZERO, Vec3::ZERO, 6)
+        .entity(&prop_entity("prop_dynamic", &[("solid", "6")]))
+        .entity(&prop_entity("prop_physics", &[]));
+    let options = SolidOptions {
+        dynamic_props: true,
+        loose_props: true,
+        ..SolidOptions::default()
+    };
+    let (_, report) = load_with(&parse(map), SearchPath::default(), &options);
+    let bbox = ModelResult::Loaded {
+        pieces: 1,
+        boxed: 0,
+        damaged: false,
+        bounding_box: true,
+    };
+    let damaged = ModelResult::Loaded {
+        pieces: 2,
+        boxed: 1,
+        damaged: true,
+        bounding_box: false,
+    };
+    let gone = ModelResult::Skipped(SkipReason::ModelNotFound);
+    let bad = ModelResult::Skipped(SkipReason::BadPlacement);
+    let map = Some("map");
+    assert_eq!(
+        report.models,
+        [
+            outcome("models/a.mdl", PropKind::Static, 1, damaged, map),
+            outcome("models/gone.mdl", PropKind::Static, 1, gone, None),
+            outcome(PILLAR, PropKind::Static, 2, loaded(1, 0), map),
+            outcome(PILLAR, PropKind::Static, 1, bbox, map),
+            outcome(PILLAR, PropKind::Static, 1, bad, map),
+            outcome(PILLAR, PropKind::Dynamic, 1, loaded(1, 0), map),
+            outcome(PILLAR, PropKind::Loose, 1, loaded(1, 0), map),
+        ]
+    );
 }
 
 #[test]

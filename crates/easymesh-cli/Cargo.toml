@@ -13,4 +13,5 @@ time = { version = "0.3", features = ["local-offset", "formatting"] }
 
 [dev-dependencies]
 easymesh-core = { path = "../easymesh-core", features = ["test-support"] }
+glam = "0.29"
 tempfile = "3"

@@ -4,7 +4,7 @@ use glam::Vec3;
 
 use crate::bsp::{Bsp, BspBrushSide, Entity};
 use crate::content::SearchPath;
-use crate::props::{LoadReport, Placement, PropSolid};
+use crate::props::{LoadReport, Placement, PropKind, PropSolid};
 
 use brush::{Brush, BrushSide};
 use disp::DispMesh;
@@ -246,6 +246,7 @@ impl World {
             report.boxed_pieces = outcome.boxed_pieces;
             report.damaged_models = outcome.damaged_models;
             report.warnings.extend(outcome.warnings);
+            report.models = outcome.models;
         }
 
         let meshes: Vec<_> = bsp
@@ -418,7 +419,9 @@ impl BrushLoader<'_> {
                 angles: prop.angles,
                 scale: prop.scale,
             };
-            let placed = loader.place(&prop.model, prop.solid, &at, None, &mut self.brushes);
+            let kind = PropKind::Static;
+            let brushes = &mut self.brushes;
+            let placed = loader.place(&prop.model, kind, prop.solid, &at, None, brushes);
             self.report.static_props += usize::from(placed);
         }
     }
@@ -475,11 +478,17 @@ impl BrushLoader<'_> {
         let Some((role, solid)) = classify_prop(entity) else {
             return;
         };
-        let (wanted, count) = match role {
-            PropRole::Fixed | PropRole::Door => {
-                (options.dynamic_props, &mut self.report.dynamic_props)
-            }
-            PropRole::Loose => (options.loose_props, &mut self.report.loose_props),
+        let (kind, wanted, count) = match role {
+            PropRole::Fixed | PropRole::Door => (
+                PropKind::Dynamic,
+                options.dynamic_props,
+                &mut self.report.dynamic_props,
+            ),
+            PropRole::Loose => (
+                PropKind::Loose,
+                options.loose_props,
+                &mut self.report.loose_props,
+            ),
         };
         if !wanted {
             return;
@@ -494,7 +503,8 @@ impl BrushLoader<'_> {
         };
         let model = entity.get("model").unwrap_or("");
         let at = prop_placement(entity, solid);
-        let placed = loader.place(model, solid, &at, Some(owner), &mut self.brushes);
+        let brushes = &mut self.brushes;
+        let placed = loader.place(model, kind, solid, &at, Some(owner), brushes);
         *count += usize::from(placed);
     }
 

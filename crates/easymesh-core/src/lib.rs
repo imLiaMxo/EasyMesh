@@ -22,4 +22,4 @@ pub use gen::{
     Stats,
 };
 pub use nav::{read_nav, write_nav, Dir, NavArea, NavAttr, NavError, NavLadder, NavMesh};
-pub use props::{LoadReport, SkipReason};
+pub use props::{LoadReport, ModelOutcome, ModelResult, PropError, PropKind, SkipReason};

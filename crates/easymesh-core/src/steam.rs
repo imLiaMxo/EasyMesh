@@ -41,6 +41,8 @@ const OTHER_GAMES: [(u32, &str, &str); 11] = [
 #[derive(Clone, Debug)]
 pub struct Detection {
     pub gmod: Option<GmodInstall>,
+    /// Every Steam library that is there, whether or not Garry's Mod is in one.
+    pub libraries: Vec<PathBuf>,
     /// Every place looked in, for a "not found" message.
     pub tried: Vec<String>,
 }
@@ -74,6 +76,7 @@ pub fn detect() -> Detection {
     tried.extend(found.tried);
     Detection {
         gmod: found.gmod,
+        libraries: found.libraries,
         tried,
     }
 }
@@ -130,8 +133,11 @@ pub fn detect_from(steam_roots: &[PathBuf]) -> Detection {
     let root = libraries
         .iter()
         .find_map(|library| app_folder(library, GMOD_APP_ID, is_gmod_root, &mut tried));
+    // The given folders are listed whether or not they exist.
+    let found = libraries.iter().filter(|l| l.is_dir()).cloned().collect();
     Detection {
         gmod: root.map(|root| GmodInstall { root, libraries }),
+        libraries: found,
         tried,
     }
 }
@@ -272,6 +278,17 @@ impl GmodInstall {
         let library = enclosing_library(&root);
         let libraries = libraries_of(library.as_slice(), &mut Vec::new());
         Some(GmodInstall { root, libraries })
+    }
+
+    /// Adds libraries known from elsewhere, below those already there. One
+    /// that is there already is not added again.
+    pub fn add_libraries(&mut self, more: &[PathBuf]) {
+        let mut seen: HashSet<PathBuf> = self.libraries.iter().map(|l| identity(l)).collect();
+        for library in more {
+            if self.libraries.len() < MAX_LIBRARIES && seen.insert(identity(library)) {
+                self.libraries.push(library.clone());
+            }
+        }
     }
 
     /// The other Source games installed in the libraries.
@@ -1032,6 +1049,38 @@ mod tests {
         assert_eq!(source_names(&search), ["garrysmod", "garrysmod_dir.vpk"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("secret"), "{warnings:?}");
+    }
+
+    #[test]
+    fn detection_lists_the_libraries_that_are_there() {
+        let tree = Tree::new();
+        let [a, gone] = ["a", "gone"].map(|name| tree.path(name));
+        tree.library_file("steam", &[&a, &gone]);
+        fs::create_dir_all(&a).unwrap();
+
+        // Steam without Garry's Mod.
+        let detection = tree.detect("steam");
+        assert!(detection.gmod.is_none());
+        assert_eq!(detection.libraries, [tree.path("steam"), a.clone()]);
+
+        tree.gmod("a");
+        let detection = tree.detect("steam");
+        assert!(detection.gmod.is_some());
+        assert_eq!(detection.libraries, [tree.path("steam"), a]);
+
+        // No Steam at all.
+        assert!(tree.detect("nowhere").libraries.is_empty());
+    }
+
+    #[test]
+    fn added_libraries_go_below_and_only_once() {
+        let tree = Tree::new();
+        let root = tree.gmod("own");
+        let other = tree.path("other");
+        fs::create_dir_all(&other).unwrap();
+        let mut gmod = GmodInstall::from_root(root).unwrap();
+        gmod.add_libraries(&[other.clone(), tree.path("own"), other.clone()]);
+        assert_eq!(gmod.libraries, [tree.path("own"), other]);
     }
 
     #[test]
