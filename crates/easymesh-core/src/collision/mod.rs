@@ -86,6 +86,9 @@ pub enum TraceFilter {
     None,
     /// Skips the entities whose class is among these `WALK_THRU_` flags.
     WalkThru(u8),
+    /// Skips everything `WalkThru(WALK_THRU_EVERYTHING)` does, and every
+    /// `func_breakable`, even one that cannot be broken.
+    Ground,
 }
 
 /// What counts as solid when a map is loaded.
@@ -109,6 +112,8 @@ struct Owner {
     entity: u32,
     /// The `WALK_THRU_` flag that lets traces through; 0 if none does.
     walk_thru: u8,
+    /// Is a `func_breakable`.
+    breakable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +262,7 @@ impl World {
             Some(SolidBrush { brush, owner }) => {
                 let passes = match (filter, owner) {
                     (TraceFilter::WalkThru(flags), Some(owner)) => owner.walk_thru & flags != 0,
+                    (TraceFilter::Ground, Some(owner)) => owner.breakable || owner.walk_thru != 0,
                     _ => false,
                 };
                 brush.contents & mask != 0 && !passes
@@ -292,6 +298,7 @@ impl BrushLoader<'_> {
             let owner = Owner {
                 entity: i as u32,
                 walk_thru,
+                breakable: entity.classname().eq_ignore_ascii_case("func_breakable"),
             };
             let origin = entity.vec3("origin").unwrap_or_default();
             self.add_model(model, origin, Some(owner));

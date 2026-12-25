@@ -107,7 +107,8 @@ mod tests {
     use super::*;
     use crate::bsp::MapBuilder;
     use crate::gen::options::GenOptions;
-    use crate::gen::test_room::{load, room};
+    use crate::gen::test_support::load;
+    use crate::testmaps::empty_room;
     use glam::{vec3, Vec3};
 
     fn spawn(map: MapBuilder, class: &str, origin: &str) -> MapBuilder {
@@ -121,7 +122,7 @@ mod tests {
 
     #[test]
     fn seed_is_first_player_start_snapped_and_grounded() {
-        let map = spawn(room(), "info_player_terrorist", "0 0 1");
+        let map = spawn(empty_room(), "info_player_terrorist", "0 0 1");
         let map = spawn(map, "info_player_start", "30 -40 1");
         let map = spawn(map, "info_player_start", "100 100 1");
         let c = choose(map, &GenOptions::default());
@@ -135,7 +136,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_other_spawn_classes() {
-        let map = spawn(room(), "info_player_terrorist", "30 -40 1");
+        let map = spawn(empty_room(), "info_player_terrorist", "30 -40 1");
         let c = choose(map, &GenOptions::default());
         assert_eq!(c.seeds.len(), 1);
         assert_eq!(c.class, "info_player_terrorist");
@@ -144,7 +145,7 @@ mod tests {
 
     #[test]
     fn fallback_order_is_by_class_not_by_position_in_the_map() {
-        let map = spawn(room(), "info_player_coop", "0 0 1");
+        let map = spawn(empty_room(), "info_player_coop", "0 0 1");
         let map = spawn(map, "info_player_counterterrorist", "100 100 1");
         let map = spawn(map, "info_player_deathmatch", "50 50 1");
         let c = choose(map, &GenOptions::default());
@@ -154,7 +155,7 @@ mod tests {
 
     #[test]
     fn fallback_can_be_turned_off() {
-        let map = spawn(room(), "info_player_terrorist", "30 -40 1");
+        let map = spawn(empty_room(), "info_player_terrorist", "30 -40 1");
         let opts = GenOptions {
             spawn_fallback: false,
             ..GenOptions::default()
@@ -165,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_map_without_spawns_has_no_seeds() {
-        let c = choose(room(), &GenOptions::default());
+        let c = choose(empty_room(), &GenOptions::default());
         assert!(c.seeds.is_empty() && c.class.is_empty() && !c.fallback);
     }
 
@@ -184,7 +185,7 @@ mod tests {
     // drop that meets nothing gives a seed in mid-air with no normal.
     #[test]
     fn seed_over_the_void_is_kept_a_death_drop_down() {
-        let map = spawn(room(), "info_player_start", "5000 5000 0");
+        let map = spawn(empty_room(), "info_player_start", "5000 5000 0");
         let c = choose(map, &GenOptions::default());
         assert_eq!(c.seeds.len(), 1);
         assert_eq!(c.seeds[0].pos, vec3(5000.0, 5000.0, -400.0));

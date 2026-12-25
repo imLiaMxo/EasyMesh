@@ -145,6 +145,7 @@ name = "easymesh-core"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "easymesh-core",
  "glam",
  "lzma-rs",
  "thiserror",
