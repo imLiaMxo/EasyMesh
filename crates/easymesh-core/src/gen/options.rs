@@ -1,5 +1,7 @@
 //! What can be changed about generation.
 
+use super::MAX_COORD;
+
 /// The size and abilities of whoever will walk the mesh, in map units. The
 /// defaults are the ones GMod generates with.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,8 +142,12 @@ impl HullOptions {
             ("climb_up_height", climb_up_height),
             ("cliff_height", cliff_height),
         ] {
-            if !value.is_finite() || value <= 0.0 {
-                return Err(format!("{name} must be a number above 0, not {value}"));
+            // Searches go up or down these a unit at a time, so they need an end.
+            // NaN fails too.
+            if !(value > 0.0 && value <= MAX_COORD) {
+                return Err(format!(
+                    "{name} must be above 0 and at most {MAX_COORD}, not {value}"
+                ));
             }
         }
         Ok(())
@@ -207,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn hull_numbers_are_finite_and_positive() {
+    fn hull_numbers_have_bounds() {
         type Set = fn(&mut HullOptions, f32);
         let numbers: [(&str, Set); 10] = [
             ("half_width", |h, v| h.half_width = v),
@@ -221,9 +227,16 @@ mod tests {
             ("climb_up_height", |h, v| h.climb_up_height = v),
             ("cliff_height", |h, v| h.cliff_height = v),
         ];
-        let bad = [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let bad = [
+            0.0,
+            -1.0,
+            16384.1,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
         for (name, set) in numbers {
-            check(name, |o, v| set(&mut o.hull, v), &[0.5, 100.0], &bad);
+            check(name, |o, v| set(&mut o.hull, v), &[0.5, 16384.0], &bad);
         }
     }
 
