@@ -339,7 +339,7 @@ impl AreaStore {
     }
 
     /// The areas with a link to or from this one, oldest first.
-    fn linked(&self, id: u32) -> Vec<u32> {
+    pub(super) fn linked(&self, id: u32) -> Vec<u32> {
         let area = self.get(id);
         let lists = area.connect.iter().chain(&area.incoming);
         let mut linked: Vec<u32> = lists.flatten().copied().collect();

@@ -479,14 +479,47 @@ fn ground_outside_the_map_space_is_ignored() {
 
 /// Not a benchmark, but shows if something got far slower. Run with
 /// `cargo test --release --test generate -- --ignored --nocapture`.
-#[test]
-#[ignore = "slow; prints timings"]
-fn large_room_with_pillars() {
-    let map = pillars(open_floor(2000.0), 2000.0, 200.0, 40.0);
+fn print_timing(name: &str, map: MapBuilder) {
     let (bsp, world) = load(&map.build());
     let start = Instant::now();
     let out = generate(&bsp, &world, &GenOptions::default(), &mut NoControl).unwrap();
     let seconds = start.elapsed().as_secs_f32();
     let (nodes, areas) = (out.stats.nodes, out.stats.areas);
-    println!("{nodes} nodes, {areas} areas, {seconds:.2} s");
+    println!("{name}: {nodes} nodes, {areas} areas, {seconds:.2} s");
+}
+
+#[test]
+#[ignore = "slow; prints timings"]
+fn large_room_with_pillars() {
+    let map = pillars(open_floor(2000.0), 2000.0, 200.0, 40.0);
+    print_timing("pillars", map);
+}
+
+/// Rough ground makes many small areas, which merging has to go through.
+#[test]
+#[ignore = "slow; prints timings"]
+fn large_bumpy_terrain() {
+    const HALF: f32 = 4000.0;
+    const TILE: f32 = 1000.0;
+
+    let mut map = player_start(MapBuilder::new(), "12 12 100");
+    for tile in 0..64_usize {
+        let west = (tile % 8) as f32 * TILE - HALF;
+        let north = (tile / 8) as f32 * TILE - HALF;
+        let corners = [(0.0, 0.0), (0.0, TILE), (TILE, TILE), (TILE, 0.0)];
+        let corners = corners.map(|(x, y)| vec3(west + x, north + y, 0.0));
+        let height = |vertex: usize| {
+            let (row, column) = (vertex / 17, vertex % 17);
+            let on_edge = row % 16 == 0 || column % 16 == 0;
+            let noise = (tile * 289 + vertex) * 7919 % 1009;
+            if on_edge {
+                0.0
+            } else {
+                noise as f32 / 40.0
+            }
+        };
+        let heights: Vec<f32> = (0..17 * 17).map(height).collect();
+        map = map.displacement(corners, 4, &heights);
+    }
+    print_timing("bumpy terrain", map);
 }

@@ -1,6 +1,8 @@
 //! Links areas to their neighbours, marks those that take a jump, and merges
 //! what can be one area.
 
+use std::collections::BTreeSet;
+
 use glam::{vec3, Vec3};
 
 use super::area::{Area, AreaStore};
@@ -226,6 +228,13 @@ fn is_jump_area(area: &Area, world: &World, opts: &GenOptions) -> bool {
 /// The result depends on the order, which is the engine's: the oldest area that
 /// can take in a neighbour does so, and then the search starts over.
 ///
+/// Looking at every area again after each merge would take most of the time on
+/// large maps, so this skips those that a merge makes no difference to. Whether
+/// an area can take in a neighbour depends only on itself, the areas it leads
+/// to, and the order it lists them in. A merge changes that only for the area
+/// that grew and for those that now lead to it, so all others that were found
+/// unable to merge still are.
+///
 /// `stop` is asked before every merge whether to give up, which leaves the rest
 /// unmerged.
 pub fn merge_generated_areas(
@@ -234,7 +243,12 @@ pub fn merge_generated_areas(
     opts: &GenOptions,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), Stopped> {
-    while let Some((keep, absorb, side)) = find_merge(nodes, areas, opts) {
+    // The areas that may be able to take in a neighbour, oldest first.
+    let mut unchecked: BTreeSet<u32> = areas.ids().into_iter().collect();
+    while let Some(keep) = unchecked.pop_first() {
+        let Some((absorb, side)) = find_mergeable(keep, nodes, areas, opts) else {
+            continue;
+        };
         if stop() {
             return Err(Stopped);
         }
@@ -244,28 +258,43 @@ pub fn merge_generated_areas(
             kept.corner_nodes[corner as usize] = far[corner as usize];
         }
         areas.finish_merge(keep, absorb, nodes);
+
+        unchecked.remove(&absorb);
+        unchecked.insert(keep);
+        // Those that led to `absorb` now lead to `keep`, so they are here too.
+        unchecked.extend(areas.linked(keep));
     }
     Ok(())
 }
 
-/// The next area that can take in a neighbour, that neighbour, and the side it
-/// is on.
-fn find_merge(nodes: &NodeStore, areas: &AreaStore, opts: &GenOptions) -> Option<(u32, u32, Dir)> {
-    for id in areas.ids() {
-        let area = areas.get(id);
-        for side in [Dir::North, Dir::South, Dir::West, Dir::East] {
-            for &other in &area.connect[side as usize] {
-                if can_merge(area, areas.get(other), side, nodes, opts) {
-                    return Some((id, other, side));
-                }
+/// The first neighbour that this area can take in, and the side it is on.
+fn find_mergeable(
+    id: u32,
+    nodes: &NodeStore,
+    areas: &AreaStore,
+    opts: &GenOptions,
+) -> Option<(u32, Dir)> {
+    let area = areas.get(id);
+    for side in [Dir::North, Dir::South, Dir::West, Dir::East] {
+        for &other in &area.connect[side as usize] {
+            if can_merge(area, areas.get(other), side, nodes, opts) {
+                return Some((other, side));
             }
         }
     }
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often `can_merge` was asked.
+    static MERGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `area` can take in `other`, which is on this side of it.
 fn can_merge(area: &Area, other: &Area, side: Dir, nodes: &NodeStore, opts: &GenOptions) -> bool {
+    #[cfg(test)]
+    MERGE_CHECKS.set(MERGE_CHECKS.get() + 1);
     let mergeable = |a: &Area| a.has_nodes() && !a.attributes.contains(NavAttr::NO_MERGE);
     let size = match side {
         Dir::North | Dir::South => area.size_y() + other.size_y(),
@@ -301,14 +330,17 @@ mod tests {
     use glam::{vec3, Vec3};
 
     use super::*;
-    use crate::bsp::MapBuilder;
+    use crate::bsp::{Bsp, MapBuilder};
     use crate::collision::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID};
     use crate::gen::seed::find_ground_for_node;
     use crate::gen::test_support::{
         all, assert_links_consistent, extent, links, load, touches, Tiles, NONE,
     };
     use crate::gen::{build_areas, find_seeds, Area, Sampler, Seed};
-    use crate::testmaps::{flat_room, low_ceiling, ramp_room, two_levels};
+    use crate::testmaps::{
+        empty_room, fence, flat_room, ladder_room, low_ceiling, platform_room, ramp_room,
+        staircase, two_levels,
+    };
 
     fn sample(world: &World, seeds: Vec<Seed>, opts: &GenOptions) -> (NodeStore, AreaStore) {
         let mut sampler = Sampler::new(world, opts, seeds, Vec::new());
@@ -1187,5 +1219,302 @@ mod tests {
         assert_eq!(sizes(Area::size_y).fold(0.0, f32::max), 1250.0);
         let surface: f32 = all(&areas).iter().map(|a| a.size_x() * a.size_y()).sum();
         assert_eq!(surface, 2600.0 * 2600.0);
+    }
+
+    // The search for merges.
+
+    /// The search as the engine does it, from the first area again after every
+    /// merge. It defines the result that `merge_generated_areas` has to give.
+    fn merge_generated_areas_reference(
+        nodes: &mut NodeStore,
+        areas: &mut AreaStore,
+        opts: &GenOptions,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Stopped> {
+        while let Some((keep, absorb, side)) = find_merge(nodes, areas, opts) {
+            if stop() {
+                return Err(Stopped);
+            }
+            let far = areas.get(absorb).corner_nodes;
+            let kept = areas.get_mut(keep);
+            for corner in corners_on(side) {
+                kept.corner_nodes[corner as usize] = far[corner as usize];
+            }
+            areas.finish_merge(keep, absorb, nodes);
+        }
+        Ok(())
+    }
+
+    /// The next area that can take in a neighbour, that neighbour, and the side it
+    /// is on.
+    fn find_merge(
+        nodes: &NodeStore,
+        areas: &AreaStore,
+        opts: &GenOptions,
+    ) -> Option<(u32, u32, Dir)> {
+        for id in areas.ids() {
+            let area = areas.get(id);
+            for side in [Dir::North, Dir::South, Dir::West, Dir::East] {
+                for &other in &area.connect[side as usize] {
+                    if can_merge(area, areas.get(other), side, nodes, opts) {
+                        return Some((id, other, side));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    type Merge = fn(
+        &mut NodeStore,
+        &mut AreaStore,
+        &GenOptions,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<(), Stopped>;
+
+    /// A map's areas as they are before merging.
+    fn unmerged(bsp: &Bsp, world: &World, opts: &GenOptions) -> (NodeStore, AreaStore) {
+        let seeds = find_seeds(world, &bsp.entities, opts).seeds;
+        let (nodes, mut areas) = sample(world, seeds, opts);
+        connect_generated_areas(&nodes, &mut areas, world, opts);
+        mark_player_clip_areas(&mut areas, world, opts);
+        mark_jump_areas(&mut areas, world, opts);
+        (nodes, areas)
+    }
+
+    fn max_area_size(area_max_size: i32) -> GenOptions {
+        GenOptions {
+            area_max_size,
+            ..GenOptions::default()
+        }
+    }
+
+    /// Merges with both searches, up to `limit` times, and compares all there
+    /// is to know about the areas and nodes. Returns the number of merges.
+    fn assert_same_merges(
+        (nodes, areas): &(NodeStore, AreaStore),
+        opts: &GenOptions,
+        limit: usize,
+        what: &str,
+    ) -> usize {
+        let run = |merge: Merge| {
+            let (mut nodes, mut areas) = (nodes.clone(), areas.clone());
+            let mut asked = 0;
+            let result = merge(&mut nodes, &mut areas, opts, &mut || {
+                asked += 1;
+                asked > limit
+            });
+            (nodes, areas, asked, result)
+        };
+        let (nodes, areas, asked, result) = run(merge_generated_areas);
+        let (ref_nodes, ref_areas, ref_asked, ref_result) = run(merge_generated_areas_reference);
+
+        assert_eq!(areas.ids(), ref_areas.ids(), "{what}");
+        // Unlike ==, the debug output tells -0 from 0.
+        for id in areas.ids() {
+            let (area, ref_area) = (areas.get(id), ref_areas.get(id));
+            assert_eq!(format!("{area:?}"), format!("{ref_area:?}"), "{what}");
+        }
+        // This has the grid too.
+        assert!(format!("{areas:?}") == format!("{ref_areas:?}"), "{what}");
+        for id in nodes.iter_newest_first() {
+            let (node, ref_node) = (nodes.get(id), ref_nodes.get(id));
+            let state = (node.area, node.covered);
+            assert_eq!(state, (ref_node.area, ref_node.covered), "{what}: {id:?}");
+        }
+        assert_eq!((asked, result), (ref_asked, ref_result), "{what}");
+        asked.min(limit)
+    }
+
+    /// Numbers that look random but are the same every time.
+    struct Random(u64);
+
+    impl Random {
+        /// A number from 0 up to but not including `end`.
+        fn below(&mut self, end: u32) -> u32 {
+            let next = self.0.wrapping_mul(6_364_136_223_846_793_005);
+            self.0 = next.wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) % u64::from(end)) as u32
+        }
+
+        fn between(&mut self, low: i32, high: i32) -> f32 {
+            (low + self.below((high - low + 1) as u32) as i32) as f32
+        }
+
+        fn pick(&mut self, choices: &[f32]) -> f32 {
+            choices[self.below(choices.len() as u32) as usize]
+        }
+    }
+
+    /// A floor with some of: bumps, pillars, platforms, low ceilings and
+    /// corridors. Half of the maps are bumpy, which gives many small areas that
+    /// are not quite coplanar.
+    fn random_map(random: &mut Random) -> MapBuilder {
+        const TOP: f32 = 200.0;
+
+        let (width, length) = (random.between(150, 350), random.between(150, 350));
+        let start = vec3(width / 2.0, length / 2.0, 80.0);
+        let origin = format!("{} {} {}", start.x, start.y, start.z);
+        let mut map = MapBuilder::new()
+            .solid_box(vec3(0.0, 0.0, -16.0), vec3(width, length, 0.0))
+            .entity(&[("classname", "info_player_start"), ("origin", &origin)]);
+
+        if random.below(2) == 0 {
+            let bump = random.pick(&[4.0, 8.0, 16.0, 25.0, 40.0, 60.0]);
+            let heights: Vec<f32> = (0..9 * 9)
+                .map(|_| 1.0 + bump * random.below(1000) as f32 / 1000.0)
+                .collect();
+            let corners = [(0.0, 0.0), (0.0, length), (width, length), (width, 0.0)];
+            map = map.displacement(corners.map(|(x, y)| vec3(x, y, 0.0)), 3, &heights);
+        }
+
+        let mut boxes = Vec::new();
+        let mut add = |random: &mut Random, sizes: [i32; 2], bottom: f32, top: f32| {
+            let x = random.between(0, width as i32);
+            let y = random.between(0, length as i32);
+            let [size_x, size_y] = [(); 2].map(|()| random.between(sizes[0], sizes[1]));
+            boxes.push((vec3(x, y, bottom), vec3(x + size_x, y + size_y, top)));
+        };
+        if random.below(2) == 0 {
+            for _ in 0..=random.below(6) {
+                add(random, [8, 50], 0.0, TOP);
+            }
+        }
+        if random.below(2) == 0 {
+            for _ in 0..=random.below(4) {
+                let any = random.between(1, 120);
+                let top = random.pick(&[18.0, 40.0, 100.0, any]);
+                add(random, [40, 150], 0.0, top);
+            }
+        }
+        if random.below(2) == 0 {
+            for _ in 0..=random.below(3) {
+                let bottom = random.between(50, 90);
+                add(random, [40, 150], bottom, TOP);
+            }
+        }
+        if random.below(3) == 0 {
+            let spacing = random.between(50, 90);
+            let (from, to) = (random.between(0, 50), length - random.between(0, 50));
+            let mut x = random.between(20, 60);
+            while x < width {
+                boxes.push((vec3(x, from, 0.0), vec3(x + 8.0, to, TOP)));
+                x += spacing;
+            }
+        }
+
+        // Nothing may stand where the player starts.
+        let room = vec3(20.0, 20.0, TOP);
+        for (mins, maxs) in boxes {
+            let clear = mins.cmpge(start + room).any() || maxs.cmple(start - room).any();
+            if clear {
+                map = map.solid_box(mins, maxs);
+            }
+        }
+        map
+    }
+
+    /// Makes some links one-way, which they rarely are between areas that fit.
+    fn remove_some_links(areas: &mut AreaStore, random: &mut Random) {
+        for id in areas.ids() {
+            let linked: Vec<u32> = areas.get(id).connect.iter().flatten().copied().collect();
+            for other in linked {
+                if random.below(10) == 0 {
+                    areas.disconnect(id, other);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_merge_matches_the_reference_on_random_meshes() {
+        let mut random = Random(17);
+        let (mut merges, mut large) = (0, 0);
+        for number in 0..300 {
+            let (bsp, world) = load(random_map(&mut random));
+            let max_size = random.between(1, 50) as i32;
+            // Starting from single cells leaves more to merge.
+            let built_size = if random.below(2) == 0 { 1 } else { max_size };
+            let mut start = unmerged(&bsp, &world, &max_area_size(built_size));
+            if random.below(2) == 0 {
+                remove_some_links(&mut start.1, &mut random);
+            }
+            let opts = max_area_size(max_size);
+            let what = format!("map {number}");
+            let all = assert_same_merges(&start, &opts, usize::MAX, &what);
+            // The mesh has to be the same on the way there as well.
+            let some = random.below(all as u32 + 1) as usize;
+            let what = format!("map {number} after {some} of {all}");
+            assert_same_merges(&start, &opts, some, &what);
+            merges += all;
+            large += usize::from(all >= 50);
+        }
+        // So that this does not quietly become a test of nothing.
+        assert!(
+            merges > 10_000 && large > 100,
+            "{merges} merges, {large} large"
+        );
+    }
+
+    /// Area 1 fits on 2 once that has taken in 3, but 2 does not lead back to 1.
+    #[test]
+    fn an_area_with_a_one_way_link_to_a_merged_one_is_checked_again() {
+        let mut tiles = Tiles::with(&[[0, 0, 2, 1], [0, 1, 1, 2], [1, 1, 2, 2]]);
+        tiles.areas.disconnect(2, 1);
+        tiles.areas.disconnect(3, 1);
+        assert_eq!(tiles.merged(50), [(1, [0, 0, 2, 2])]);
+    }
+
+    #[test]
+    fn fast_merge_matches_the_reference_on_the_shared_maps() {
+        let start = [("classname", "info_player_start"), ("origin", "0 0 1")];
+        for (name, map) in [
+            ("empty_room", empty_room().entity(&start)),
+            ("flat_room", flat_room()),
+            ("two_levels 18", two_levels(18.0)),
+            ("two_levels 40", two_levels(40.0)),
+            ("two_levels 100", two_levels(100.0)),
+            ("ramp_room 0.9", ramp_room(0.9)),
+            ("ramp_room 0.72", ramp_room(0.72)),
+            ("low_ceiling 60", low_ceiling(60.0)),
+            ("staircase", staircase(8, 8.0, 20.0)),
+            ("fence 40", fence(40.0, 8.0)),
+            ("fence 128", fence(128.0, 30.0)),
+            ("platform_room", platform_room(100.0)),
+            ("ladder_room", ladder_room(128.0)),
+        ] {
+            let (bsp, world) = load(map);
+            for (built_with, merged_with) in [(50, 50), (1, 50), (1, 7), (3, 4)] {
+                let start = unmerged(&bsp, &world, &max_area_size(built_with));
+                let what = format!("{name}, {built_with} then {merged_with}");
+                assert_same_merges(&start, &max_area_size(merged_with), usize::MAX, &what);
+            }
+        }
+    }
+
+    /// What is checked again after a merge is along the edge of the area that
+    /// grew. So the checks per area can go up with the size that areas may have,
+    /// but not with the number of areas. Starting over takes about 220 and 90
+    /// per area here, and more in a larger room.
+    #[test]
+    fn merge_does_not_rescan_from_the_start() {
+        let room = MapBuilder::new()
+            .solid_box(vec3(-1000.0, -1000.0, -16.0), vec3(1000.0, 1000.0, 0.0))
+            .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")]);
+        let (bsp, world) = load(room);
+        let start = unmerged(&bsp, &world, &max_area_size(1));
+        let count = start.1.ids().len();
+        assert!(count > 6000, "{count} areas");
+        for (max_size, checks_per_area) in [(10, 30), (50, 70)] {
+            let (mut nodes, mut areas) = start.clone();
+            let opts = max_area_size(max_size);
+            MERGE_CHECKS.set(0);
+            merge_generated_areas(&mut nodes, &mut areas, &opts, &mut || false).unwrap();
+            let checks = MERGE_CHECKS.get();
+            assert!(
+                checks < checks_per_area * count,
+                "{checks} checks for {count} areas of up to {max_size}"
+            );
+        }
     }
 }
