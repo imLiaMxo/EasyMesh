@@ -132,13 +132,20 @@ impl Overlap {
 /// it hits the front of `tri`, unless `trace` already holds an earlier hit.
 /// Returns whether it did.
 ///
-/// Only the front blocks. A box that starts behind the triangle, or across it,
-/// is not stuck and moves on freely, so the solid flags are never touched.
+/// Only the front blocks a moving box. If the box starts behind the triangle or
+/// already overlaps it, the whole sweep ignores this triangle, whichever way it
+/// goes: no hit, and no solid flags. Other triangles can still stop it.
 ///
-/// The hit's normal is the way the triangle faces, even if an edge or a corner
-/// was touched first: it tells the slope of the ground. A hit replaces the rest
-/// of the trace, so `entity` becomes `None`, and `contents` and `surface_flags`
-/// zero.
+/// If `start` equals `end`, this tests the position instead: a box that overlaps
+/// the triangle, from either side, sets `start_solid` and `all_solid`, and is
+/// recorded as a hit at fraction 0 without a normal. Resting exactly against
+/// the face is not overlapping.
+///
+/// The normal of a hit is the way the triangle faces, even if an edge or a
+/// corner was touched first: it tells the slope of the ground. Of displacement
+/// triangles hit at the same fraction, the one that faces the movement most
+/// squarely counts. A hit replaces the rest of the trace, so `entity` becomes
+/// `None`, and `contents` and `surface_flags` zero.
 pub(crate) fn sweep_box_triangle(
     tri: &[Vec3; 3],
     start: Vec3,
@@ -148,9 +155,7 @@ pub(crate) fn sweep_box_triangle(
     trace: &mut Trace,
 ) -> bool {
     let delta = end - start;
-    if delta == Vec3::ZERO {
-        return false;
-    }
+    let moving = delta != Vec3::ZERO;
     // Relative to the box's position, which keeps rounding small.
     let [a, b, c] = tri.map(|v| v - start);
     let Some(normal) = (b - a).cross(c - a).try_normalize() else {
@@ -187,7 +192,7 @@ pub(crate) fn sweep_box_triangle(
 
     let front = clearance(normal);
     let behind = clearance(-normal);
-    if behind >= 0.0 && front < 0.0 {
+    if behind >= 0.0 && front < 0.0 || !moving && front >= 0.0 {
         return false;
     }
     if !overlap.narrow(front, front + approach) || !overlap.narrow(behind, behind - approach) {
@@ -213,10 +218,21 @@ pub(crate) fn sweep_box_triangle(
         }
     }
 
-    let Some(fraction) = overlap.enter else {
-        return false;
+    let (fraction, normal) = if moving {
+        match overlap.enter {
+            Some(enter) if enter < overlap.leave + OVERLAP_SLOP => (enter, normal),
+            _ => return false,
+        }
+    } else {
+        // Nothing keeps them apart.
+        trace.start_solid = true;
+        trace.all_solid = true;
+        (0.0, Vec3::ZERO)
     };
-    if fraction >= overlap.leave + OVERLAP_SLOP || fraction >= trace.fraction {
+    let wins_tie = fraction == trace.fraction
+        && trace.on_displacement
+        && normal.dot(delta) < trace.normal.dot(delta);
+    if fraction >= trace.fraction && !wins_tie {
         return false;
     }
     *trace = Trace {
@@ -280,9 +296,10 @@ mod tests {
     fn sweep(mesh: &DispMesh, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> Trace {
         let mut trace = Trace::miss(end);
         for i in 0..mesh.triangles().len() {
-            let before = trace.fraction;
+            let before = trace;
             let hit = mesh.sweep(i, start, end, mins, maxs, &mut trace);
-            assert_eq!(hit, trace.fraction < before);
+            assert!(trace.fraction <= before.fraction);
+            assert!(hit || trace.fraction == before.fraction);
         }
         trace
     }
@@ -498,11 +515,150 @@ mod tests {
     }
 
     #[test]
-    fn zero_length_sweep_never_hits() {
-        for z in [10., 0., -20., -55., -80.] {
-            let at = vec3(40., 40., z);
-            assert_eq!(sweep(&flat(), at, at, MINS, MAXS), Trace::miss(at));
+    fn moving_sweep_ignores_only_the_triangles_it_starts_across() {
+        let lower = |z: f32| {
+            let mut d = terrain([0.0; 25]);
+            d.verts.iter_mut().for_each(|v| v.z += z);
+            DispMesh::from_bsp(&d).unwrap()
+        };
+        // Starts across the upper surface and drops onto the lower one.
+        let (start, end) = (vec3(40., 40., -20.), vec3(40., 40., -100.));
+        let mut t = sweep(&flat(), start, end, MINS, MAXS);
+        assert_eq!(t, Trace::miss(end));
+        for i in 0..32 {
+            lower(-60.0).sweep(i, start, end, MINS, MAXS, &mut t);
         }
+        assert!((t.endpos.z - (-60.0 + DIST_EPSILON)).abs() < 1e-3);
+        assert!(!t.start_solid && !t.all_solid && t.on_displacement);
+    }
+
+    /// The position test for a box at `at`.
+    fn stand(mesh: &DispMesh, at: Vec3, mins: Vec3, maxs: Vec3) -> Trace {
+        sweep(mesh, at, at, mins, maxs)
+    }
+
+    #[test]
+    fn position_test_finds_a_box_embedded_in_a_hill() {
+        let mut d = terrain(std::array::from_fn(|i| if i == 12 { 32.0 } else { 0.0 }));
+        d.surface_flags = SURF_SKY;
+        let mesh = DispMesh::from_bsp(&d).unwrap();
+        let at = vec3(60., 64., 10.);
+        let expected = Trace {
+            fraction: 0.0,
+            start_solid: true,
+            all_solid: true,
+            contents: CONTENTS_SOLID,
+            surface_flags: SURF_SKY,
+            on_displacement: true,
+            ..Trace::miss(at)
+        };
+        assert_eq!(stand(&mesh, at, MINS, MAXS), expected);
+    }
+
+    #[test]
+    fn position_test_on_flat_terrain() {
+        // Clear above and below; exact contact with a face is clear too.
+        for z in [10., DIST_EPSILON, 0., -55., -80.] {
+            let at = vec3(40., 40., z);
+            assert_eq!(stand(&flat(), at, MINS, MAXS), Trace::miss(at), "{z}");
+        }
+        for z in [-0.01, -20., -54.99] {
+            let t = stand(&flat(), vec3(40., 40., z), MINS, MAXS);
+            assert!(t.start_solid && t.all_solid, "{z}");
+        }
+    }
+
+    #[test]
+    fn position_test_checks_the_headroom_under_a_displacement() {
+        let mut facing_up = terrain([0.0; 25]);
+        facing_up.verts.iter_mut().for_each(|v| v.z = 60.0);
+        let mut facing_down = facing_up.clone();
+        // Swapping rows and columns turns the surface over.
+        for (i, v) in facing_down.verts.iter_mut().enumerate() {
+            *v = facing_up.verts[i % 5 * 5 + i / 5];
+        }
+        for d in [facing_up, facing_down] {
+            let ceiling = DispMesh::from_bsp(&d).unwrap();
+            let at = vec3(40., 40., 0.);
+            let standing = |height| stand(&ceiling, at, MINS, vec3(0.45, 0.45, height));
+            assert!(standing(71.0).start_solid && standing(71.0).all_solid);
+            assert_eq!(standing(55.0), Trace::miss(at));
+        }
+    }
+
+    #[test]
+    fn position_test_keeps_an_earlier_hit() {
+        let at = vec3(40., 40., -20.);
+        let earlier = Trace {
+            fraction: 0.0,
+            contents: 8,
+            entity: Some(3),
+            ..Trace::miss(at)
+        };
+        let mut t = earlier;
+        for i in 0..32 {
+            assert!(!flat().sweep(i, at, at, MINS, MAXS, &mut t));
+        }
+        let expected = Trace {
+            start_solid: true,
+            all_solid: true,
+            ..earlier
+        };
+        assert_eq!(t, expected);
+    }
+
+    #[test]
+    fn crease_reports_the_flat_side() {
+        // A plateau that falls away at 45 degrees, towards either side.
+        for heights in [[32., 32., 32., 0., 0.], [0., 0., 32., 32., 32.]] {
+            let d = terrain(std::array::from_fn(|i| heights[i % 5]));
+            let t = drop_at(&DispMesh::from_bsp(&d).unwrap(), 64., 50., MINS, MAXS);
+            assert_eq!(t.normal.z, 1.0, "{heights:?}");
+            assert!((t.endpos.z - (32.0 + DIST_EPSILON)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn triangle_order_does_not_change_the_ground() {
+        let mut mesh = DispMesh::from_bsp(&terrain(std::array::from_fn(|i| {
+            [0., 32., 32., 16., 0., 0., 16.][i * i % 7]
+        })))
+        .unwrap();
+        let drops = |mesh: &DispMesh| -> Vec<(f32, f32)> {
+            let spots = (0..=32).flat_map(|x| (0..=32).map(move |y| (x, y)));
+            spots
+                .map(|(x, y)| {
+                    let t = drop_at(mesh, x as f32 * 4.0, y as f32 * 4.0, MINS, MAXS);
+                    (t.fraction, t.normal.z)
+                })
+                .collect()
+        };
+        let expected = drops(&mesh);
+        for stride in [31, 7, 13] {
+            // Coprime with the 32 triangles, so this visits each once.
+            mesh.triangles = (0..32)
+                .map(|i| mesh.triangles[(i * stride + 5) % 32])
+                .collect();
+            for (a, b) in drops(&mesh).into_iter().zip(&expected) {
+                assert_eq!(a.0, b.0);
+                assert!((a.1 - b.1).abs() < 1e-6, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tie_with_a_brush_hit_is_left_alone() {
+        let (start, end) = (vec3(40., 40., 50.), vec3(40., 40., -50.));
+        let brush = Trace {
+            on_displacement: false,
+            normal: Vec3::X,
+            ..sweep(&flat(), start, end, MINS, MAXS)
+        };
+        let mut t = brush;
+        for i in 0..32 {
+            assert!(!flat().sweep(i, start, end, MINS, MAXS, &mut t));
+        }
+        assert_eq!(t, brush);
     }
 
     #[test]
@@ -609,6 +765,7 @@ mod tests {
         };
         let mut point = |scale: f32| vec3(random(), random(), random()) * scale;
         let (mut hits, mut misses, mut from_behind, mut inside) = (0, 0, 0, 0);
+        let mut embedded = 0;
         for case in 0..1000 {
             let tri = [point(48.0), point(48.0), point(48.0)];
             if (tri[1] - tri[0]).cross(tri[2] - tri[0]).length() < 50.0 {
@@ -625,6 +782,19 @@ mod tests {
                 let at = start + (end - start) * fraction;
                 overlaps(&tri, at + mins - grow, at + maxs + grow)
             };
+            for i in 0..=8 {
+                let at = start + (end - start) * (i as f32 / 8.0);
+                let mut t = Trace::miss(at);
+                sweep_box_triangle(&tri, at, at, mins, maxs, &mut t);
+                assert_eq!(t.start_solid, t.all_solid);
+                // Rounding may decide either way at the boundary only.
+                if t.start_solid {
+                    assert!(overlaps(&tri, at + mins - ROUNDING, at + maxs + ROUNDING));
+                } else {
+                    assert!(!overlaps(&tri, at + mins + ROUNDING, at + maxs - ROUNDING));
+                }
+                embedded += usize::from(t.start_solid);
+            }
             let steps = || (0..=STEPS).map(|i| i as f32 / STEPS as f32);
 
             let mut t = Trace::miss(end);
@@ -654,6 +824,7 @@ mod tests {
                 misses += 1;
             }
         }
+        assert!(embedded > 200, "{embedded} embedded");
         assert!(
             hits > 100 && misses > 30 && from_behind > 200 && inside > 5,
             "{hits} hits, {misses} misses, {from_behind} from behind, {inside} inside"
