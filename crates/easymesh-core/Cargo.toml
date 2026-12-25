@@ -1,0 +1,14 @@
+[package]
+name = "easymesh-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+bitflags = "2"
+glam = "0.29"
+lzma-rs = "0.3"
+thiserror = "2"
