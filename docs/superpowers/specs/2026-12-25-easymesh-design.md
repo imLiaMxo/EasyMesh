@@ -181,8 +181,8 @@ is not yet confirmed. A search box filters by name. Browse opens any `.bsp`.
 
 ### Presets
 
-- **Mesh only** (default). The walkable mesh, connections, ladders and
-  area flags. Analysis skipped, as with `nav_quicksave 1`.
+- **Mesh only** (default). The walkable mesh, connections and area
+  flags. Analysis skipped, as with `nav_quicksave 1`.
 - **Mesh + hiding spots.** Adds hiding spots and sniper spots.
 - **Full.** Everything in-game `nav_generate` does: hiding spots,
   encounter spots, sniper spots, earliest occupy times and visibility.
@@ -211,6 +211,12 @@ Defaults are GMod's.
 - **Analysis:** hiding spots, sniper spots, encounter spots, earliest
   occupy times, visibility, each a switch.
 - **Opt-in fix:** clean up tiny isolated areas.
+- **Opt-in fix:** find ladders. Valve's published generator only finds
+  ladders in Left 4 Dead maps, so an untouched run writes none. With this
+  on, EasyMesh makes a ladder from each ladder brush and ladder entity in
+  the map, samples from its ends and connects it to the areas at its top
+  and bottom. (Found while building; see "To confirm with the owner
+  in-game".)
 - **Save to:** `garrysmod/maps/` (default), beside the map, or a chosen
   folder.
 - **CPU threads:** automatic, or a fixed number.
@@ -250,8 +256,8 @@ System, Light, Dark and the choice is remembered.
    shapes, match GMod. Collision setup, analysis and visibility use all
    cores.
 5. **Create areas.** Merge samples into rectangular areas, square them
-   up, connect them, build ladders, mark jump, crouch, stair, cliff and
-   obstacle-top areas.
+   up, connect them, mark jump, crouch, stair and obstacle-top areas, and
+   connect ladders if ladder finding is on.
 6. **Analyse** (if enabled): hiding spots, encounter spots, sniper spots,
    occupy times, visibility.
 7. **Write the nav.** Version 16, sub-version 0, with the map file's size
@@ -315,6 +321,9 @@ Each step ends with something that can be checked.
 - Area count and coverage are close to GMod's on the same map.
 - Which nav GMod loads when a workshop addon ships its own and a loose
   one also exists in `garrysmod/maps/`.
+- Whether GMod's own `nav_generate` creates ladders on a map that has
+  one. The published SDK does not; if GMod's fork does, ladder finding
+  should be on by default.
 
 ## Calls made while writing this up (not the owner's decisions)
 
