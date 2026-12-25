@@ -541,10 +541,16 @@ mod tests {
         sampler.into_nodes()
     }
 
-    /// Samples from the map's own spawn.
-    fn sample(map: MapBuilder) -> NodeStore {
+    /// The map with the seed that its own spawn gives.
+    fn load_with_seeds(map: MapBuilder) -> (World, Vec<Seed>) {
         let (bsp, world) = load(map);
         let seeds = find_seeds(&world, &bsp.entities, &GenOptions::default()).seeds;
+        (world, seeds)
+    }
+
+    /// Samples from the map's own spawn.
+    fn sample(map: MapBuilder) -> NodeStore {
+        let (world, seeds) = load_with_seeds(map);
         explore(&world, seeds, Vec::new())
     }
 
@@ -552,13 +558,6 @@ mod tests {
         let ground = find_ground_for_node(world, &GenOptions::default(), vec3(x, y, 1.0));
         let (pos, normal) = ground.expect("the spot is not solid");
         Seed { pos, normal }
-    }
-
-    /// Samples from the floor at x = -100, y = 0, away from what the shared
-    /// maps put over x >= 0.
-    fn sample_from_the_west(map: MapBuilder) -> NodeStore {
-        let (_, world) = load(map);
-        explore(&world, vec![seed_at(&world, -100.0, 0.0)], Vec::new())
     }
 
     /// Every node, oldest first.
@@ -669,8 +668,8 @@ mod tests {
     #[test]
     fn first_node_is_the_seed_and_order_is_depth_first_north() {
         let n = sample(flat_room());
-        let north = (0..=7).map(|i| (0.0, -25.0 * i as f32));
-        let east = (1..=7).map(|i| (25.0 * i as f32, -175.0));
+        let north = (0..=7).map(|i| (-100.0, -25.0 * i as f32));
+        let east = (1..=11).map(|i| (-100.0 + 25.0 * i as f32, -175.0));
         let south = (1..=14).map(|i| (175.0, -175.0 + 25.0 * i as f32));
         let expected: Vec<_> = north.chain(east).chain(south).collect();
         let created: Vec<_> = all(&n).iter().map(|n| (n.pos.x, n.pos.y)).collect();
@@ -705,8 +704,8 @@ mod tests {
 
     #[test]
     fn sampling_is_deterministic() {
-        let (_, world) = load(two_levels(100.0));
-        let run = || explore(&world, vec![seed_at(&world, -100.0, 0.0)], Vec::new());
+        let (world, seeds) = load_with_seeds(two_levels(100.0));
+        let run = || explore(&world, seeds.clone(), Vec::new());
         let (a, b) = (run(), run());
         assert_eq!(a.len(), b.len());
         for (a, b) in all(&a).into_iter().zip(all(&b)) {
@@ -757,7 +756,7 @@ mod tests {
 
     #[test]
     fn step_of_18_is_walked_up() {
-        let n = sample_from_the_west(two_levels(18.0));
+        let n = sample(two_levels(18.0));
         assert_eq!(n.len(), 225);
         let edge = node_at(&n, -25.0, 0.0, 0.0);
         let up = edge.to[Dir::East as usize].expect("linked");
@@ -768,7 +767,7 @@ mod tests {
 
     #[test]
     fn ledge_of_100_is_reached_by_climbing() {
-        let n = sample_from_the_west(two_levels(100.0));
+        let n = sample(two_levels(100.0));
         let edge = node_at(&n, -25.0, 0.0, 0.0);
         let up = edge.to[Dir::East as usize].expect("linked");
         assert!((n.get(up).pos.z - 100.0).abs() < 0.1);
@@ -781,7 +780,7 @@ mod tests {
 
     #[test]
     fn ledge_of_250_is_not_reached() {
-        let n = sample_from_the_west(two_levels(250.0));
+        let n = sample(two_levels(250.0));
         // x from -175 to -25, y from -175 to 175.
         assert_eq!(n.len(), 7 * 15);
         assert!(all(&n).iter().all(|n| n.pos.z < 1.0));
@@ -791,8 +790,8 @@ mod tests {
     // short of the fence.
     #[test]
     fn a_fence_between_two_nodes_is_remembered() {
-        let map = empty_room().solid_box(vec3(10., -200., 0.), vec3(14., 200., 50.));
-        let n = sample_from_the_west(map);
+        let map = flat_room().solid_box(vec3(10., -200., 0.), vec3(14., 200., 50.));
+        let n = sample(map);
         assert_eq!(n.len(), 225);
         let (near, far) = (node_at(&n, 0., 0., 0.), node_at(&n, 25., 0., 0.));
         for (node, dir, start, end) in [
@@ -840,7 +839,7 @@ mod tests {
     // is out of reach.
     #[test]
     fn ceiling_at_40_blocks_sampling() {
-        let n = sample_from_the_west(low_ceiling(40.0));
+        let n = sample(low_ceiling(40.0));
         let nodes = all(&n);
         assert!(!nodes.iter().any(|n| n.pos.x >= 0.0 && n.pos.z < 40.0));
         assert!(nodes
@@ -851,16 +850,16 @@ mod tests {
     // A crate 30 high beside the node: that corner's best ground is on top.
     #[test]
     fn corners_know_the_height_of_what_stands_there() {
-        let map = empty_room().solid_box(vec3(5., 5., 0.), vec3(15., 15., 30.));
-        let n = sample_from_the_west(map);
+        let map = flat_room().solid_box(vec3(5., 5., 0.), vec3(15., 15., 30.));
+        let n = sample(map);
         let node = node_at(&n, 0., 0., 0.);
         assert!((29.0..=31.0).contains(&node.ground_height_above[Corner::SouthEast as usize]));
         assert_eq!(node.crouch, [false; 4]);
         assert_eq!(node.blocked, [false; 4]);
 
         // One that is too high to jump onto blocks its corner.
-        let map = empty_room().solid_box(vec3(5., 5., 0.), vec3(15., 15., 90.));
-        let n = sample_from_the_west(map);
+        let map = flat_room().solid_box(vec3(5., 5., 0.), vec3(15., 15., 90.));
+        let n = sample(map);
         let node = node_at(&n, 0., 0., 0.);
         assert_eq!(node.ground_height_above, [0., 0., 64., 0.]);
         assert_eq!(node.blocked, [false, false, true, false]);
@@ -908,7 +907,7 @@ mod tests {
     fn a_climbed_node_takes_its_surface_from_the_failed_walk() {
         let cover = quad(vec3(0., -200., 104.), vec3(200., 200., 104.));
         let map = two_levels(100.0).displacement(cover, 2, &FLAT);
-        let n = sample_from_the_west(map);
+        let n = sample(map);
         let high: Vec<_> = all(&n)
             .into_iter()
             .filter(|n| n.pos.z > 103.0 && n.pos.z < 105.0)
@@ -922,14 +921,13 @@ mod tests {
     #[test]
     fn ground_hidden_under_a_displacement_is_left_out() {
         let above = quad(vec3(0., -200., 100.), vec3(200., 200., 100.));
-        let (_, world) = load(empty_room().displacement(above, 2, &FLAT));
+        let (world, seeds) = load_with_seeds(flat_room().displacement(above, 2, &FLAT));
         let under = |displacement_test| {
             let opts = GenOptions {
                 displacement_test,
                 ..GenOptions::default()
             };
-            let seeds = vec![seed_at(&world, -100.0, 0.0)];
-            let mut s = Sampler::new(&world, &opts, seeds, Vec::new());
+            let mut s = Sampler::new(&world, &opts, seeds.clone(), Vec::new());
             while s.step() {}
             let n = s.into_nodes();
             n.find(vec3(100.0, 0.0, 0.0)).is_some()
@@ -953,12 +951,12 @@ mod tests {
 
     #[test]
     fn ladder_ends_are_tried_after_the_seeds() {
-        let (_, world) = load(two_levels(250.0));
+        let (world, seeds) = load_with_seeds(two_levels(250.0));
         let ends = vec![
             (vec3(-5.0, 0.0, 0.0), Dir::West),
             (vec3(-5.0, 0.0, 250.0), Dir::West),
         ];
-        let n = explore(&world, vec![seed_at(&world, -100.0, 0.0)], ends);
+        let n = explore(&world, seeds, ends);
         let nodes = all(&n);
         let floor = 7 * 15;
         assert!(nodes[..floor].iter().all(|n| n.pos.z < 1.0));

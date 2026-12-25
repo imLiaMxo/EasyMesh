@@ -17,15 +17,15 @@ pub fn empty_room() -> MapBuilder {
         .solid_box(vec3(-200.0, 200.0, 0.0), vec3(200.0, 216.0, 256.0))
 }
 
-/// `empty_room` with an `info_player_start` in the middle.
+/// `empty_room` with an `info_player_start` at (-100, 0, 1).
+///
+/// That is open floor in the maps below that add something over x >= 0. In
+/// `ramp_room` it is the foot of the ramp, a fraction of a unit up.
 pub fn flat_room() -> MapBuilder {
-    empty_room().entity(&[("classname", "info_player_start"), ("origin", "0 0 1")])
+    empty_room().entity(&[("classname", "info_player_start"), ("origin", "-100 0 1")])
 }
 
 /// `flat_room` with a platform over x >= 0 whose top is at z = `step`.
-///
-/// The player start touches the platform's edge: it is on top of a low
-/// platform, but inside one that is higher than about 36.
 pub fn two_levels(step: f32) -> MapBuilder {
     flat_room().solid_box(vec3(0.0, -200.0, 0.0), vec3(200.0, 200.0, step))
 }
