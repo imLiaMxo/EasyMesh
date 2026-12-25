@@ -2,17 +2,21 @@
 
 use glam::Vec3;
 
-use crate::bsp::{Bsp, BspBrushSide};
+use crate::bsp::{Bsp, BspBrushSide, Entity};
+use crate::content::SearchPath;
+use crate::props::{LoadReport, Placement, PropSolid};
 
 use brush::{Brush, BrushSide};
 use disp::DispMesh;
-use entities::{classify, EntitySolidity};
+use entities::{classify, classify_prop, EntitySolidity, PropRole};
 use index::Index;
+use props::{Limits, PropLoader};
 
 pub mod brush;
 pub mod disp;
 mod entities;
 mod index;
+mod props;
 
 pub use entities::WalkClass;
 
@@ -53,7 +57,7 @@ pub struct Trace {
     pub contents: u32,
     pub surface_flags: u32,
     pub on_displacement: bool,
-    /// Index of the entity that was hit; `None` for the world.
+    /// Index of the entity that was hit; `None` for the world and static props.
     pub entity: Option<u32>,
 }
 
@@ -96,12 +100,21 @@ pub enum TraceFilter {
 pub struct SolidOptions {
     /// Doors, moving platforms and other brushes that belong to entities.
     pub brush_entities: bool,
+    /// Props that are part of the map itself.
+    pub static_props: bool,
+    /// Props that are entities but stay where they are, and doors made of props.
+    pub dynamic_props: bool,
+    /// Props that can be pushed around.
+    pub loose_props: bool,
 }
 
 impl Default for SolidOptions {
     fn default() -> Self {
         SolidOptions {
             brush_entities: true,
+            static_props: true,
+            dynamic_props: true,
+            loose_props: false,
         }
     }
 }
@@ -119,7 +132,7 @@ struct Owner {
 #[derive(Clone, Debug)]
 struct SolidBrush {
     brush: Brush,
-    /// `None` for the world.
+    /// `None` for the world and static props.
     owner: Option<Owner>,
 }
 
@@ -135,7 +148,7 @@ enum Primitive<'a> {
     Triangle(DispTriangle),
 }
 
-/// The box around the brushes of an entity.
+/// The box around the brushes of an entity, be it a prop or made of brushes.
 #[derive(Clone, Copy, Debug)]
 struct EntityBounds {
     entity: u32,
@@ -146,12 +159,13 @@ struct EntityBounds {
 /// Everything solid in a map.
 ///
 /// Brushes and displacement triangles share one numbering: world brushes, then
-/// triangles, then entity brushes, each in file order. Traces test them in that
-/// order, so the lower number wins when two are hit at the same moment. The
-/// engine too traces the world, displacements included, before the entities.
+/// triangles, then static props, then entities, be they props or made of
+/// brushes, each in file order. Traces test them in that order, so the lower
+/// number wins when two are hit at the same moment. The engine too traces the
+/// world, displacements included, before the entities.
 #[derive(Clone, Debug)]
 pub struct World {
-    /// The world's, then those of entities.
+    /// The world's, then those of static props, then those of entities.
     brushes: Vec<SolidBrush>,
     /// How many of `brushes`, from the front, are the world's.
     world_brushes: usize,
@@ -175,25 +189,59 @@ const INDEX_PADDING: f32 = 0.0625;
 const MAX_SHARED_SIDES: usize = 655_360;
 
 impl World {
-    /// Brushes that are broken, meaning that their sides enclose nothing, are
-    /// left out.
+    /// Has no props: those need models, which are not in the map file. Brushes
+    /// that are broken, meaning that their sides enclose nothing, are left out.
     pub fn from_bsp(bsp: &Bsp, options: &SolidOptions) -> World {
+        World::build(bsp, options, None).0
+    }
+
+    /// Like `from_bsp`, but with the props whose models are in `content`. See
+    /// [`map_search_path`](crate::content::map_search_path) for the models that
+    /// come with the map. A prop that cannot be placed is only reported.
+    pub fn from_bsp_with_content(
+        bsp: &Bsp,
+        content: &SearchPath,
+        options: &SolidOptions,
+    ) -> (World, LoadReport) {
+        World::with_limits(bsp, content, options, Limits::default())
+    }
+
+    fn with_limits(
+        bsp: &Bsp,
+        content: &SearchPath,
+        options: &SolidOptions,
+        limits: Limits,
+    ) -> (World, LoadReport) {
+        World::build(bsp, options, Some(PropLoader::new(content, limits)))
+    }
+
+    fn build(bsp: &Bsp, options: &SolidOptions, props: Option<PropLoader>) -> (World, LoadReport) {
         let mut loader = BrushLoader {
             bsp,
             sides_left: bsp.brush_sides.len() + MAX_SHARED_SIDES,
             brushes: Vec::new(),
             entity_bounds: Vec::new(),
+            props,
+            report: LoadReport::default(),
         };
         loader.add_model(0, Vec3::ZERO, None);
         let world_brushes = loader.brushes.len();
-        if options.brush_entities {
-            loader.add_entities();
+        if options.static_props {
+            loader.add_static_props();
         }
+        loader.add_entities(options);
         let BrushLoader {
             brushes,
             entity_bounds,
+            props,
+            mut report,
             ..
         } = loader;
+        if let Some(outcome) = props.map(PropLoader::finish) {
+            report.skipped = outcome.skipped;
+            report.boxed_pieces = outcome.boxed_pieces;
+            report.warnings.extend(outcome.warning);
+        }
 
         let meshes: Vec<_> = bsp
             .displacements
@@ -218,7 +266,7 @@ impl World {
             *mins -= INDEX_PADDING;
             *maxs += INDEX_PADDING;
         }
-        World {
+        let world = World {
             brushes,
             world_brushes,
             meshes,
@@ -226,7 +274,8 @@ impl World {
             entity_bounds,
             bounds,
             index: Index::new(&boxes),
-        }
+        };
+        (world, report)
     }
 
     /// Moves the box `mins..maxs` from `start` to `end` until it touches
@@ -279,7 +328,7 @@ impl World {
         self.trace_hull(start, end, Vec3::ZERO, Vec3::ZERO, mask, filter)
     }
 
-    /// The world's own brushes, not those of entities, that have any of
+    /// The world's own brushes, not those of props or entities, that have any of
     /// `contents`.
     pub fn brushes_with_contents(&self, contents: u32) -> impl Iterator<Item = &Brush> {
         self.brushes[..self.world_brushes]
@@ -346,41 +395,102 @@ struct BrushLoader<'a> {
     brushes: Vec<SolidBrush>,
     /// In entity order, for entities with brushes that could be read.
     entity_bounds: Vec<EntityBounds>,
+    /// `None` if there is no content to take models from.
+    props: Option<PropLoader<'a>>,
+    report: LoadReport,
 }
 
 impl BrushLoader<'_> {
-    fn add_entities(&mut self) {
+    fn add_static_props(&mut self) {
+        let Some(loader) = &mut self.props else {
+            return;
+        };
+        let found = &self.bsp.static_props;
+        self.report.warnings.extend(found.unsupported.clone());
+        for prop in found.props.iter().filter(|p| p.solid != PropSolid::None) {
+            let at = Placement {
+                origin: prop.origin,
+                angles: prop.angles,
+                scale: prop.scale,
+            };
+            let placed = loader.place(&prop.model, prop.solid, &at, None, &mut self.brushes);
+            self.report.static_props += usize::from(placed);
+        }
+    }
+
+    fn add_entities(&mut self, options: &SolidOptions) {
         for (i, entity) in self.bsp.entities.iter().enumerate() {
-            let solidity = classify(entity);
-            let walk_thru = match solidity {
-                EntitySolidity::NotSolid => continue,
-                EntitySolidity::Solid | EntitySolidity::BoundsOnly => 0,
-                EntitySolidity::WalkThru(class) => class.flag(),
-            };
-            // Model 0 is the world, which is there already.
-            let Some(model) = entity.brush_model().filter(|&m| m != 0) else {
-                continue;
-            };
-            let owner = Owner {
-                entity: i as u32,
-                walk_thru,
-                breakable: entity.classname().eq_ignore_ascii_case("func_breakable"),
-            };
-            let origin = entity.vec3("origin").unwrap_or_default();
             let first = self.brushes.len();
-            self.add_model(model, origin, Some(owner));
+            let blocks = if entity.brush_model().is_none() {
+                self.add_entity_prop(i as u32, entity, options);
+                true
+            } else {
+                options.brush_entities && self.add_brush_entity(i as u32, entity)
+            };
             let added = self.brushes[first..].iter();
             if let Some((mins, maxs)) = box_around(added.map(|b| (b.brush.mins, b.brush.maxs))) {
                 self.entity_bounds.push(EntityBounds {
-                    entity: owner.entity,
+                    entity: i as u32,
                     mins,
                     maxs,
                 });
             }
-            if solidity == EntitySolidity::BoundsOnly {
+            if !blocks {
                 self.brushes.truncate(first);
             }
         }
+    }
+
+    /// Returns whether its brushes block anything. If not, only the place that
+    /// they take up matters.
+    fn add_brush_entity(&mut self, index: u32, entity: &Entity) -> bool {
+        let solidity = classify(entity);
+        let walk_thru = match solidity {
+            EntitySolidity::NotSolid => return false,
+            EntitySolidity::Solid | EntitySolidity::BoundsOnly => 0,
+            EntitySolidity::WalkThru(class) => class.flag(),
+        };
+        // Model 0 is the world, which is there already.
+        if let Some(model) = entity.brush_model().filter(|&m| m != 0) {
+            let owner = Owner {
+                entity: index,
+                walk_thru,
+                breakable: entity.classname().eq_ignore_ascii_case("func_breakable"),
+            };
+            let origin = entity.vec3("origin").unwrap_or_default();
+            self.add_model(model, origin, Some(owner));
+        }
+        solidity != EntitySolidity::BoundsOnly
+    }
+
+    fn add_entity_prop(&mut self, index: u32, entity: &Entity, options: &SolidOptions) {
+        let Some(loader) = &mut self.props else {
+            return;
+        };
+        let Some((role, solid)) = classify_prop(entity) else {
+            return;
+        };
+        let (wanted, count) = match role {
+            PropRole::Fixed | PropRole::Door => {
+                (options.dynamic_props, &mut self.report.dynamic_props)
+            }
+            PropRole::Loose => (options.loose_props, &mut self.report.loose_props),
+        };
+        if !wanted {
+            return;
+        }
+        let owner = Owner {
+            entity: index,
+            walk_thru: match role {
+                PropRole::Door => WalkClass::PropDoor.flag(),
+                PropRole::Fixed | PropRole::Loose => 0,
+            },
+            breakable: false,
+        };
+        let model = entity.get("model").unwrap_or("");
+        let at = prop_placement(entity, solid);
+        let placed = loader.place(model, solid, &at, Some(owner), &mut self.brushes);
+        *count += usize::from(placed);
     }
 
     /// Adds the brushes of a model, moved by `origin`.
@@ -407,6 +517,27 @@ impl BrushLoader<'_> {
                 self.brushes.push(SolidBrush { brush, owner });
             }
         }
+    }
+}
+
+/// Where a prop entity stands. Numbers that are there but cannot be read are NaN,
+/// so that the prop is reported rather than put in a wrong place.
+fn prop_placement(entity: &Entity, solid: PropSolid) -> Placement {
+    let vector = |key| match entity.get(key) {
+        Some(_) => entity.vec3(key).unwrap_or(Vec3::NAN),
+        None => Vec3::ZERO,
+    };
+    Placement {
+        origin: vector("origin"),
+        // The engine never turns the bounding box of an entity.
+        angles: match solid {
+            PropSolid::BoundingBox => Vec3::ZERO,
+            _ => vector("angles"),
+        },
+        scale: match entity.get("modelscale") {
+            Some(text) => text.trim().parse().unwrap_or(f32::NAN),
+            None => 1.0,
+        },
     }
 }
 
@@ -771,6 +902,7 @@ mod tests {
         let map = room_map().brush_entity(&[("classname", "func_wall")], &[SLAB]);
         let options = SolidOptions {
             brush_entities: false,
+            ..SolidOptions::default()
         };
         let w = World::from_bsp(&bsp(map), &options);
         assert_eq!(cross(&w, 1., TraceFilter::None).fraction, 1.0);

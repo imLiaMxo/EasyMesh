@@ -96,6 +96,7 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     }
     let solid = SolidOptions {
         brush_entities: !args.no_brush_entities,
+        ..SolidOptions::default()
     };
 
     let map = &args.map;

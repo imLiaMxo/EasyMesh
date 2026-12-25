@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use crate::bsp::Bsp;
+
 mod dir;
 mod gma;
 mod kv;
@@ -100,6 +102,24 @@ pub trait Source: Send + Sync {
     fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath>;
 }
 
+/// What a map can use: the files packed into it, which come first, and then
+/// `rest`. If the map's archive is damaged it is left out, and the second value
+/// says so to the user.
+pub fn map_search_path(bsp: &Bsp, rest: SearchPath) -> (SearchPath, Option<String>) {
+    let mut content = SearchPath::default();
+    let warning = match ZipSource::new(bsp.pakfile.clone(), "map".to_owned()) {
+        Ok(packed) => {
+            content.push(Box::new(packed));
+            None
+        }
+        Err(error) => Some(format!(
+            "the files packed into the map could not be used: {error}"
+        )),
+    };
+    content.sources.extend(rest.sources);
+    (content, warning)
+}
+
 /// The directory that a [`Source::list`] prefix names: `Some(None)` for the
 /// root, and `None` if no directory can have that name.
 fn list_directory(prefix: &str) -> Option<Option<ContentPath>> {
@@ -184,6 +204,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::bsp::MapBuilder;
 
     fn path(raw: &str) -> ContentPath {
         ContentPath::new(raw).unwrap()
@@ -333,5 +354,41 @@ mod tests {
     fn search_path_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<SearchPath>();
+    }
+
+    #[test]
+    fn the_map_s_own_files_come_first() {
+        let packed = MapBuilder::new().packed_file("a.txt", b"map").build();
+        let path = ContentPath::new("a.txt").unwrap();
+        let read = |bsp: &Bsp, rest: SearchPath| {
+            let (content, warning) = map_search_path(bsp, rest);
+            let found = content.read(&path).unwrap();
+            (found.map(|(b, name)| (b, name.to_owned())), warning)
+        };
+        let game = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), b"game").unwrap();
+            let mut rest = SearchPath::default();
+            let source = DirSource::new(dir.path().to_owned(), "game".to_owned());
+            rest.push(Box::new(source));
+            (dir, rest)
+        };
+
+        let mut bsp = Bsp::parse(&packed).unwrap();
+        let (_dir, rest) = game();
+        let from_map = Some((b"map".to_vec(), "map".to_owned()));
+        assert_eq!(read(&bsp, rest), (from_map, None));
+
+        // Damage leaves the rest usable, and is reported.
+        bsp.pakfile = b"PK but not an archive".to_vec();
+        let (_dir, rest) = game();
+        let (found, warning) = read(&bsp, rest);
+        let from_game = Some((b"game".to_vec(), "game".to_owned()));
+        assert_eq!(found, from_game);
+        assert!(warning.unwrap().contains("packed into the map"));
+
+        // Having no packed files is not damage.
+        let bsp = Bsp::parse(&MapBuilder::new().build()).unwrap();
+        assert_eq!(read(&bsp, SearchPath::default()), (None, None));
     }
 }

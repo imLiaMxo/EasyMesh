@@ -1,6 +1,7 @@
-//! Which brush entities block a trace.
+//! Which entities block a trace.
 
 use crate::bsp::Entity;
+use crate::props::PropSolid;
 
 use EntitySolidity::{BoundsOnly, NotSolid, Solid, WalkThru};
 
@@ -114,6 +115,54 @@ pub(crate) fn classify(entity: &Entity) -> EntitySolidity {
             WalkThru(WalkClass::Breakable)
         }
         _ => Solid,
+    }
+}
+
+/// What part a prop entity plays in the map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PropRole {
+    /// Stays where it is.
+    Fixed,
+    Door,
+    /// Can be pushed around.
+    Loose,
+}
+
+// Spawn flags of props.
+const DYNAMIC_NOT_SOLID: i32 = 0x100;
+const PHYSICS_MOTION_DISABLED: i32 = 0x8;
+
+/// How `entity` collides if it is a solid prop: one that shows a model instead
+/// of brushes. Class names are compared without case.
+///
+/// A `prop_dynamic` that starts disabled is still solid, because the engine only
+/// hides it. One without a `solid` key is not.
+pub(crate) fn classify_prop(entity: &Entity) -> Option<(PropRole, PropSolid)> {
+    let class = entity.classname().to_ascii_lowercase();
+    let number = |key| leading_int(entity.get(key).unwrap_or(""));
+    let has_flag = |flag| number("spawnflags") & flag != 0;
+    match class.as_str() {
+        "prop_dynamic" | "prop_dynamic_override" => {
+            let solid = match number("solid") {
+                2 => PropSolid::BoundingBox,
+                6 => PropSolid::Collision,
+                _ => return None,
+            };
+            (!has_flag(DYNAMIC_NOT_SOLID)).then_some((PropRole::Fixed, solid))
+        }
+        "prop_physics"
+        | "prop_physics_multiplayer"
+        | "prop_physics_override"
+        | "prop_physics_respawnable" => {
+            let role = if has_flag(PHYSICS_MOTION_DISABLED) {
+                PropRole::Fixed
+            } else {
+                PropRole::Loose
+            };
+            Some((role, PropSolid::Collision))
+        }
+        "prop_door_rotating" => Some((PropRole::Door, PropSolid::Collision)),
+        _ => None,
     }
 }
 
@@ -276,6 +325,60 @@ mod tests {
             "func_pushable",
         ] {
             assert_eq!(of_class(class), Solid, "{class}");
+        }
+    }
+
+    fn prop(class: &str, pairs: &[(&str, &str)]) -> Option<(PropRole, PropSolid)> {
+        let mut text = format!(r#"{{ "model" "models/a.mdl" "classname" "{class}""#);
+        for (key, value) in pairs {
+            text += &format!(r#" "{key}" "{value}""#);
+        }
+        classify_prop(&parse_entities((text + "}").as_bytes())[0])
+    }
+
+    #[test]
+    fn dynamic_props_go_by_their_solid_key() {
+        let collision = Some((PropRole::Fixed, PropSolid::Collision));
+        let bounds = Some((PropRole::Fixed, PropSolid::BoundingBox));
+        for class in ["prop_dynamic", "Prop_Dynamic_Override"] {
+            assert_eq!(prop(class, &[("solid", "6")]), collision);
+            assert_eq!(prop(class, &[("Solid", "2")]), bounds);
+            assert_eq!(prop(class, &[("solid", "0")]), None);
+            // The engine starts from not solid.
+            assert_eq!(prop(class, &[]), None);
+            // Disabled is only hidden.
+            let disabled = [("solid", "6"), ("StartDisabled", "1")];
+            assert_eq!(prop(class, &disabled), collision);
+            for (flags, expected) in [("255", collision), ("256", None), ("320", None)] {
+                let pairs = [("solid", "6"), ("spawnflags", flags)];
+                assert_eq!(prop(class, &pairs), expected, "{flags}");
+            }
+        }
+    }
+
+    #[test]
+    fn physics_props_are_loose_unless_frozen() {
+        for class in [
+            "prop_physics",
+            "prop_physics_multiplayer",
+            "prop_physics_override",
+            "prop_physics_respawnable",
+        ] {
+            let role = |flags| prop(class, &[("spawnflags", flags)]);
+            let is = |role| Some((role, PropSolid::Collision));
+            assert_eq!(prop(class, &[]), is(PropRole::Loose), "{class}");
+            assert_eq!(role("256"), is(PropRole::Loose), "{class}");
+            assert_eq!(role("8"), is(PropRole::Fixed), "{class}");
+            assert_eq!(role("264"), is(PropRole::Fixed), "{class}");
+        }
+    }
+
+    #[test]
+    fn other_classes_with_a_model_are_no_solid_props() {
+        let door = prop("prop_door_rotating", &[]);
+        assert_eq!(door, Some((PropRole::Door, PropSolid::Collision)));
+        for class in ["prop_ragdoll", "prop_vehicle_jeep", "env_sprite", ""] {
+            assert_eq!(prop(class, &[("solid", "6")]), None, "{class}");
         }
     }
 

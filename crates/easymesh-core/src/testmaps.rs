@@ -9,6 +9,7 @@ use glam::{vec3, Vec3};
 
 use crate::bsp::MapBuilder;
 use crate::collision::{CONTENTS_LADDER, CONTENTS_SOLID};
+use crate::props::ConvexPiece;
 
 /// The 64-bit FNV-1a hash, by which tests pin the files that are written.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
@@ -126,4 +127,33 @@ pub fn platform_room(height: f32) -> MapBuilder {
 pub fn ladder_room(height: f32) -> MapBuilder {
     let (mins, maxs) = (vec3(96.0, -16.0, 0.0), vec3(100.0, 16.0, height));
     platform_room(height).box_with(mins, maxs, CONTENTS_LADDER, 0)
+}
+
+/// A box as a convex piece of a model's collision shape.
+pub fn box_piece(min: Vec3, max: Vec3) -> ConvexPiece {
+    let corner = |i: u16| {
+        let axis = |bit: u16, a: f32, b: f32| if i & bit == 0 { a } else { b };
+        vec3(
+            axis(1, min.x, max.x),
+            axis(2, min.y, max.y),
+            axis(4, min.z, max.z),
+        )
+    };
+    ConvexPiece {
+        points: (0..8).map(corner).collect(),
+        triangles: vec![
+            [0, 2, 1],
+            [1, 2, 3],
+            [4, 5, 6],
+            [5, 7, 6],
+            [0, 1, 4],
+            [1, 5, 4],
+            [2, 6, 3],
+            [3, 6, 7],
+            [0, 4, 2],
+            [2, 4, 6],
+            [1, 3, 5],
+            [3, 7, 5],
+        ],
+    }
 }

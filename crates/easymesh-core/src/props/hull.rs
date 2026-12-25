@@ -17,6 +17,14 @@ pub struct Placement {
     pub scale: f32,
 }
 
+impl Placement {
+    /// Whether something can stand there: the numbers are finite, not far
+    /// outside any map, and do not shrink it to nothing.
+    pub(crate) fn is_usable(&self) -> bool {
+        usable(self.origin) && self.angles.is_finite() && self.scale.is_finite() && self.scale > 0.0
+    }
+}
+
 /// What became of a convex piece.
 #[derive(Clone, Debug)]
 pub enum Hull {
@@ -196,7 +204,7 @@ pub fn box_to_brush(mins: Vec3, maxs: Vec3, at: &Placement, contents: u32) -> Op
 }
 
 fn hull(points: &[Vec3], triangles: &[[u16; 3]], at: &Placement, contents: u32) -> Option<Hull> {
-    if !usable(at.origin) || !at.scale.is_finite() || at.scale <= 0.0 {
+    if !at.is_usable() {
         return None;
     }
     // The brush is built around the prop's origin and then moved into place, so

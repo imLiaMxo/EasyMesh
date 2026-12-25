@@ -17,7 +17,7 @@ pub use phy::write_phy;
 pub use phy::{read_collision, Collision, ConvexPiece};
 
 /// Why a model or its collision shape could not be read.
-#[derive(Debug, thiserror::Error, Clone, PartialEq)]
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropError {
     #[error("not a model file")]
     NotAModel,
@@ -36,6 +36,47 @@ pub enum PropError {
     /// Holds what there is too much of.
     #[error("more {0} than any model needs")]
     TooMany(&'static str),
+}
+
+/// Why a prop is not in the collision world although it should be.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipReason {
+    #[error("the model was not found")]
+    ModelNotFound,
+    #[error("the model could not be read: {0}")]
+    ModelUnreadable(PropError),
+    #[error("the model has no collision file")]
+    CollisionNotFound,
+    #[error("the collision file could not be read: {0}")]
+    CollisionUnreadable(PropError),
+    #[error("the collision file belongs to another version of the model")]
+    ChecksumMismatch,
+    #[error("no usable collision pieces")]
+    NoUsablePieces,
+    /// The model or collision file is there, but the folder or archive that has
+    /// it could not deliver it. Holds which file and why.
+    #[error("{0}")]
+    ContentUnreadable(String),
+    #[error("its position, angles or scale are not usable")]
+    BadPlacement,
+}
+
+/// What became of the props when a map's collision world was made.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoadReport {
+    /// How many props are in the world, by kind.
+    pub static_props: usize,
+    /// Fixed props that are entities, and doors.
+    pub dynamic_props: usize,
+    pub loose_props: usize,
+    /// Models, why props with them are not in the world, and how many there are.
+    /// In order of model, then reason. Props that were not asked for or are not
+    /// solid are not in here, nor are those that a warning says were left out.
+    pub skipped: Vec<(String, SkipReason, usize)>,
+    /// How many collision pieces in the world are only the box around the piece.
+    pub boxed_pieces: usize,
+    /// Things that concern the props as a whole, for the user to read.
+    pub warnings: Vec<String>,
 }
 
 /// How a prop collides.

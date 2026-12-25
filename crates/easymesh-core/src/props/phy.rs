@@ -388,6 +388,7 @@ pub(super) mod tests {
     use glam::vec3;
 
     use super::*;
+    pub use crate::testmaps::box_piece;
     use crate::testmaps::real_map;
     use crate::Bsp;
 
@@ -395,34 +396,6 @@ pub(super) mod tests {
     const SOLID: usize = 20;
     const SURFACE: usize = SOLID + 28;
     const FIRST_LEDGE: usize = SURFACE + 48;
-
-    pub fn box_piece(min: Vec3, max: Vec3) -> ConvexPiece {
-        let corner = |i: u16| {
-            let axis = |bit: u16, a: f32, b: f32| if i & bit == 0 { a } else { b };
-            vec3(
-                axis(1, min.x, max.x),
-                axis(2, min.y, max.y),
-                axis(4, min.z, max.z),
-            )
-        };
-        ConvexPiece {
-            points: (0..8).map(corner).collect(),
-            triangles: vec![
-                [0, 2, 1],
-                [1, 2, 3],
-                [4, 5, 6],
-                [5, 7, 6],
-                [0, 1, 4],
-                [1, 5, 4],
-                [2, 6, 3],
-                [3, 6, 7],
-                [0, 4, 2],
-                [2, 4, 6],
-                [1, 3, 5],
-                [3, 7, 5],
-            ],
-        }
-    }
 
     fn cube(at: f32) -> ConvexPiece {
         box_piece(Vec3::splat(at), Vec3::splat(at + 8.0))

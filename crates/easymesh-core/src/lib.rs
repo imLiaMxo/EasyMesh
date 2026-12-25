@@ -16,8 +16,10 @@ pub mod testmaps;
 
 pub use bsp::{Bsp, BspError};
 pub use collision::{SolidOptions, World};
+pub use content::{map_search_path, SearchPath};
 pub use gen::{
     generate, GenControl, GenError, GenOptions, GenOutput, HullOptions, NoControl, Phase, Progress,
     Stats,
 };
 pub use nav::{read_nav, write_nav, Dir, NavArea, NavAttr, NavError, NavLadder, NavMesh};
+pub use props::{LoadReport, SkipReason};

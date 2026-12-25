@@ -1,9 +1,10 @@
-//! A map of Valve's own, where the built maps cannot stand in for one. Both
+//! A map of Valve's own, where the built maps cannot stand in for one. The
 //! tests pass without doing anything if the map has not been fetched.
 
 use easymesh_core::testmaps::{fnv1a, real_map};
 use easymesh_core::{
-    generate, write_nav, Bsp, GenOptions, GenOutput, NoControl, SolidOptions, World,
+    generate, map_search_path, write_nav, Bsp, GenOptions, GenOutput, NoControl, SearchPath,
+    SkipReason, SolidOptions, World,
 };
 
 /// Of the file written with the default options. See
@@ -44,4 +45,38 @@ fn lockdown_with_ladders_finds_twelve() {
     };
     let out = generate_map(&bytes, &ladders);
     assert_eq!((out.stats.ladders, out.stats.areas), (12, 380));
+}
+
+/// The map comes with materials only: its models are in the game's archives.
+#[test]
+fn lockdown_reports_every_prop_as_missing_without_game_content() {
+    let Some(bytes) = real_map() else { return };
+    let bsp = Bsp::parse(&bytes).unwrap();
+    let (content, warning) = map_search_path(&bsp, SearchPath::default());
+    assert_eq!(warning, None);
+    let options = SolidOptions {
+        loose_props: true,
+        ..SolidOptions::default()
+    };
+    let (world, report) = World::from_bsp_with_content(&bsp, &content, &options);
+    assert_eq!(
+        (
+            report.static_props,
+            report.dynamic_props,
+            report.loose_props
+        ),
+        (0, 0, 0)
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let missing = |r: &SkipReason| *r == SkipReason::ModelNotFound;
+    assert!(report.skipped.iter().all(|(_, reason, _)| missing(reason)));
+    // 229 static props, 4 solid prop_dynamic, 100 prop_physics and 80
+    // prop_physics_respawnable.
+    let count: usize = report.skipped.iter().map(|(.., n)| n).sum();
+    assert_eq!(count, 229 + 4 + 100 + 80);
+
+    let out = generate(&bsp, &world, &GenOptions::default(), &mut NoControl).unwrap();
+    let mut nav = Vec::new();
+    write_nav(&out.mesh, &mut nav).unwrap();
+    assert_eq!(fnv1a(&nav), LOCKDOWN_DIGEST);
 }
