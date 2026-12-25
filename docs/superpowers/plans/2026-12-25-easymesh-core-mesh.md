@@ -937,6 +937,46 @@ easymesh-cli info <FILE.nav>
 
 ---
 
+### Task 17: Faster merge search with identical results
+
+Added during execution. Timing in Task 15 showed `merge_generated_areas` taking 85.7 s of about 97 s on a bumpy displacement map with 103,000 nodes, because, like the engine, it restarts its scan from the first area after every merge. The design's goal is "noticeably faster than in-game generation", so the search is replaced by an equivalent one.
+
+**Files:**
+- Modify: `crates/easymesh-core/src/gen/connect.rs`
+- Test: `crates/easymesh-core/src/gen/connect.rs` (unit), `crates/easymesh-core/tests/generate.rs`
+
+**Interfaces:**
+- Consumes: `AreaStore`, `NodeStore`, `finish_merge`, the existing `merge_generated_areas` and its helper that finds the next pair.
+- Produces: `merge_generated_areas` with an unchanged signature and unchanged results: the same merges in the same order, so ids, extents, attributes, connection order and the written `.nav` bytes are identical to the scan-restart version on every map.
+
+**Equivalence argument the implementation must hold to.** The restart version always performs the first candidate in the order (area in list order, side N, S, W, E, link in list order). Whether an area has a candidate depends only on that area and the areas it links to. So after a merge, only the kept area and the areas linked to or from the kept and absorbed areas can have changed status; every other area before the scan position is still known to have none. The fast version keeps the scan position plus an ordered set of "must re-check" areas and always examines the lowest-ordered area among those and the position. List order is ascending id and merging creates no areas.
+
+- [ ] **Step 1:** Keep the current scan-restart implementation as `merge_generated_areas_reference`, compiled only under `#[cfg(test)]`, unchanged.
+- [ ] **Step 2: Write the failing tests:**
+
+```rust
+#[test] fn fast_merge_matches_the_reference_on_random_meshes() {
+    // 300 pseudo-random maps from a fixed-seed generator: rooms with random pillars, platforms of random
+    // heights (including 18, 40, 100), low ceilings and displacement bumps. For each: run the pipeline up to
+    // the merge twice from the same state, once with each implementation, and assert the two AreaStores are
+    // equal in ids(), every area's corners, attributes, connect and incoming lists, and corner_nodes, and
+    // that every node's `area` is equal.
+}
+#[test] fn fast_merge_matches_the_reference_on_the_shared_maps() { /* every map in testmaps, same comparison */ }
+#[test] fn merge_does_not_rescan_from_the_start() {
+    // count calls to the "can these merge" check on a 2,000 x 2,000 flat room split into 1x1 areas by
+    // area_max_size = 1 before merging with area_max_size = 50: the fast version makes fewer than
+    // 20 x (number of areas) checks; assert that bound.
+}
+```
+
+- [ ] **Step 3:** Run `cargo test -p easymesh-core gen::connect`; the new tests fail (the first two trivially pass only once the fast version exists; write the third so it fails against the current implementation).
+- [ ] **Step 4:** Implement the fast search inside `merge_generated_areas`, keeping the `stop` poll and its interval.
+- [ ] **Step 5:** Run `cargo test --workspace`. Expected: all pass. Then re-run the ignored timing test and the bumpy-terrain case from Task 15 in release mode and record before/after merge times and total times; confirm the `.nav` bytes for those maps are unchanged from before this task.
+- [ ] **Step 6:** Commit: `Speed up area merging without changing its result`.
+
+---
+
 ## Known gaps at the end of this plan (covered by later plans)
 
 - No prop collision and no game-content lookup: maps with props generate, but the mesh runs through the props.
