@@ -135,10 +135,12 @@ pub fn square_up_areas(
         index += 1;
         let area = areas.get(id);
         let cut_along_x = area.size_x() <= area.size_y();
+        let first_new = areas.next_id();
         if area.has_nodes() && halve(nodes, areas, world, opts, id, cut_along_x) {
-            // The area is gone from the list, so the next one has moved to its
-            // place and is passed over. The engine does the same.
-            ids = areas.ids();
+            // The engine takes the area out of its list, so the next one moves
+            // to its place and is passed over. The new areas are at the end.
+            index += 1;
+            ids.extend(areas.ids_from(first_new));
         }
     }
 }
@@ -391,8 +393,8 @@ mod tests {
     use crate::bsp::MapBuilder;
     use crate::collision::{CONTENTS_MONSTERCLIP, CONTENTS_PLAYERCLIP, CONTENTS_SOLID};
     use crate::gen::test_support::{
-        all, assert_links_consistent, extent, links, load, reaches, refined, refined_with,
-        Generated, Tiles, NONE,
+        all, assert_links_consistent, assert_same_mesh, extent, links, load, max_area_size,
+        random_map, reaches, refined, refined_with, shared_maps, Generated, Random, Tiles, NONE,
     };
     use crate::gen::HullOptions;
     use crate::testmaps::{flat_room, low_ceiling, ramp_room, staircase, two_levels};
@@ -746,6 +748,72 @@ mod tests {
             .iter()
             .map(|a| (a.id, extent(a).map(|v| (v / 25.0) as usize)))
             .collect()
+    }
+
+    /// The same, taking the list from the store again after every cut. It defines
+    /// the result that `square_up_areas` has to give.
+    fn square_up_areas_reference(
+        nodes: &mut NodeStore,
+        areas: &mut AreaStore,
+        world: &World,
+        opts: &GenOptions,
+    ) {
+        let mut ids = areas.ids();
+        let mut index = 0;
+        while let Some(&id) = ids.get(index) {
+            index += 1;
+            let area = areas.get(id);
+            let cut_along_x = area.size_x() <= area.size_y();
+            if area.has_nodes() && halve(nodes, areas, world, opts, id, cut_along_x) {
+                ids = areas.ids();
+            }
+        }
+    }
+
+    /// Squares up with both, and returns the number of cuts.
+    fn assert_same_squares(made: &Generated, opts: &GenOptions, what: &str) -> usize {
+        let run = |square: fn(&mut NodeStore, &mut AreaStore, &World, &GenOptions)| {
+            let (mut nodes, mut areas) = (made.nodes.clone(), made.areas.clone());
+            square(&mut nodes, &mut areas, &made.world, opts);
+            (nodes, areas)
+        };
+        let (nodes, areas) = run(square_up_areas);
+        let (ref_nodes, ref_areas) = run(square_up_areas_reference);
+        assert_same_mesh((&nodes, &areas), (&ref_nodes, &ref_areas), what);
+        (areas.next_id() - made.areas.next_id()) as usize / 2
+    }
+
+    /// The areas of a map as they are before squaring.
+    fn unsquared(map: MapBuilder, opts: &GenOptions) -> Generated {
+        let mut made = Generated::merged(map, &[], opts);
+        split_areas_under_overhangs(&mut made.nodes, &mut made.areas, &made.world, opts);
+        made
+    }
+
+    #[test]
+    fn squaring_matches_the_reference_on_the_shared_maps() {
+        for size in [50, 7] {
+            let opts = max_area_size(size);
+            for (name, map) in shared_maps() {
+                assert_same_squares(&unsquared(map, &opts), &opts, name);
+            }
+        }
+    }
+
+    #[test]
+    fn squaring_matches_the_reference_on_random_meshes() {
+        let mut random = Random(3);
+        let (mut cuts, mut many) = (0, 0);
+        for number in 0..200 {
+            let map = random_map(&mut random);
+            let opts = max_area_size(random.between(4, 50) as i32);
+            let made = unsquared(map, &opts);
+            let made_cuts = assert_same_squares(&made, &opts, &format!("map {number}"));
+            cuts += made_cuts;
+            many += usize::from(made_cuts >= 5);
+        }
+        // So that this does not quietly become a test of nothing.
+        assert!(cuts > 300 && many > 20, "{cuts} cuts, {many} with many");
     }
 
     /// Halves are rounded up to whole cells, and the first is finished before

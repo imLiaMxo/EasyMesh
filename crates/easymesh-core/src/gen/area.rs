@@ -269,7 +269,7 @@ impl AreaStore {
     }
 
     fn push(&mut self, nw: Vec3, se: Vec3, ne_z: f32, sw_z: f32) -> u32 {
-        let id = self.slots.len() as u32 + 1;
+        let id = self.next_id();
         self.slots.push(Some(Area {
             id,
             attributes: NavAttr::empty(),
@@ -332,6 +332,18 @@ impl AreaStore {
     /// The ids of all areas, oldest first.
     pub fn ids(&self) -> Vec<u32> {
         self.areas().map(|area| area.id).collect()
+    }
+
+    /// The id that the next area will get.
+    pub(super) fn next_id(&self) -> u32 {
+        self.slots.len() as u32 + 1
+    }
+
+    /// The ids of the areas from this one on, oldest first. Unlike `ids`, this
+    /// does not go through the older ones.
+    pub(super) fn ids_from(&self, first: u32) -> impl Iterator<Item = u32> + '_ {
+        let newer = self.slots.get(first as usize - 1..);
+        newer.into_iter().flatten().flatten().map(|area| area.id)
     }
 
     fn areas(&self) -> impl Iterator<Item = &Area> {
@@ -1071,6 +1083,19 @@ mod tests {
         s.remove(3);
         assert_eq!(sq(&mut s, 0., 0., 10., 10., 0.), 4);
         assert_eq!(s.ids(), [1, 2, 4]);
+    }
+
+    #[test]
+    fn newer_ids_are_those_that_are_left_from_one_on() {
+        let mut s = AreaStore::default();
+        assert_eq!(s.next_id(), 1);
+        for x in [0.0, 100.0, 200.0, 300.0] {
+            assert_eq!(s.next_id(), sq(&mut s, x, 0., x + 100., 100., 0.));
+        }
+        s.remove(3);
+        let from = |first| s.ids_from(first).collect::<Vec<_>>();
+        assert_eq!((from(1), from(2), from(3)), (s.ids(), vec![2, 4], vec![4]));
+        assert_eq!(from(s.next_id()), []);
     }
 
     #[test]

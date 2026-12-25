@@ -334,13 +334,11 @@ mod tests {
     use crate::collision::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID};
     use crate::gen::seed::find_ground_for_node;
     use crate::gen::test_support::{
-        all, assert_links_consistent, extent, links, load, touches, Tiles, NONE,
+        all, assert_links_consistent, assert_same_mesh, extent, links, load, max_area_size,
+        random_map, remove_some_links, shared_maps, touches, Random, Tiles, NONE,
     };
     use crate::gen::{build_areas, find_seeds, Area, Sampler, Seed};
-    use crate::testmaps::{
-        empty_room, fence, flat_room, ladder_room, low_ceiling, platform_room, ramp_room,
-        staircase, two_levels,
-    };
+    use crate::testmaps::{flat_room, low_ceiling, ramp_room, two_levels};
 
     fn sample(world: &World, seeds: Vec<Seed>, opts: &GenOptions) -> (NodeStore, AreaStore) {
         let mut sampler = Sampler::new(world, opts, seeds, Vec::new());
@@ -1282,13 +1280,6 @@ mod tests {
         (nodes, areas)
     }
 
-    fn max_area_size(area_max_size: i32) -> GenOptions {
-        GenOptions {
-            area_max_size,
-            ..GenOptions::default()
-        }
-    }
-
     /// Merges with both searches, up to `limit` times, and compares all there
     /// is to know about the areas and nodes. Returns the number of merges.
     fn assert_same_merges(
@@ -1309,121 +1300,9 @@ mod tests {
         let (nodes, areas, asked, result) = run(merge_generated_areas);
         let (ref_nodes, ref_areas, ref_asked, ref_result) = run(merge_generated_areas_reference);
 
-        assert_eq!(areas.ids(), ref_areas.ids(), "{what}");
-        // Unlike ==, the debug output tells -0 from 0.
-        for id in areas.ids() {
-            let (area, ref_area) = (areas.get(id), ref_areas.get(id));
-            assert_eq!(format!("{area:?}"), format!("{ref_area:?}"), "{what}");
-        }
-        // This has the grid too.
-        assert!(format!("{areas:?}") == format!("{ref_areas:?}"), "{what}");
-        for id in nodes.iter_newest_first() {
-            let (node, ref_node) = (nodes.get(id), ref_nodes.get(id));
-            let state = (node.area, node.covered);
-            assert_eq!(state, (ref_node.area, ref_node.covered), "{what}: {id:?}");
-        }
+        assert_same_mesh((&nodes, &areas), (&ref_nodes, &ref_areas), what);
         assert_eq!((asked, result), (ref_asked, ref_result), "{what}");
         asked.min(limit)
-    }
-
-    /// Numbers that look random but are the same every time.
-    struct Random(u64);
-
-    impl Random {
-        /// A number from 0 up to but not including `end`.
-        fn below(&mut self, end: u32) -> u32 {
-            let next = self.0.wrapping_mul(6_364_136_223_846_793_005);
-            self.0 = next.wrapping_add(1_442_695_040_888_963_407);
-            ((self.0 >> 33) % u64::from(end)) as u32
-        }
-
-        fn between(&mut self, low: i32, high: i32) -> f32 {
-            (low + self.below((high - low + 1) as u32) as i32) as f32
-        }
-
-        fn pick(&mut self, choices: &[f32]) -> f32 {
-            choices[self.below(choices.len() as u32) as usize]
-        }
-    }
-
-    /// A floor with some of: bumps, pillars, platforms, low ceilings and
-    /// corridors. Half of the maps are bumpy, which gives many small areas that
-    /// are not quite coplanar.
-    fn random_map(random: &mut Random) -> MapBuilder {
-        const TOP: f32 = 200.0;
-
-        let (width, length) = (random.between(150, 350), random.between(150, 350));
-        let start = vec3(width / 2.0, length / 2.0, 80.0);
-        let origin = format!("{} {} {}", start.x, start.y, start.z);
-        let mut map = MapBuilder::new()
-            .solid_box(vec3(0.0, 0.0, -16.0), vec3(width, length, 0.0))
-            .entity(&[("classname", "info_player_start"), ("origin", &origin)]);
-
-        if random.below(2) == 0 {
-            let bump = random.pick(&[4.0, 8.0, 16.0, 25.0, 40.0, 60.0]);
-            let heights: Vec<f32> = (0..9 * 9)
-                .map(|_| 1.0 + bump * random.below(1000) as f32 / 1000.0)
-                .collect();
-            let corners = [(0.0, 0.0), (0.0, length), (width, length), (width, 0.0)];
-            map = map.displacement(corners.map(|(x, y)| vec3(x, y, 0.0)), 3, &heights);
-        }
-
-        let mut boxes = Vec::new();
-        let mut add = |random: &mut Random, sizes: [i32; 2], bottom: f32, top: f32| {
-            let x = random.between(0, width as i32);
-            let y = random.between(0, length as i32);
-            let [size_x, size_y] = [(); 2].map(|()| random.between(sizes[0], sizes[1]));
-            boxes.push((vec3(x, y, bottom), vec3(x + size_x, y + size_y, top)));
-        };
-        if random.below(2) == 0 {
-            for _ in 0..=random.below(6) {
-                add(random, [8, 50], 0.0, TOP);
-            }
-        }
-        if random.below(2) == 0 {
-            for _ in 0..=random.below(4) {
-                let any = random.between(1, 120);
-                let top = random.pick(&[18.0, 40.0, 100.0, any]);
-                add(random, [40, 150], 0.0, top);
-            }
-        }
-        if random.below(2) == 0 {
-            for _ in 0..=random.below(3) {
-                let bottom = random.between(50, 90);
-                add(random, [40, 150], bottom, TOP);
-            }
-        }
-        if random.below(3) == 0 {
-            let spacing = random.between(50, 90);
-            let (from, to) = (random.between(0, 50), length - random.between(0, 50));
-            let mut x = random.between(20, 60);
-            while x < width {
-                boxes.push((vec3(x, from, 0.0), vec3(x + 8.0, to, TOP)));
-                x += spacing;
-            }
-        }
-
-        // Nothing may stand where the player starts.
-        let room = vec3(20.0, 20.0, TOP);
-        for (mins, maxs) in boxes {
-            let clear = mins.cmpge(start + room).any() || maxs.cmple(start - room).any();
-            if clear {
-                map = map.solid_box(mins, maxs);
-            }
-        }
-        map
-    }
-
-    /// Makes some links one-way, which they rarely are between areas that fit.
-    fn remove_some_links(areas: &mut AreaStore, random: &mut Random) {
-        for id in areas.ids() {
-            let linked: Vec<u32> = areas.get(id).connect.iter().flatten().copied().collect();
-            for other in linked {
-                if random.below(10) == 0 {
-                    areas.disconnect(id, other);
-                }
-            }
-        }
     }
 
     #[test]
@@ -1467,22 +1346,7 @@ mod tests {
 
     #[test]
     fn fast_merge_matches_the_reference_on_the_shared_maps() {
-        let start = [("classname", "info_player_start"), ("origin", "0 0 1")];
-        for (name, map) in [
-            ("empty_room", empty_room().entity(&start)),
-            ("flat_room", flat_room()),
-            ("two_levels 18", two_levels(18.0)),
-            ("two_levels 40", two_levels(40.0)),
-            ("two_levels 100", two_levels(100.0)),
-            ("ramp_room 0.9", ramp_room(0.9)),
-            ("ramp_room 0.72", ramp_room(0.72)),
-            ("low_ceiling 60", low_ceiling(60.0)),
-            ("staircase", staircase(8, 8.0, 20.0)),
-            ("fence 40", fence(40.0, 8.0)),
-            ("fence 128", fence(128.0, 30.0)),
-            ("platform_room", platform_room(100.0)),
-            ("ladder_room", ladder_room(128.0)),
-        ] {
+        for (name, map) in shared_maps() {
             let (bsp, world) = load(map);
             for (built_with, merged_with) in [(50, 50), (1, 50), (1, 7), (3, 4)] {
                 let start = unmerged(&bsp, &world, &max_area_size(built_with));
