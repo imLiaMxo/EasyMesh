@@ -171,7 +171,7 @@ impl Brush {
 }
 
 /// How far the box `mins..maxs` reaches along `direction`.
-fn support(mins: Vec3, maxs: Vec3, direction: Vec3) -> f32 {
+pub(super) fn support(mins: Vec3, maxs: Vec3, direction: Vec3) -> f32 {
     Vec3::select(direction.cmplt(Vec3::ZERO), mins, maxs).dot(direction)
 }
 

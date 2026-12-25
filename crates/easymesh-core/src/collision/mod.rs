@@ -3,6 +3,7 @@
 use glam::Vec3;
 
 pub mod brush;
+pub mod disp;
 
 pub const CONTENTS_SOLID: u32 = 0x1;
 pub const CONTENTS_WINDOW: u32 = 0x2;
