@@ -182,6 +182,8 @@ pub enum NavError {
     BadLadderDir(u32),
     #[error("duplicate area id {0}")]
     DuplicateAreaId(u32),
+    #[error("duplicate ladder id {0}")]
+    DuplicateLadderId(u32),
     #[error("{from} refers to missing area {to}")]
     DanglingArea { from: u32, to: u32 },
     #[error("area {area} refers to missing ladder {ladder}")]
@@ -202,10 +204,15 @@ impl NavMesh {
                 return Err(NavError::DuplicateAreaId(area.id));
             }
         }
-        if self.ladders.iter().any(|ladder| ladder.id == 0) {
-            return Err(NavError::ZeroId);
+        let mut ladder_ids = HashSet::new();
+        for ladder in &self.ladders {
+            if ladder.id == 0 {
+                return Err(NavError::ZeroId);
+            }
+            if !ladder_ids.insert(ladder.id) {
+                return Err(NavError::DuplicateLadderId(ladder.id));
+            }
         }
-        let ladder_ids: HashSet<u32> = self.ladders.iter().map(|ladder| ladder.id).collect();
 
         let require = |from: u32, to: u32| {
             if area_ids.contains(&to) {

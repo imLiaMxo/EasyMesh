@@ -578,13 +578,18 @@ mod tests {
         mesh.areas = vec![square(0)];
         assert_eq!(mesh.validate(), Err(NavError::ZeroId));
         mesh.areas = vec![];
-        mesh.ladders = vec![NavLadder {
+        let unconnected = |id| NavLadder {
             top_forward: 0,
             top_behind: 0,
             bottom_area: 0,
-            ..ladder(0)
-        }];
+            ..ladder(id)
+        };
+        mesh.ladders = vec![unconnected(0)];
         assert_eq!(mesh.validate(), Err(NavError::ZeroId));
+        mesh.ladders = vec![unconnected(1), unconnected(2), unconnected(1)];
+        assert_eq!(mesh.validate(), Err(NavError::DuplicateLadderId(1)));
+        mesh.ladders.pop();
+        assert_eq!(mesh.validate(), Ok(()));
     }
 
     #[test]

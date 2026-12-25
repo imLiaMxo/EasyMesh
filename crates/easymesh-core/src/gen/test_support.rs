@@ -6,7 +6,7 @@ use super::seed::find_ground_for_node;
 use super::*;
 use crate::bsp::{Bsp, MapBuilder};
 use crate::collision::{SolidOptions, World};
-use crate::nav::Dir;
+use crate::nav::{Dir, NavLadder};
 
 pub fn load(map: MapBuilder) -> (Bsp, World) {
     let bsp = Bsp::parse(&map.build()).expect("built map parses");
@@ -42,6 +42,7 @@ pub struct Generated {
     pub world: World,
     pub nodes: NodeStore,
     pub areas: AreaStore,
+    pub ladders: Vec<NavLadder>,
 }
 
 impl Generated {
@@ -58,7 +59,8 @@ impl Generated {
         } else {
             spots.iter().map(seed_at).collect()
         };
-        let mut sampler = Sampler::new(&world, opts, seeds, Vec::new());
+        let ladders = build_ladders(&world, &bsp.entities, opts);
+        let mut sampler = Sampler::new(&world, opts, seeds, ladder_ends(&ladders));
         while sampler.step() {}
         let mut nodes = sampler.into_nodes();
         let mut areas = AreaStore::default();
@@ -71,6 +73,7 @@ impl Generated {
             world,
             nodes,
             areas,
+            ladders,
         }
     }
 
@@ -80,6 +83,7 @@ impl Generated {
             world,
             nodes,
             areas,
+            ladders,
         } = self;
         split_areas_under_overhangs(nodes, areas, world, opts);
         assert_links_consistent(areas);
@@ -92,6 +96,7 @@ impl Generated {
         assert_links_consistent(areas);
         fix_up_generated_areas(nodes, areas, world, opts);
         assert_links_consistent(areas);
+        connect_ladders(ladders, areas, world, opts);
     }
 }
 

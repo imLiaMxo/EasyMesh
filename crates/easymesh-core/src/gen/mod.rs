@@ -4,6 +4,7 @@ pub mod area;
 pub mod build;
 pub mod connect;
 pub mod fixup;
+pub mod ladder;
 pub mod node;
 pub mod obstacle;
 pub mod options;
@@ -19,6 +20,7 @@ pub use connect::{
     connect_generated_areas, mark_jump_areas, mark_player_clip_areas, merge_generated_areas,
 };
 pub use fixup::{fix_up_generated_areas, post_process_cliff_areas};
+pub use ladder::{build_ladders, connect_ladders, ladder_ends};
 pub use node::{snap_to_grid, Node, NodeId, NodeStore};
 pub use obstacle::handle_obstacle_top_areas;
 pub use options::{GenOptions, HullOptions};

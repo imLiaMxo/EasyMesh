@@ -4,7 +4,7 @@
 use glam::{vec3, Vec3};
 
 use crate::bsp::MapBuilder;
-use crate::collision::CONTENTS_SOLID;
+use crate::collision::{CONTENTS_LADDER, CONTENTS_SOLID};
 
 /// A floor at z = 0 with walls 256 high, their inner faces at x and y = -200
 /// and 200. It has no ceiling and no entities.
@@ -80,4 +80,17 @@ pub fn staircase(steps: u32, rise: f32, run: f32) -> MapBuilder {
 pub fn fence(height: f32, thickness: f32) -> MapBuilder {
     let half = thickness / 2.0;
     flat_room().solid_box(vec3(-half, -200.0, 0.0), vec3(half, 200.0, height))
+}
+
+/// `flat_room` with a platform over x >= 100 whose top is at z = `height`.
+pub fn platform_room(height: f32) -> MapBuilder {
+    flat_room().solid_box(vec3(100.0, -200.0, 0.0), vec3(200.0, 200.0, height))
+}
+
+/// `platform_room` with a ladder brush on the west face of the platform, from
+/// the floor to its top. The brush spans x from 96 to 100 and y from -16 to 16,
+/// and is not solid.
+pub fn ladder_room(height: f32) -> MapBuilder {
+    let (mins, maxs) = (vec3(96.0, -16.0, 0.0), vec3(100.0, 16.0, height));
+    platform_room(height).box_with(mins, maxs, CONTENTS_LADDER, 0)
 }

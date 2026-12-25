@@ -251,6 +251,20 @@ impl World {
             .filter(move |b| b.contents & contents != 0)
     }
 
+    /// The box around the brushes of an entity, by its index in the map. `None`
+    /// if the world has none of them.
+    pub fn entity_bounds(&self, entity: usize) -> Option<(Vec3, Vec3)> {
+        // In entity order.
+        let owned = &self.brushes[self.world_brushes..];
+        let index = |b: &SolidBrush| b.owner.map_or(0, |owner| owner.entity as usize);
+        let first = owned.partition_point(|b| index(b) < entity);
+        owned[first..]
+            .iter()
+            .take_while(|b| index(b) == entity)
+            .map(|b| (b.brush.mins, b.brush.maxs))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
     /// The box around everything solid; zero if there is nothing.
     pub fn bounds(&self) -> (Vec3, Vec3) {
         self.index.bounds().unwrap_or_default()
@@ -694,6 +708,26 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].mins, found[0].maxs), ladder);
         assert_eq!(w.brushes_with_contents(CONTENTS_SOLID).count(), 5);
+    }
+
+    #[test]
+    fn entity_bounds_hold_all_brushes_of_that_entity() {
+        let part = |x: f32| (vec3(x, 0., 0.), vec3(x + 4., 32., 64.), CONTENTS_LADDER);
+        let wall = |origin| [("classname", "func_wall"), ("origin", origin)];
+        let map = room_map()
+            .entity(&[("classname", "info_player_start")])
+            .brush_entity(&wall("0 0 8"), &[part(0.), part(50.)])
+            .brush_entity(&[("classname", "trigger_once")], &[part(0.)])
+            .brush_entity(&wall("0 0 0"), &[part(100.)]);
+        let w = world(map);
+        // Entity 0 is worldspawn.
+        let found: Vec<_> = (0..7).map(|i| w.entity_bounds(i)).collect();
+        let first = (vec3(0., 0., 8.), vec3(54., 32., 72.));
+        let last = (vec3(100., 0., 0.), vec3(104., 32., 64.));
+        assert_eq!(
+            found,
+            [None, None, Some(first), None, Some(last), None, None]
+        );
     }
 
     #[test]

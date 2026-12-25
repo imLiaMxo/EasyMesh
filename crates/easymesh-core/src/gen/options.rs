@@ -53,6 +53,9 @@ pub struct GenOptions {
     pub split_place_on_ground: bool,
     /// Start from another kind of spawn if there is no `info_player_start`.
     pub spawn_fallback: bool,
+    /// Find the map's ladders, and start from their ends too. The engine's
+    /// generator does neither outside Left 4 Dead: ladders are added by hand.
+    pub ladders: bool,
 }
 
 impl Default for GenOptions {
@@ -70,6 +73,7 @@ impl Default for GenOptions {
             displacement_test: 10000,
             split_place_on_ground: false,
             spawn_fallback: true,
+            ladders: false,
         }
     }
 }
@@ -110,6 +114,6 @@ mod tests {
             (0.1, 0.99, 0.7, 10000)
         );
         assert!(o.fence_tops && o.fixup_jump_areas && o.jump_connections && o.spawn_fallback);
-        assert!(!o.split_place_on_ground);
+        assert!(!o.split_place_on_ground && !o.ladders);
     }
 }
