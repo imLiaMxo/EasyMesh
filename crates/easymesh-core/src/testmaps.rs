@@ -49,3 +49,35 @@ pub fn ramp_room(normal_z: f32) -> MapBuilder {
 pub fn low_ceiling(height: f32) -> MapBuilder {
     flat_room().solid_box(vec3(0.0, -200.0, height), vec3(200.0, 200.0, height + 16.0))
 }
+
+/// `flat_room` with `steps` brush steps that rise toward +Y, `rise` each. The
+/// first riser is at y = 25 and each step is `run` deep and spans x from -200
+/// to 200. From y = 25 + `steps` * `run` to the wall at y = 200 is a landing at
+/// the height of the last step.
+///
+/// # Panics
+///
+/// If `steps` * `run` is 175 or more, as that leaves no room for the landing.
+pub fn staircase(steps: u32, rise: f32, run: f32) -> MapBuilder {
+    let start_of = |step: u32| 25.0 + step as f32 * run;
+    assert!(start_of(steps) < 200.0, "no room for the landing");
+    (0..steps).fold(flat_room(), |map, step| {
+        let south = if step + 1 == steps {
+            200.0
+        } else {
+            start_of(step + 1)
+        };
+        let top = (step + 1) as f32 * rise;
+        map.solid_box(vec3(-200.0, start_of(step), 0.0), vec3(200.0, south, top))
+    })
+}
+
+/// `flat_room` with a wall `thickness` thick, centred on x = 0, from the floor
+/// up to z = `height`. It spans y from -200 to 200, from wall to wall.
+///
+/// The sampler stands at x = 0 too, so this is not something between two
+/// samples: it is stood on, or it cannot be crossed.
+pub fn fence(height: f32, thickness: f32) -> MapBuilder {
+    let half = thickness / 2.0;
+    flat_room().solid_box(vec3(-half, -200.0, 0.0), vec3(half, 200.0, height))
+}

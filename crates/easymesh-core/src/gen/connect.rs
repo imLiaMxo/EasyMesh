@@ -275,7 +275,7 @@ fn can_merge(area: &Area, other: &Area, side: Dir, nodes: &NodeStore, opts: &Gen
 }
 
 /// The corners at the ends of a side, west before east and north before south.
-fn corners_on(side: Dir) -> [Corner; 2] {
+pub(super) fn corners_on(side: Dir) -> [Corner; 2] {
     match side {
         Dir::North => [Corner::NorthWest, Corner::NorthEast],
         Dir::East => [Corner::NorthEast, Corner::SouthEast],
@@ -292,11 +292,11 @@ mod tests {
     use crate::bsp::MapBuilder;
     use crate::collision::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID};
     use crate::gen::seed::find_ground_for_node;
-    use crate::gen::test_support::{assert_links_consistent, load};
+    use crate::gen::test_support::{
+        all, assert_links_consistent, extent, links, load, touches, Tiles, NONE,
+    };
     use crate::gen::{build_areas, find_seeds, Area, Sampler, Seed};
     use crate::testmaps::{flat_room, low_ceiling, ramp_room, two_levels};
-
-    const NONE: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
     fn sample(world: &World, seeds: Vec<Seed>, opts: &GenOptions) -> (NodeStore, AreaStore) {
         let mut sampler = Sampler::new(world, opts, seeds, Vec::new());
@@ -335,24 +335,6 @@ mod tests {
         run_with(map, &GenOptions::default())
     }
 
-    fn all(areas: &AreaStore) -> Vec<&Area> {
-        areas.ids().into_iter().map(|id| areas.get(id)).collect()
-    }
-
-    /// West, north, east and south edge.
-    fn extent(a: &Area) -> [f32; 4] {
-        [a.nw.x, a.nw.y, a.se.x, a.se.y]
-    }
-
-    /// Links on each side, from the north round.
-    fn links<const N: usize>(sides: [(Dir, &[u32]); N]) -> [Vec<u32>; 4] {
-        let mut links = NONE;
-        for (dir, ids) in sides {
-            links[dir as usize] = ids.to_vec();
-        }
-        links
-    }
-
     fn sorted(links: &[Vec<u32>; 4]) -> [Vec<u32>; 4] {
         let mut links = links.clone();
         links.iter_mut().for_each(|side| side.sort_unstable());
@@ -379,18 +361,6 @@ mod tests {
 
     fn pillar_room() -> MapBuilder {
         flat_room().solid_box(vec3(-4., -4., 0.), vec3(4., 4., 256.))
-    }
-
-    /// The side of `a` that `b` touches along more than a point.
-    fn touches(a: &Area, b: &Area, dir: Dir) -> bool {
-        let share_x = a.nw.x < b.se.x && b.nw.x < a.se.x;
-        let share_y = a.nw.y < b.se.y && b.nw.y < a.se.y;
-        match dir {
-            Dir::North => b.se.y == a.nw.y && share_x,
-            Dir::East => b.nw.x == a.se.x && share_y,
-            Dir::South => b.nw.y == a.se.y && share_x,
-            Dir::West => b.se.x == a.nw.x && share_y,
-        }
     }
 
     #[test]
@@ -1008,74 +978,7 @@ mod tests {
 
     // Merging.
 
-    /// Areas made by hand on a grid of nodes, 3 cells each way. Positions are
-    /// in cells.
-    struct Tiles {
-        nodes: NodeStore,
-        areas: AreaStore,
-    }
-
     impl Tiles {
-        const CELLS: usize = 3;
-
-        fn new() -> Tiles {
-            let mut nodes = NodeStore::default();
-            let mut row_above: Option<Vec<NodeId>> = None;
-            for y in 0..=Self::CELLS {
-                let mut row: Vec<NodeId> = Vec::new();
-                for x in 0..=Self::CELLS {
-                    let pos = vec3(25.0 * x as f32, 25.0 * y as f32, 0.0);
-                    let id = nodes.add(pos, Vec3::Z, None, false);
-                    let mut link = |to: NodeId, dir: Dir| {
-                        nodes.get_mut(id).to[dir as usize] = Some(to);
-                        nodes.get_mut(to).to[dir.opposite() as usize] = Some(id);
-                    };
-                    if let Some(&west) = row.last() {
-                        link(west, Dir::West);
-                    }
-                    if let Some(above) = &row_above {
-                        link(above[x], Dir::North);
-                    }
-                    row.push(id);
-                }
-                row_above = Some(row);
-            }
-            Tiles {
-                nodes,
-                areas: AreaStore::default(),
-            }
-        }
-
-        fn node(&self, x: usize, y: usize) -> NodeId {
-            NodeId((x + y * (Self::CELLS + 1)) as u32)
-        }
-
-        /// Adds an area and links it both ways to those it touches.
-        fn add(&mut self, [west, north, east, south]: [usize; 4]) -> u32 {
-            let corners = [(west, north), (east, north), (east, south), (west, south)]
-                .map(|(x, y)| self.node(x, y));
-            let [nw, ne, se, sw] = corners.map(|node| self.nodes.get(node).pos);
-            let id = self.areas.create(nw, ne, se, sw);
-            self.areas.get_mut(id).corner_nodes = corners.map(Some);
-            for other in self.areas.ids() {
-                for dir in Dir::ALL {
-                    if touches(self.areas.get(id), self.areas.get(other), dir) {
-                        self.areas.connect(id, other, dir);
-                        self.areas.connect(other, id, dir.opposite());
-                    }
-                }
-            }
-            id
-        }
-
-        fn with(tiles: &[[usize; 4]]) -> Tiles {
-            let mut made = Tiles::new();
-            for &tile in tiles {
-                made.add(tile);
-            }
-            made
-        }
-
         /// Merges, and gives the id and extent of what is left.
         fn merged(&mut self, area_max_size: i32) -> Vec<(u32, [usize; 4])> {
             let opts = GenOptions {

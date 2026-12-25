@@ -11,7 +11,7 @@ use crate::collision::World;
 use crate::nav::{Corner, Dir, NavArea, NavAttr};
 
 /// In index order.
-const CORNERS: [Corner; 4] = [
+pub(super) const CORNERS: [Corner; 4] = [
     Corner::NorthWest,
     Corner::NorthEast,
     Corner::SouthEast,
@@ -81,6 +81,14 @@ impl Area {
         let north = self.nw.z + u * (self.ne_z - self.nw.z);
         let south = self.sw_z + u * (self.se.z - self.sw_z);
         north + v * (south - north)
+    }
+
+    /// The heights of the lowest and the highest corner.
+    pub fn z_range(&self) -> (f32, f32) {
+        let heights = [self.nw.z, self.ne_z, self.se.z, self.sw_z];
+        let low = heights.into_iter().fold(f32::INFINITY, f32::min);
+        let high = heights.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        (low, high)
     }
 
     /// Whether (x, y) is inside or on the edge.
@@ -293,6 +301,21 @@ impl AreaStore {
             .expect("the area exists")
     }
 
+    /// Gives an area other corners. Its links, flags and nodes stay.
+    ///
+    /// As in the engine, it becomes the last in every grid cell it is in, even
+    /// in those it was in before, so an equally good area is now found first.
+    pub fn reshape(&mut self, id: u32, nw: Vec3, ne: Vec3, se: Vec3, sw: Vec3) {
+        let mut area = self.get(id).clone();
+        self.grid.remove(&area);
+        area.nw = nw;
+        area.se = se;
+        area.ne_z = ne.z;
+        area.sw_z = sw.z;
+        self.grid.add(&area);
+        *self.get_mut(id) = area;
+    }
+
     /// Removes an area and every link to it.
     pub fn remove(&mut self, id: u32) {
         for other in self.linked(id) {
@@ -435,6 +458,37 @@ impl AreaStore {
             }
         }
         best
+    }
+
+    /// Whether `pos` is on or above this area with no other in between. It may
+    /// also be up to `step_height` below the area.
+    ///
+    /// Only areas whose heights overlap those of this one, corner to corner, can
+    /// be in between. A floor well above it does not count.
+    pub fn is_first_below(&self, id: u32, pos: Vec3, step_height: f32) -> bool {
+        let area = self.get(id);
+        let z = area.get_z(pos.x, pos.y);
+        if !area.contains_xy(pos.x, pos.y) || z - step_height > pos.z {
+            return false;
+        }
+        if self.grid.cells.is_empty() {
+            return true;
+        }
+        let high = area.z_range().1;
+        let is_between = |other: &Area| {
+            let other_low = other.z_range().0;
+            let other_z = other.get_z(pos.x, pos.y);
+            other.id != id
+                && high >= other_low
+                && other.contains_xy(pos.x, pos.y)
+                && other_z <= pos.z
+                && other_z > z
+        };
+        let (first_column, first_row) = self.grid.cell_at(area.nw.x, area.nw.y);
+        let (last_column, last_row) = self.grid.cell_at(area.se.x, area.se.y);
+        !(first_column..=last_column).any(|column| {
+            (first_row..=last_row).any(|row| self.areas_in_cell(column, row).any(is_between))
+        })
     }
 
     /// The area with the point closest to `pos`, less than `max_dist` away.
@@ -1835,5 +1889,87 @@ mod tests {
         expected.ladders_down = vec![2];
         let plain = NavArea::new(b, vec3(100., 0., 0.), vec3(200., 100., 0.), 0., 0.);
         assert_eq!(areas, [expected, plain]);
+    }
+
+    /// A reshaped area goes to the end of the cells it is in, so of two that are
+    /// equally good the other one is found from then on. `get_mut` does not do
+    /// that.
+    #[test]
+    fn a_reshaped_area_is_found_where_it_is_now_and_after_others() {
+        let mut s = AreaStore::default();
+        let a = sq(&mut s, 0., 0., 100., 100., 0.);
+        let b = sq(&mut s, 0., 0., 100., 100., 0.);
+        sq(&mut s, 900., 0., 1000., 100., 0.);
+        s.rebuild_grid();
+        assert_eq!(s.area_at(vec3(50., 50., 1.), 120.), Some(a));
+
+        let corners = |x: f32| {
+            [
+                vec3(x, 0., 1.),
+                vec3(x + 100., 0., 2.),
+                vec3(x + 100., 100., 4.),
+                vec3(x, 100., 3.),
+            ]
+        };
+        let reshape = |s: &mut AreaStore, id, [nw, ne, se, sw]: [Vec3; 4]| {
+            s.reshape(id, nw, ne, se, sw);
+        };
+        s.connect(a, b, Dir::East);
+        s.get_mut(a).attributes = NavAttr::CROUCH;
+        reshape(&mut s, a, corners(600.));
+        assert_eq!(CORNERS.map(|c| s.get(a).corner(c)), corners(600.));
+        assert_eq!(s.get(a).attributes, NavAttr::CROUCH);
+        assert!(s.is_connected(a, b, Some(Dir::East)));
+        assert_eq!(s.area_at(vec3(50., 50., 1.), 120.), Some(b));
+        assert_eq!(s.area_at(vec3(650., 50., 9.), 120.), Some(a));
+
+        // Back on top of the other, at the same height.
+        let back = [(0., 0.), (100., 0.), (100., 100.), (0., 100.)].map(|(x, y)| vec3(x, y, 0.));
+        reshape(&mut s, a, back);
+        assert_eq!(s.area_at(vec3(50., 50., 1.), 120.), Some(b));
+        assert_eq!(s.area_at(vec3(650., 50., 9.), 120.), None);
+        assert_eq!(s.ids(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_first_area_below_has_none_in_between() {
+        let mut s = AreaStore::default();
+        // Rises from 0 in the north to 50 in the south.
+        let slope = sloped(&mut s);
+        s.rebuild_grid();
+        let below = |s: &AreaStore, z: f32| s.is_first_below(slope, vec3(50., 50., z), 18.0);
+        assert!(below(&s, 25.) && below(&s, 900.));
+        // Up to a step into the ground.
+        assert!(below(&s, 7.) && !below(&s, 6.9));
+        assert!(!s.is_first_below(slope, vec3(50., 100.1, 60.), 18.0));
+
+        let above = sq(&mut s, 0., 0., 60., 60., 40.);
+        assert!(below(&s, 39.), "not over it yet");
+        assert!(!below(&s, 40.));
+        assert!(s.is_first_below(slope, vec3(70., 50., 40.), 18.0));
+        assert!(s.is_first_below(above, vec3(50., 50., 40.), 18.0));
+        // Out of the range of heights of the slope.
+        s.get_mut(above).nw.z = 50.5;
+        s.get_mut(above).se.z = 50.5;
+        s.get_mut(above).ne_z = 50.5;
+        s.get_mut(above).sw_z = 50.5;
+        assert!(below(&s, 60.));
+    }
+
+    #[test]
+    fn z_range_covers_all_corners() {
+        for lowest in 0..4 {
+            let mut z = [5.0; 4];
+            z[lowest] = 1.0;
+            z[(lowest + 1) % 4] = 9.0;
+            let mut s = AreaStore::default();
+            let id = s.create(
+                vec3(0., 0., z[0]),
+                vec3(1., 0., z[1]),
+                vec3(1., 1., z[2]),
+                vec3(0., 1., z[3]),
+            );
+            assert_eq!(s.get(id).z_range(), (1.0, 9.0));
+        }
     }
 }

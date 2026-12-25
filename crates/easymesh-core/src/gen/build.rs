@@ -41,6 +41,22 @@ pub(super) fn is_linked_both_ways(nodes: &NodeStore, node: NodeId, dir: Dir) -> 
     next(nodes, node, dir).is_some_and(|to| next(nodes, to, dir.opposite()) == Some(node))
 }
 
+/// The nodes from `first` to `last`, both included, or as far as the links go.
+pub(super) fn nodes_between(
+    nodes: &NodeStore,
+    first: Option<NodeId>,
+    last: Option<NodeId>,
+    along: Dir,
+) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(first, move |&node| {
+        if Some(node) == last {
+            None
+        } else {
+            next(nodes, node, along)
+        }
+    })
+}
+
 /// Whether the node is the north-west corner of four that are all linked to
 /// their neighbours both ways.
 fn is_closed_cell(nodes: &NodeStore, node: NodeId) -> bool {
@@ -251,7 +267,7 @@ mod tests {
     use super::*;
     use crate::bsp::MapBuilder;
     use crate::collision::CONTENTS_SOLID;
-    use crate::gen::test_support::load;
+    use crate::gen::test_support::{load, Tiles};
     use crate::gen::{find_seeds, Area, Sampler};
     use crate::testmaps::{flat_room, low_ceiling, two_levels};
 
@@ -832,5 +848,23 @@ mod tests {
         let last = MapBuilder::new().solid_box(vec3(35., 35., -10.), vec3(40., 40., 200.));
         let areas = cells.build_in(last, &GenOptions::default());
         assert_eq!(extents(&areas), [[0., 0., 25., 50.], [25., 0., 50., 25.]]);
+    }
+
+    #[test]
+    fn nodes_between_includes_both_ends() {
+        let tiles = Tiles::new();
+        let ids = |to: Option<NodeId>| {
+            let from = Some(tiles.node(0, 1));
+            nodes_between(&tiles.nodes, from, to, Dir::East).collect::<Vec<_>>()
+        };
+        let row = [0, 1, 2, 3].map(|x| tiles.node(x, 1));
+        assert_eq!(ids(Some(row[2])), row[..3]);
+        assert_eq!(ids(Some(row[0])), row[..1]);
+        // The end is somewhere else.
+        assert_eq!(ids(Some(tiles.node(2, 2))), row);
+        assert_eq!(
+            nodes_between(&tiles.nodes, None, None, Dir::East).count(),
+            0
+        );
     }
 }
