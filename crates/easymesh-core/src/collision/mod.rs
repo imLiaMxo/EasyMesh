@@ -267,7 +267,8 @@ impl World {
     }
 
     /// The box around the brushes of an entity, by its index in the map. `None`
-    /// if the world has none of them.
+    /// if the world has none of them, as for entities that are not solid: their
+    /// brushes are never loaded.
     pub fn entity_bounds(&self, entity: usize) -> Option<(Vec3, Vec3)> {
         // In entity order.
         let owned = &self.brushes[self.world_brushes..];

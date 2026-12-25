@@ -425,6 +425,104 @@ mod tests {
         assert_eq!(bytes(&mesh).len(), 28 + 60);
     }
 
+    /// The bytes are worked out by hand from what the engine saves, field by
+    /// field, and every field has a value of its own.
+    #[test]
+    fn a_full_area_and_ladder_have_the_engines_bytes() {
+        let mut area = NavArea::new(0x0102_0304, vec3(1., 2., 3.), vec3(4., 5., 6.), 7., 8.);
+        area.attributes = NavAttr::CROUCH | NavAttr::CLIFF;
+        area.connections = [vec![0x11], vec![0x12, 0x13], vec![0x14], vec![0x15]];
+        area.hiding_spots = vec![HidingSpot {
+            id: 0x21,
+            pos: vec3(9., 10., 11.),
+            flags: 0x22,
+        }];
+        area.encounters = vec![SpotEncounter {
+            from_area: 0x23,
+            from_dir: 1,
+            to_area: 0x24,
+            to_dir: 3,
+            spots: vec![SpotOrder {
+                spot_id: 0x25,
+                t: 0x26,
+            }],
+        }];
+        area.place = 2;
+        area.ladders_up = vec![0x31];
+        area.ladders_down = vec![0x32, 0x33];
+        area.earliest_occupy = [12., 13.];
+        area.light = [14., 15., 16., 17.];
+        area.visible = vec![(0x41, 0x42)];
+        area.inherit_visibility_from = 0x43;
+        let ladder = NavLadder {
+            id: 0x51,
+            width: 18.,
+            top: vec3(19., 20., 21.),
+            bottom: vec3(22., 23., 24.),
+            length: 25.,
+            dir: Dir::West,
+            top_forward: 0x61,
+            top_left: 0x62,
+            top_right: 0x63,
+            top_behind: 0x64,
+            bottom_area: 0x65,
+        };
+        let mesh = NavMesh {
+            bsp_size: 0x0A0B_0C0D,
+            analyzed: true,
+            places: vec!["A".to_owned(), "Bc".to_owned()],
+            areas: vec![area],
+            ladders: vec![ladder],
+        };
+
+        #[rustfmt::skip]
+        let expected: &[&[u8]] = &[
+            // Magic, version, sub-version, size of the map, analyzed.
+            &[0xCE, 0xFA, 0xED, 0xFE], &[16, 0, 0, 0], &[0, 0, 0, 0],
+            &[0x0D, 0x0C, 0x0B, 0x0A], &[1],
+            // Two places, each with its length. No area is without one.
+            &[2, 0], &[2, 0], b"A\0", &[3, 0], b"Bc\0", &[0],
+            // One area: id, flags, two corners, the heights of the others.
+            &[1, 0, 0, 0],
+            &[4, 3, 2, 1], &[0x01, 0x80, 0, 0],
+            &[0, 0, 0x80, 0x3F], &[0, 0, 0x00, 0x40], &[0, 0, 0x40, 0x40],
+            &[0, 0, 0x80, 0x40], &[0, 0, 0xA0, 0x40], &[0, 0, 0xC0, 0x40],
+            &[0, 0, 0xE0, 0x40], &[0, 0, 0x00, 0x41],
+            // Links to the north, east, south and west.
+            &[1, 0, 0, 0], &[0x11, 0, 0, 0],
+            &[2, 0, 0, 0], &[0x12, 0, 0, 0], &[0x13, 0, 0, 0],
+            &[1, 0, 0, 0], &[0x14, 0, 0, 0],
+            &[1, 0, 0, 0], &[0x15, 0, 0, 0],
+            // Hiding spots, with a short count: id, position, flags.
+            &[1], &[0x21, 0, 0, 0],
+            &[0, 0, 0x10, 0x41], &[0, 0, 0x20, 0x41], &[0, 0, 0x30, 0x41], &[0x22],
+            // Encounters: from and to, then spots, with a short count.
+            &[1, 0, 0, 0], &[0x23, 0, 0, 0], &[1], &[0x24, 0, 0, 0], &[3],
+            &[1], &[0x25, 0, 0, 0], &[0x26],
+            // Place, ladders up, ladders down.
+            &[2, 0],
+            &[1, 0, 0, 0], &[0x31, 0, 0, 0],
+            &[2, 0, 0, 0], &[0x32, 0, 0, 0], &[0x33, 0, 0, 0],
+            // Occupy times of two teams, light at four corners.
+            &[0, 0, 0x40, 0x41], &[0, 0, 0x50, 0x41],
+            &[0, 0, 0x60, 0x41], &[0, 0, 0x70, 0x41],
+            &[0, 0, 0x80, 0x41], &[0, 0, 0x88, 0x41],
+            // Visible areas with their flags, and whose list is inherited.
+            &[1, 0, 0, 0], &[0x41, 0, 0, 0], &[0x42], &[0x43, 0, 0, 0],
+            // One ladder: id, width, top, bottom, length, direction.
+            &[1, 0, 0, 0],
+            &[0x51, 0, 0, 0], &[0, 0, 0x90, 0x41],
+            &[0, 0, 0x98, 0x41], &[0, 0, 0xA0, 0x41], &[0, 0, 0xA8, 0x41],
+            &[0, 0, 0xB0, 0x41], &[0, 0, 0xB8, 0x41], &[0, 0, 0xC0, 0x41],
+            &[0, 0, 0xC8, 0x41], &[3, 0, 0, 0],
+            // Areas at the top ahead, left, right and behind, then the bottom.
+            &[0x61, 0, 0, 0], &[0x62, 0, 0, 0], &[0x63, 0, 0, 0],
+            &[0x64, 0, 0, 0], &[0x65, 0, 0, 0],
+        ];
+        assert_eq!(bytes(&mesh), expected.concat());
+        assert_eq!(read_nav(&expected.concat()), Ok(mesh));
+    }
+
     #[test]
     fn round_trip_preserves_everything() {
         let mesh = full();

@@ -335,9 +335,9 @@ mod tests {
     use crate::gen::seed::find_ground_for_node;
     use crate::gen::test_support::{
         all, assert_links_consistent, assert_same_mesh, extent, links, load, max_area_size,
-        random_map, remove_some_links, shared_maps, touches, Random, Tiles, NONE,
+        random_map, remove_some_links, run_passes, shared_maps, touches, Random, Tiles, NONE,
     };
-    use crate::gen::{build_areas, find_seeds, Area, Sampler, Seed};
+    use crate::gen::{build_areas, find_seeds, Area, Sampler, Seed, MERGED, PASSES};
     use crate::testmaps::{flat_room, low_ceiling, ramp_room, two_levels};
 
     fn sample(world: &World, seeds: Vec<Seed>, opts: &GenOptions) -> (NodeStore, AreaStore) {
@@ -357,14 +357,12 @@ mod tests {
         (world, nodes, areas)
     }
 
-    /// The steps of this file, in the engine's order.
+    /// The steps of this file: all from building the areas to merging them.
     fn finish(world: &World, nodes: &mut NodeStore, areas: &mut AreaStore, opts: &GenOptions) {
-        connect_generated_areas(nodes, areas, world, opts);
-        assert_links_consistent(areas);
-        mark_player_clip_areas(areas, world, opts);
-        mark_jump_areas(areas, world, opts);
-        merge_generated_areas(nodes, areas, opts, &mut || false).unwrap();
-        assert_links_consistent(areas);
+        for pass in PASSES[1..MERGED].chunks(1) {
+            run_passes(pass, world, nodes, areas, opts);
+            assert_links_consistent(areas);
+        }
     }
 
     fn run_with(map: MapBuilder, opts: &GenOptions) -> (NodeStore, AreaStore) {
@@ -1273,10 +1271,8 @@ mod tests {
     /// A map's areas as they are before merging.
     fn unmerged(bsp: &Bsp, world: &World, opts: &GenOptions) -> (NodeStore, AreaStore) {
         let seeds = find_seeds(world, &bsp.entities, opts).seeds;
-        let (nodes, mut areas) = sample(world, seeds, opts);
-        connect_generated_areas(&nodes, &mut areas, world, opts);
-        mark_player_clip_areas(&mut areas, world, opts);
-        mark_jump_areas(&mut areas, world, opts);
+        let (mut nodes, mut areas) = sample(world, seeds, opts);
+        run_passes(&PASSES[1..MERGED - 1], world, &mut nodes, &mut areas, opts);
         (nodes, areas)
     }
 
@@ -1342,6 +1338,18 @@ mod tests {
         tiles.areas.disconnect(2, 1);
         tiles.areas.disconnect(3, 1);
         assert_eq!(tiles.merged(50), [(1, [0, 0, 2, 2])]);
+    }
+
+    /// Neither 1 nor 2 can take in a neighbour at first. Then 3 takes in 4, and 1
+    /// takes in 3, which makes it as wide as 2. As 1 does not lead to 2, it is up
+    /// to 2 to take in 1, so looking again at older areas only is not enough.
+    #[test]
+    fn a_newer_area_that_could_not_merge_is_checked_again() {
+        let mut tiles = Tiles::with(&[[0, 0, 1, 2], [0, 2, 2, 3], [1, 0, 2, 1], [1, 1, 2, 2]]);
+        tiles.areas.disconnect(1, 2);
+        tiles.areas.disconnect(4, 2);
+        tiles.areas.disconnect(2, 4);
+        assert_eq!(tiles.merged(50), [(2, [0, 0, 2, 3])]);
     }
 
     #[test]

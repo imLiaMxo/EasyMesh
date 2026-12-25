@@ -12,6 +12,8 @@ pub use entities::{parse_entities, Entity};
 pub use geometry::{BspBrush, BspBrushSide, BspDisplacement, BspModel, BspPlane};
 pub(crate) use lumps::Lumps;
 
+pub(crate) use geometry::DISP_POWERS;
+
 use geometry::Geometry;
 
 /// Why a `.bsp` could not be read.

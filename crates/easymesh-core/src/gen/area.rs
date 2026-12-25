@@ -6,7 +6,7 @@ use glam::{vec3, Vec3};
 use super::node::{NodeId, NodeStore};
 use super::options::GenOptions;
 use super::sample::get_ground_height;
-use super::GENERATION_STEP_SIZE;
+use super::{GENERATION_STEP_SIZE, MAX_COORD};
 use crate::collision::World;
 use crate::nav::{Corner, Dir, NavArea, NavAttr};
 
@@ -184,8 +184,6 @@ struct Grid {
 
 impl Grid {
     const CELL_SIZE: f32 = 300.0;
-    /// The furthest a map can reach from the origin.
-    const MAX_COORD: f32 = 16384.0;
 
     fn new(min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> Grid {
         let finite = [min_x, max_x, min_y, max_y].iter().all(|v| v.is_finite());
@@ -193,8 +191,8 @@ impl Grid {
             if !finite {
                 return (0.0, 1);
             }
-            let min = min.clamp(-Self::MAX_COORD, Self::MAX_COORD);
-            let max = max.clamp(min, Self::MAX_COORD);
+            let min = min.clamp(-MAX_COORD, MAX_COORD);
+            let max = max.clamp(min, MAX_COORD);
             (min, ((max - min) / Self::CELL_SIZE) as usize + 1)
         };
         let (min_x, size_x) = extent(min_x, max_x);

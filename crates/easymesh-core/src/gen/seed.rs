@@ -4,12 +4,9 @@ use glam::{vec3, Vec3};
 
 use super::node::snap_to_grid;
 use super::options::GenOptions;
-use super::{nav_trace_maxs, nav_trace_mins};
+use super::{nav_trace_maxs, nav_trace_mins, DUCK_HEIGHT};
 use crate::bsp::Entity;
 use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, WALK_THRU_EVERYTHING};
-
-/// The height of the engine's ducking player, which ground searches start from.
-const DUCK_HULL_MAX_Z: f32 = 36.0;
 
 /// The spawn GMod starts from.
 const PLAYER_START: &str = "info_player_start";
@@ -89,7 +86,7 @@ pub(crate) fn find_ground_for_node(
     opts: &GenOptions,
     pos: Vec3,
 ) -> Option<(Vec3, Vec3)> {
-    let start = vec3(pos.x, pos.y, pos.z + DUCK_HULL_MAX_Z - 0.1);
+    let start = vec3(pos.x, pos.y, pos.z + DUCK_HEIGHT - 0.1);
     let end = vec3(pos.x, pos.y, pos.z - opts.hull.death_drop);
     let trace = world.trace_hull(
         start,

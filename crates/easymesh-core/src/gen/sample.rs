@@ -496,7 +496,8 @@ pub(crate) fn check_cliff(
 /// it, that has half a player's height of room. If nothing is below, this is a
 /// point far down.
 ///
-/// `None` means that everything there is solid. Where the engine goes on
+/// `None` means that there is no such ground: everything there is solid, or no
+/// surface up to 100 above has the room. Where the engine goes on
 /// regardless, it does so with a height of 0 and a normal that points up.
 pub(crate) fn get_ground_height(
     world: &World,

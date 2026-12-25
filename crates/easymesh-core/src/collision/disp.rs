@@ -4,7 +4,7 @@ use glam::Vec3;
 
 use super::brush::support;
 use super::{Trace, DIST_EPSILON};
-use crate::bsp::BspDisplacement;
+use crate::bsp::{BspDisplacement, DISP_POWERS};
 
 /// The triangles of one displacement.
 #[derive(Clone, Debug)]
@@ -28,12 +28,19 @@ const OVERLAP_SLOP: f32 = 0.001;
 
 impl DispMesh {
     /// `None` if boxes pass through the displacement, either because the map
-    /// says so or because it has no area.
+    /// says so or because it has no area. Also `None` if its power is not one
+    /// that maps can have, or does not go with the number of vertices.
     pub fn from_bsp(d: &BspDisplacement) -> Option<DispMesh> {
         if d.no_hull_collision {
             return None;
         }
+        if !DISP_POWERS.contains(&d.power) {
+            return None;
+        }
         let per_side = (1 << d.power) + 1;
+        if d.verts.len() != per_side * per_side {
+            return None;
+        }
         let mut triangles = Vec::with_capacity(2 << (2 * d.power));
         for row in 0..per_side - 1 {
             for column in 0..per_side - 1 {
@@ -384,6 +391,26 @@ mod tests {
         assert!(DispMesh::from_bsp(&d).is_none());
         d.verts.fill(Vec3::NAN);
         assert!(DispMesh::from_bsp(&d).is_none());
+    }
+
+    #[test]
+    fn a_power_that_does_not_go_with_the_vertices_is_no_mesh() {
+        let valid = terrain([0.0; 25]);
+        for (power, count) in [(2, 24), (2, 26), (2, 0), (3, 25), (1, 25), (40, 25)] {
+            let mut d = valid.clone();
+            d.power = power;
+            d.verts.resize(count, Vec3::ZERO);
+            assert!(DispMesh::from_bsp(&d).is_none(), "{power} {count}");
+        }
+        // The right number for powers that maps cannot have.
+        for power in [0, 1, 5] {
+            let side = (1 << power) + 1;
+            let at = |i: usize| vec3((i % side) as f32, (i / side) as f32, 0.0) * 32.0;
+            let mut d = valid.clone();
+            d.power = power;
+            d.verts = (0..side * side).map(at).collect();
+            assert!(DispMesh::from_bsp(&d).is_none(), "{power}");
+        }
     }
 
     #[test]

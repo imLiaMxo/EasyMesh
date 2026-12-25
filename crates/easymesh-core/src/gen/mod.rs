@@ -43,6 +43,11 @@ const NAV_TRACE_HALF_WIDTH: f32 = 0.45;
 /// The engine's maps end this far from the origin, along each axis.
 const MAX_COORD: f32 = 16384.0;
 
+/// The height of a crouching player in Half-Life 2, which GMod's players share.
+/// Some searches for ground go by this and not by the crouch height that
+/// generation uses elsewhere.
+const DUCK_HEIGHT: f32 = 36.0;
+
 fn is_in_map(pos: Vec3) -> bool {
     pos.abs().cmple(Vec3::splat(MAX_COORD)).all()
 }
@@ -203,6 +208,10 @@ const PASSES: [Pass; 12] = [
     Pass::Quick(|d, world, opts| fix_up_generated_areas(&d.nodes, &mut d.areas, world, opts)),
     Pass::Quick(|d, world, opts| connect_ladders(&mut d.ladders, &mut d.areas, world, opts)),
 ];
+
+/// How many of `PASSES` run until the areas are merged.
+#[cfg(test)]
+const MERGED: usize = 5;
 
 impl Draft {
     /// Finds the ladders and explores the map from `seeds`. `entities` are

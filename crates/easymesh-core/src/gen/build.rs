@@ -209,9 +209,13 @@ fn has_crouch_room(
     })
 }
 
-/// Goes `steps` links in one direction, or as far as they lead.
+/// Goes `steps` links in one direction. `fits` has made sure that they are there.
 fn walk(nodes: &NodeStore, from: NodeId, dir: Dir, steps: i32) -> NodeId {
-    (0..steps).fold(from, |id, _| next(nodes, id, dir).unwrap_or(id))
+    (0..steps).fold(from, |id, _| {
+        let to = next(nodes, id, dir);
+        debug_assert!(to.is_some(), "no link {dir:?} from {id:?}");
+        to.unwrap_or(id)
+    })
 }
 
 /// The nodes that belong to an area: all but those on its east and south
@@ -582,7 +586,7 @@ mod tests {
         }
     }
 
-    // 2x2 comes first and has room at four places; then 1x2 at the west edge.
+    // 2x2 comes first and has room at two places; then 1x2 at the west edge.
     // The newest node with room for 2x2 is the last one added.
     #[test]
     fn areas_get_narrower_before_they_get_shorter() {

@@ -41,8 +41,24 @@ pub fn assert_links_consistent(s: &AreaStore) {
     }
 }
 
-/// How many of `PASSES` run until the areas are merged.
-const MERGED: usize = 5;
+/// Runs some of `PASSES` that need no ladders.
+pub fn run_passes(
+    passes: &[Pass],
+    world: &World,
+    nodes: &mut NodeStore,
+    areas: &mut AreaStore,
+    opts: &GenOptions,
+) {
+    let mut draft = Draft {
+        nodes: std::mem::take(nodes),
+        areas: std::mem::take(areas),
+        ladders: Vec::new(),
+    };
+    for pass in passes {
+        pass.run(&mut draft, world, opts, &mut || false).unwrap();
+    }
+    (*nodes, *areas) = (draft.nodes, draft.areas);
+}
 
 /// A map with what has been made from it so far.
 pub struct Generated {

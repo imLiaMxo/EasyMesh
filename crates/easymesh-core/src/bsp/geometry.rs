@@ -201,7 +201,7 @@ impl BrushTree {
 }
 
 /// Lowest and highest grid power the map compiler produces.
-const DISP_POWERS: std::ops::RangeInclusive<u32> = 2..=4;
+pub(crate) const DISP_POWERS: std::ops::RangeInclusive<u32> = 2..=4;
 /// Set when the "minimum tessellation" field holds collision flags instead.
 const DISP_HAS_FLAGS: u32 = 0x8000_0000;
 const DISP_NO_HULL_COLLISION: u32 = 0x4;

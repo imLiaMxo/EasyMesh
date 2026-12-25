@@ -6,7 +6,7 @@ use glam::{vec3, Vec3};
 use super::area::{Area, AreaStore};
 use super::node::{snap_to_grid, NodeStore};
 use super::options::GenOptions;
-use super::{Stopped, GENERATION_STEP_SIZE};
+use super::{Stopped, DUCK_HEIGHT, GENERATION_STEP_SIZE};
 use crate::collision::{Trace, TraceFilter, World, MASK_NPCSOLID};
 use crate::nav::{Corner, Dir, NavAttr};
 
@@ -244,10 +244,6 @@ fn find_steps(world: &World, opts: &GenOptions, start: Vec3, end: Vec3) -> Optio
     const MIN_NORMAL_Z: f32 = 0.97;
     /// Half the size of the box along the line.
     const REACH: f32 = 8.0;
-    /// How far above and below the line ground is looked for: the height of a
-    /// crouching player in Half-Life 2, which GMod's players share. It is not
-    /// the crouch height that generation uses elsewhere.
-    const DUCK_HEIGHT: f32 = 36.0;
 
     let step_height = opts.hull.step_height;
     if (start.z - end.z).abs() <= step_height {
@@ -261,6 +257,7 @@ fn find_steps(world: &World, opts: &GenOptions, start: Vec3, end: Vec3) -> Optio
     } else {
         (half_width, REACH)
     };
+    // Ground is looked for this far above and below the line.
     let offset = vec3(0.0, 0.0, DUCK_HEIGHT);
     let ground_at = |pos: Vec3| -> Option<Trace> {
         let mins = vec3(-half_x, -half_y, 0.0);
@@ -311,8 +308,9 @@ fn rise_of_slope(run: f32, normal_z: f32) -> f32 {
 /// jump areas.
 ///
 /// `opts.jump_connections` turns off the first and `opts.fixup_jump_areas` the
-/// second. In the engine, a function that adds links around an area belongs to
-/// this step as well, but it is only used when adding to a mesh.
+/// second. This is not all of what the engine calls stitching: it has a function
+/// of that name that joins new areas to a mesh that exists already. That is the
+/// last part of connecting areas, only when adding to a mesh, so it is not here.
 pub fn stitch_and_remove_jump_areas(areas: &mut AreaStore, _world: &World, opts: &GenOptions) {
     let mut jumps = areas.ids();
     jumps.retain(|&id| is_jump(areas.get(id)));
