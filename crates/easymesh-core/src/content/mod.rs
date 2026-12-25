@@ -3,10 +3,14 @@
 use std::path::Path;
 
 mod dir;
+mod gma;
 mod vpk;
 mod zip;
 
 pub use dir::DirSource;
+pub use gma::GmaSource;
+#[cfg(any(test, feature = "test-support"))]
+pub use gma::{write_gma, write_gma_with};
 pub use vpk::VpkSource;
 #[cfg(any(test, feature = "test-support"))]
 pub use vpk::{write_vpk, write_vpk_with_preload};
