@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use glam::Vec3;
 
 use super::BspError;
-use crate::bytes::u32_at;
+use crate::bytes::{u16_at, u32_at};
 use crate::lzma;
 
 pub(crate) const LUMP_ENTITIES: usize = 0;
@@ -23,6 +23,7 @@ pub(crate) const LUMP_BRUSHES: usize = 18;
 pub(crate) const LUMP_BRUSHSIDES: usize = 19;
 pub(crate) const LUMP_DISPINFO: usize = 26;
 pub(crate) const LUMP_DISP_VERTS: usize = 33;
+pub(crate) const LUMP_GAME: usize = 35;
 pub(crate) const LUMP_PAKFILE: usize = 40;
 
 // Record sizes, including the padding the map compiler leaves in.
@@ -47,7 +48,7 @@ pub(crate) const DISP_VERT_SIZE: usize = 20;
 /// How many times the published SDK's limits a map may go to. Garry's Mod runs
 /// its own fork of the engine and has raised several of them, and refusing a map
 /// that it can load would be worse than using more memory.
-const HEADROOM: usize = 4;
+pub(crate) const HEADROOM: usize = 4;
 
 // The most records that are read from each lump: the SDK's limit with headroom.
 // Without these, a small file could expand into any amount of output, as lumps
@@ -99,9 +100,22 @@ pub(crate) const LZMA_ID: &[u8; 4] = b"LZMA";
 /// Id, actual size, compressed size and five property bytes.
 const LZMA_HEADER_SIZE: usize = 17;
 
+/// An entry in the game lump's own directory: id, flags, version, offset and
+/// length.
+pub(crate) const GAME_ENTRY_SIZE: usize = 16;
+/// Set in the flags of a game lump entry whose contents are compressed.
+pub(crate) const GAME_FLAG_COMPRESSED: u16 = 1;
+
+/// One part of the game lump.
+pub(crate) struct GamePart<'a> {
+    pub version: u16,
+    pub contents: Cow<'a, [u8]>,
+}
+
 /// A `.bsp` whose header and lump directory have been checked.
 pub(crate) struct Lumps<'a> {
     pub version: u32,
+    file: &'a [u8],
     data: [&'a [u8]; HEADER_LUMPS],
     lump_versions: [u32; HEADER_LUMPS],
 }
@@ -132,6 +146,7 @@ impl<'a> Lumps<'a> {
         }
         Ok(Lumps {
             version,
+            file: bytes,
             data,
             lump_versions,
         })
@@ -151,21 +166,67 @@ impl<'a> Lumps<'a> {
     /// Fails if they are longer than `max_size` bytes.
     pub fn lump(&self, lump: usize, max_size: usize) -> Result<Cow<'a, [u8]>, BspError> {
         let data = *self.data.get(lump).ok_or(BspError::BadIndex { lump })?;
-        let packed = data.starts_with(LZMA_ID);
-        let size = if packed {
-            u32_at(data, 4).ok_or(BspError::Lzma { lump })? as usize
-        } else {
-            data.len()
+        contents(data, data.starts_with(LZMA_ID), lump, max_size)
+    }
+
+    /// The part `id` of the game lump, decompressed if necessary. `None` if
+    /// there is no such part. Fails if its contents are longer than `max_size`
+    /// bytes.
+    pub fn game_part(
+        &self,
+        id: &[u8; 4],
+        max_size: usize,
+    ) -> Result<Option<GamePart<'a>>, BspError> {
+        const TRUNCATED: BspError = BspError::Truncated { lump: LUMP_GAME };
+
+        let data = self.raw(LUMP_GAME);
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let count = u32_at(data, 0).ok_or(TRUNCATED)? as usize;
+        let entries = data[4..].chunks_exact(GAME_ENTRY_SIZE);
+        if count > entries.len() {
+            return Err(TRUNCATED);
+        }
+        let mut entries = entries.take(count);
+        // The engine's tools use the first if there are several.
+        let Some(entry) = entries.find(|entry| entry.starts_with(id)) else {
+            return Ok(None);
         };
-        if size > max_size {
-            return Err(BspError::TooMany { lump });
+        let field = |at| u32_at(entry, at).ok_or(TRUNCATED);
+        let flags = u16_at(entry, 4).ok_or(TRUNCATED)?;
+        let version = u16_at(entry, 6).ok_or(TRUNCATED)?;
+        // Unlike all else in a lump, this counts from the start of the file.
+        let start = field(8)? as usize;
+        let length = field(12)? as usize;
+
+        if length == 0 {
+            let contents = Cow::Borrowed(&[][..]);
+            return Ok(Some(GamePart { version, contents }));
         }
-        if !packed {
-            return Ok(Cow::Borrowed(data));
-        }
-        decompress(data)
-            .map(Cow::Owned)
-            .ok_or(BspError::Lzma { lump })
+
+        let packed = flags & GAME_FLAG_COMPRESSED != 0;
+        let end = if packed {
+            // The length is that of the unpacked contents, so they end where
+            // the next part starts. The entry that the engine's tools add to
+            // mark the end may have no offset.
+            let next = entries.next().and_then(|next| u32_at(next, 8));
+            next.map(|offset| offset as usize)
+                .filter(|&offset| offset > start)
+                .or_else(|| self.end_of(LUMP_GAME))
+        } else {
+            start.checked_add(length)
+        };
+        let stored = end.and_then(|end| self.file.get(start..end));
+        let contents = contents(stored.ok_or(TRUNCATED)?, packed, LUMP_GAME, max_size)?;
+        Ok(Some(GamePart { version, contents }))
+    }
+
+    /// Where in the file lump `lump` ends.
+    fn end_of(&self, lump: usize) -> Option<usize> {
+        let entry = 8 + lump * LUMP_ENTRY_SIZE;
+        let offset = u32_at(self.file, entry)? as usize;
+        offset.checked_add(self.data[lump].len())
     }
 }
 
@@ -196,6 +257,32 @@ fn slice_of(bytes: &[u8], entry: usize) -> Option<&[u8]> {
         return Some(&[]);
     }
     bytes.get(offset..offset.checked_add(length)?)
+}
+
+/// What is `stored` for lump `lump` or a part of it, decompressed if it is
+/// `packed`. Fails if that is longer than `max_size` bytes.
+fn contents(
+    stored: &[u8],
+    packed: bool,
+    lump: usize,
+    max_size: usize,
+) -> Result<Cow<'_, [u8]>, BspError> {
+    let size = if !packed {
+        stored.len()
+    } else if stored.starts_with(LZMA_ID) {
+        u32_at(stored, 4).ok_or(BspError::Lzma { lump })? as usize
+    } else {
+        return Err(BspError::Lzma { lump });
+    };
+    if size > max_size {
+        return Err(BspError::TooMany { lump });
+    }
+    if !packed {
+        return Ok(Cow::Borrowed(stored));
+    }
+    decompress(stored)
+        .map(Cow::Owned)
+        .ok_or(BspError::Lzma { lump })
 }
 
 /// Unpacks Source's LZMA wrapper around a lump. The result is never longer than
@@ -229,6 +316,10 @@ pub(crate) struct Record<'a>(&'a [u8]);
 impl Record<'_> {
     fn array<const N: usize>(self, at: usize) -> [u8; N] {
         std::array::from_fn(|i| self.0[at + i])
+    }
+
+    pub fn u8(self, at: usize) -> u8 {
+        self.0[at]
     }
 
     pub fn u16(self, at: usize) -> u16 {

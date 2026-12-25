@@ -7,6 +7,7 @@ pub mod content;
 pub mod gen;
 mod lzma;
 pub mod nav;
+pub mod props;
 pub mod save;
 pub mod steam;
 

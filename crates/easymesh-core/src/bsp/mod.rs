@@ -10,10 +10,11 @@ mod lumps;
 pub use builder::MapBuilder;
 pub use entities::{parse_entities, Entity};
 pub use geometry::{BspBrush, BspBrushSide, BspDisplacement, BspModel, BspPlane};
-pub(crate) use lumps::Lumps;
+pub(crate) use lumps::{records, Lumps, HEADROOM, LUMP_GAME, LZMA_ID};
 
 pub(crate) use geometry::DISP_POWERS;
 
+use crate::props::{read_static_props, StaticProps};
 use geometry::Geometry;
 
 /// Why a `.bsp` could not be read.
@@ -52,6 +53,7 @@ pub struct Bsp {
     pub displacements: Vec<BspDisplacement>,
     /// The zip archive of files packed into the map, or empty if it has none.
     pub pakfile: Vec<u8>,
+    pub static_props: StaticProps,
 }
 
 impl Bsp {
@@ -71,6 +73,7 @@ impl Bsp {
             displacements: geometry.displacements,
             // The engine never compresses this lump, only the files in it.
             pakfile: lumps.raw(lumps::LUMP_PAKFILE).to_vec(),
+            static_props: read_static_props(&lumps)?,
         })
     }
 }

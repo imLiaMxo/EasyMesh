@@ -57,6 +57,13 @@ struct Displacement {
     heights: Vec<f32>,
 }
 
+struct StaticProp {
+    model: String,
+    origin: Vec3,
+    angles: Vec3,
+    solid: u8,
+}
+
 #[derive(Default)]
 pub struct MapBuilder {
     /// Entities after `worldspawn`, in call order.
@@ -68,6 +75,7 @@ pub struct MapBuilder {
     displacements: Vec<Displacement>,
     /// Name and contents of each packed file.
     packed: Vec<(String, Vec<u8>)>,
+    static_props: Vec<StaticProp>,
     compress: bool,
 }
 
@@ -139,7 +147,26 @@ impl MapBuilder {
         self
     }
 
-    /// Compresses every lump but the packed files, as the engine's tools do.
+    /// A static prop. `angles` are pitch, yaw and roll in degrees. `solid` is
+    /// the value to store: 0 for not solid, 2 for its bounding box, 6 for its
+    /// collision model.
+    ///
+    /// # Panics
+    ///
+    /// If `model` is longer than 127 bytes.
+    pub fn static_prop(mut self, model: &str, origin: Vec3, angles: Vec3, solid: u8) -> Self {
+        assert!(model.len() < 128, "model name too long");
+        self.static_props.push(StaticProp {
+            model: model.to_owned(),
+            origin,
+            angles,
+            solid,
+        });
+        self
+    }
+
+    /// Compresses every lump but the packed files, as the engine's tools do. Of
+    /// the game lump they compress the parts instead of the whole.
     pub fn compress_lumps(mut self, yes: bool) -> Self {
         self.compress = yes;
         self
@@ -152,6 +179,7 @@ impl MapBuilder {
         self.write_models(&mut lumps, &mut texinfo);
         self.write_displacements(&mut lumps, &mut texinfo);
         lumps[LUMP_TEXINFO] = texinfo.lump();
+        lumps[LUMP_GAME] = self.static_prop_lump();
         lumps[LUMP_PAKFILE] = zip_archive(&self.packed);
         write_file(&lumps, self.compress)
     }
@@ -256,6 +284,48 @@ impl MapBuilder {
         }
     }
 
+    /// The contents of the static prop part of the game lump, version 6.
+    fn static_prop_lump(&self) -> Vec<u8> {
+        if self.static_props.is_empty() {
+            return Vec::new();
+        }
+        let mut models: Vec<&str> = Vec::new();
+        let mut records = Vec::new();
+        for (i, prop) in self.static_props.iter().enumerate() {
+            let known = models.iter().position(|&m| m == prop.model);
+            let model = known.unwrap_or_else(|| {
+                models.push(&prop.model);
+                models.len() - 1
+            });
+            put(&mut records, &prop.origin.to_array());
+            put(&mut records, &prop.angles.to_array());
+            // Each prop has a leaf of its own: model, first leaf, leaf count.
+            put(&mut records, &[model as u16, i as u16, 1]);
+            // Flags.
+            records.extend([prop.solid, 0]);
+            // Skin, and two fade distances.
+            put(&mut records, &[0_u32; 3]);
+            // Lighting origin, then the fade scale.
+            put(&mut records, &[0.0, 0.0, 0.0, 1.0]);
+            // Lowest and highest DirectX level.
+            put(&mut records, &[0_u16; 2]);
+        }
+
+        let mut lump = Vec::new();
+        put(&mut lump, &[models.len() as u32]);
+        for model in models {
+            let mut name = model.as_bytes().to_vec();
+            name.resize(128, 0);
+            lump.extend(name);
+        }
+        let count = self.static_props.len();
+        put(&mut lump, &[count as u32]);
+        put(&mut lump, &vec![0_u16; count]);
+        put(&mut lump, &[count as u32]);
+        lump.extend(records);
+        lump
+    }
+
     fn entity_lump(&self) -> Vec<u8> {
         let worldspawn = owned(&[("classname", "worldspawn")]);
         let mut text = String::new();
@@ -332,7 +402,35 @@ fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A game lump whose only part is `static_props`, for byte `start` of the file.
+fn game_lump(static_props: &[u8], start: usize, compress: bool) -> Vec<u8> {
+    // The engine's tools end the directory with an entry of zeros when they
+    // compress.
+    let entries = if compress { 2 } else { 1 };
+    let mut lump = vec![0; 4 + entries * GAME_ENTRY_SIZE];
+    set(&mut lump, 0, entries as u32);
+    lump[4..8].copy_from_slice(b"prps");
+    set(
+        &mut lump,
+        8,
+        if compress { GAME_FLAG_COMPRESSED } else { 0 },
+    );
+    // Version, offset and length. The offset counts from the start of the file
+    // and the length is that before compression.
+    set(&mut lump, 10, 6_u16);
+    let offset = start + lump.len();
+    set(&mut lump, 12, offset as u32);
+    set(&mut lump, 16, static_props.len() as u32);
+    if compress {
+        lump.extend(compressed(static_props));
+    } else {
+        lump.extend(static_props);
+    }
+    lump
+}
+
 /// Lays out the header and then each non-empty lump on a four-byte boundary.
+/// Of the game lump, `lumps` has the static props.
 fn write_file(lumps: &[Vec<u8>], compress: bool) -> Vec<u8> {
     let mut file = vec![0; HEADER_SIZE];
     file[..4].copy_from_slice(IDENT);
@@ -342,12 +440,14 @@ fn write_file(lumps: &[Vec<u8>], compress: bool) -> Vec<u8> {
         if lump.is_empty() {
             continue;
         }
-        let (stored, uncompressed_size) = if compress && i != LUMP_PAKFILE {
+        file.resize(file.len().next_multiple_of(4), 0);
+        let (stored, uncompressed_size) = if i == LUMP_GAME {
+            (game_lump(lump, file.len(), compress), 0)
+        } else if compress && i != LUMP_PAKFILE {
             (compressed(lump), lump.len() as u32)
         } else {
             (lump.clone(), 0)
         };
-        file.resize(file.len().next_multiple_of(4), 0);
         // The leaf and face formats written here are version 1 of theirs.
         let version = u32::from(matches!(i, LUMP_LEAFS | LUMP_FACES));
         let entry = [
