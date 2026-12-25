@@ -109,6 +109,7 @@ mesh.
 | After generating | Summary plus a top-down preview of the areas, with pan and zoom |
 | Theme | Follow Windows, with a button to switch |
 | Loose props | Ignored by default; a switch makes them solid |
+| Fixed dynamic props | Ignored by default, as GMod's generator does; a switch makes them solid (changed during the build, under "faithful by default") |
 | Collision | Engine-style, custom |
 | Licence | MIT |
 
@@ -206,8 +207,12 @@ Defaults are GMod's.
 - **Player size:** half width 16, height 71, crouch height 55, step
   height 18, jump height 41.8, jump-crouch height 64, death drop 400.
 - **Solids:** static props (on), brush entities (on; doors, breakables
-  and toggle brushes are passable, as in GMod), fixed dynamic props (on),
-  loose physics props (off).
+  and toggle brushes are passable, as in GMod), fixed dynamic props (off),
+  loose physics props (off). Valve's generator collides with static
+  props only: its traces skip every prop that is an entity, fixed or
+  loose. Turning either switch on is an improvement over GMod, so both
+  are opt-in. (Found while building; an earlier version of this design
+  had fixed dynamic props on.)
 - **Analysis:** hiding spots, sniper spots, encounter spots, earliest
   occupy times, visibility, each a switch.
 - **Opt-in fix:** clean up tiny isolated areas.
