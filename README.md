@@ -24,7 +24,9 @@ Writes the nav mesh of a map, by default next to the map with a `.nav` extension
 | `--max-area-size <N>` | Longest side of an area in 25-unit steps, 1 to 200 (default 50) |
 | `--no-fence-tops` | Do not make areas on the tops of fences |
 
-The output is refused if it is the map itself or ends in `.bsp`. An existing file is never overwritten. It is first renamed to `<name>.nav.<YYYY-MM-DD_HHMM>.bak` (local time, or UTC if that is unknown; `-2`, `-3` and so on are added if the name is taken). The new mesh is written to `<name>.nav.tmp` and renamed into place. If generation fails, nothing on disk changes; if writing fails, the old file is put back.
+The output is refused if it is the map itself or ends in `.bsp`. The new mesh is first written in full to a temporary file next to the output (`<name>.nav.tmp`, or `.tmp-2`, `.tmp-3` and so on if that name is taken). An existing file then gets a second name, `<name>.nav.<YYYY-MM-DD_HHMM>.bak` (local time, or UTC if that is unknown; `-2`, `-3` and so on are added after the time if the name is taken), and only after that is the temporary file renamed into its place. No other file is overwritten.
+
+If generation or writing fails, the existing file is still there unchanged. If the tool is killed or the power fails, the output is either the old file or the complete new one, but a temporary file may be left behind. On filesystems without hard links, such as FAT and exFAT, the old file has to be renamed to its backup name instead, so being stopped at that moment can leave only the backup and the temporary file.
 
 ### info
 

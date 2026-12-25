@@ -122,7 +122,19 @@ fn no_tmp_file_is_left_behind() {
     succeed(&dir, &["generate", "room.bsp"]);
     fail(&dir, &["generate", "bad.bsp"]);
     let names = files(dir.path());
-    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
+}
+
+/// It is not known whose it is, so it is neither used nor removed.
+#[test]
+fn a_tmp_file_that_is_already_there_is_left_alone() {
+    let dir = dir_with(flat_room());
+    fs::write(dir.path().join("room.nav.tmp"), b"mine").unwrap();
+    succeed(&dir, &["generate", "room.bsp"]);
+    assert_eq!(fs::read(dir.path().join("room.nav.tmp")).unwrap(), b"mine");
+    let nav = fs::read(dir.path().join("room.nav")).unwrap();
+    assert_eq!(nav[..4], MAGIC);
+    assert_eq!(files(dir.path()), ["room.bsp", "room.nav", "room.nav.tmp"]);
 }
 
 #[test]

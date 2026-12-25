@@ -162,6 +162,7 @@ dependencies = [
  "easymesh-core",
  "glam",
  "lzma-rs",
+ "tempfile",
  "thiserror",
 ]
 

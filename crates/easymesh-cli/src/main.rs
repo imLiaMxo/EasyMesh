@@ -1,7 +1,5 @@
 //! The command-line tool: `generate` and `info`.
 
-mod save;
-
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,8 +11,10 @@ use clap::{Args, Parser, Subcommand};
 use easymesh_core::{
     generate,
     nav::{NAV_SUBVERSION, NAV_VERSION},
-    read_nav, write_nav, Bsp, GenControl, GenError, GenOptions, NavMesh, Phase, Progress,
-    SolidOptions, World,
+    read_nav,
+    save::save_replacing,
+    write_nav, Bsp, GenControl, GenError, GenOptions, NavMesh, Phase, Progress, SolidOptions,
+    World,
 };
 use time::OffsetDateTime;
 
@@ -115,7 +115,7 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     let mut nav = Vec::new();
     write_nav(&out.mesh, &mut nav).context("cannot encode the mesh")?;
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    save::save(&path, &nav, now)?;
+    save_replacing(&path, &nav, &backup_stamp(now))?;
 
     let stats = out.stats;
     let mut summary = format!(
@@ -131,6 +131,18 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
         summary += &format!("started from {} (no info_player_start)\n", stats.seed_class);
     }
     print(&summary)
+}
+
+/// The time as it is put in the name of a backup.
+fn backup_stamp(now: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute()
+    )
 }
 
 /// Whether writing to `output` would replace `map`, or some other map.
@@ -262,6 +274,13 @@ impl GenControl for Reporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backups_are_stamped_with_date_and_minute() {
+        // 2026-03-04 05:06:07 UTC.
+        let now = OffsetDateTime::from_unix_timestamp(1_772_600_767).unwrap();
+        assert_eq!(backup_stamp(now), "2026-03-04_0506");
+    }
 
     #[test]
     fn sampling_is_reported_at_most_once_a_second() {
