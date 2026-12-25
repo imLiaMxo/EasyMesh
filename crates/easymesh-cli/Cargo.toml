@@ -8,3 +8,8 @@ version.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 easymesh-core = { path = "../easymesh-core" }
+time = { version = "0.3", features = ["local-offset", "formatting"] }
+
+[dev-dependencies]
+easymesh-core = { path = "../easymesh-core", features = ["test-support"] }
+tempfile = "3"
