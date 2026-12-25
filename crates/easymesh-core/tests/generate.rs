@@ -330,21 +330,36 @@ impl GenControl for StopInside {
 
 #[test]
 fn slow_passes_can_be_cancelled_inside() {
-    // Building areas, then merging them. The first question in each is asked
-    // before the pass begins.
-    for (pass, half) in [(0, 1000.0), (4, 400.0)] {
-        for after in [2, 10] {
-            let mut ctl = StopInside {
-                pass,
-                after,
-                started: false,
-                asked: Cell::new(0),
-            };
-            let map = pillars(open_floor(half), half, 200.0, 40.0);
-            let result = gen_with(map, &GenOptions::default(), &mut ctl);
-            assert!(matches!(result, Err(GenError::Cancelled)), "pass {pass}");
-            assert_eq!(ctl.asked.get(), after, "asked again after stopping");
-        }
+    let with_pillars = |half: f32| pillars(open_floor(half), half, 200.0, 40.0);
+    // The spawn is on the slab, so its area hangs over that of the floor.
+    let slab = || {
+        let map = empty_room().solid_box(vec3(0.0, -200.0, 100.0), vec3(200.0, 200.0, 116.0));
+        player_start(map, "100 0 117")
+    };
+    // Between two rows of samples, so 14 areas get on top of it.
+    let wall = || flat_room().solid_box(vec3(8.0, -200.0, 0.0), vec3(16.0, 200.0, 40.0));
+    // The first question about each pass is asked before it begins, the others
+    // inside it.
+    for (name, pass, map, after) in [
+        ("building areas", 0, with_pillars(1000.0), 2),
+        ("building areas", 0, with_pillars(1000.0), 10),
+        ("merging", 4, with_pillars(400.0), 2),
+        ("merging", 4, with_pillars(400.0), 10),
+        // Before anything is cut, and after the only cut.
+        ("overhangs", 5, slab(), 2),
+        ("overhangs", 5, slab(), 3),
+        ("obstacle tops", 9, wall(), 2),
+        ("obstacle tops", 9, wall(), 10),
+    ] {
+        let mut ctl = StopInside {
+            pass,
+            after,
+            started: false,
+            asked: Cell::new(0),
+        };
+        let result = gen_with(map, &GenOptions::default(), &mut ctl);
+        assert!(matches!(result, Err(GenError::Cancelled)), "{name}");
+        assert_eq!(ctl.asked.get(), after, "{name} asked again after stopping");
     }
 }
 

@@ -8,7 +8,7 @@ use super::build::{next, nodes_between};
 use super::node::{NodeId, NodeStore};
 use super::options::GenOptions;
 use super::sample::moved;
-use super::GENERATION_STEP_SIZE;
+use super::{Stopped, GENERATION_STEP_SIZE};
 use crate::collision::World;
 use crate::nav::{Dir, NavAttr};
 
@@ -17,18 +17,22 @@ const MIN_WIDTH: f32 = 10.0;
 
 /// Moves areas with an obstacle inside them on top of it, and adds areas on top
 /// of obstacles between two others. Does nothing if `opts.fence_tops` is off.
+///
+/// Every area on top of an obstacle is compared to all others in the end. `stop`
+/// is asked before each whether to give up, which leaves the overlaps.
 pub fn handle_obstacle_top_areas(
     nodes: &NodeStore,
     areas: &mut AreaStore,
     _world: &World,
     opts: &GenOptions,
-) {
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), Stopped> {
     if !opts.fence_tops {
-        return;
+        return Ok(());
     }
     raise_obstructed_areas(nodes, areas, opts);
     create_obstacle_top_areas(nodes, areas, opts);
-    remove_overlapping_obstacle_tops(areas, opts);
+    remove_overlapping_obstacle_tops(areas, opts, stop)
 }
 
 /// Something that is in the way through a whole area.
@@ -359,12 +363,19 @@ fn add_obstacle_top(areas: &mut AreaStore, from: u32, to: u32, dir: Dir, corners
 
 /// Removes areas on top of obstacles that are too steep, and of each two that
 /// overlap the smaller one.
-fn remove_overlapping_obstacle_tops(areas: &mut AreaStore, opts: &GenOptions) {
+fn remove_overlapping_obstacle_tops(
+    areas: &mut AreaStore,
+    opts: &GenOptions,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), Stopped> {
     let mut tops = areas.ids();
     tops.retain(|&id| areas.get(id).attributes.contains(NavAttr::OBSTACLE_TOP));
 
     let mut unwanted = Vec::new();
     for (index, &id) in tops.iter().enumerate() {
+        if stop() {
+            return Err(Stopped);
+        }
         let area = areas.get(id);
         if area.normal(false).z.min(area.normal(true).z) < opts.slope_limit {
             unwanted.push(id);
@@ -382,6 +393,7 @@ fn remove_overlapping_obstacle_tops(areas: &mut AreaStore, opts: &GenOptions) {
     for id in unwanted {
         areas.remove(id);
     }
+    Ok(())
 }
 
 /// Which of two overlapping areas to remove: the smaller one. If they are the
@@ -585,7 +597,8 @@ mod tests {
     fn handle(tiles: &mut Tiles) {
         let world = load(flat_room()).1;
         let opts = GenOptions::default();
-        handle_obstacle_top_areas(&tiles.nodes, &mut tiles.areas, &world, &opts);
+        handle_obstacle_top_areas(&tiles.nodes, &mut tiles.areas, &world, &opts, &mut || false)
+            .unwrap();
         assert_links_consistent(&tiles.areas);
     }
 

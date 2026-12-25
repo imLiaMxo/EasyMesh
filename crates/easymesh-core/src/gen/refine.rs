@@ -6,7 +6,7 @@ use glam::{vec3, Vec3};
 use super::area::{Area, AreaStore};
 use super::node::{snap_to_grid, NodeStore};
 use super::options::GenOptions;
-use super::GENERATION_STEP_SIZE;
+use super::{Stopped, GENERATION_STEP_SIZE};
 use crate::collision::{Trace, TraceFilter, World, MASK_NPCSOLID};
 use crate::nav::{Corner, Dir, NavAttr};
 
@@ -14,13 +14,24 @@ use crate::nav::{Corner, Dir, NavAttr};
 /// that no two linked areas are above one another.
 ///
 /// Everything is looked at again after each cut, as it may take more than one.
+///
+/// `stop` is asked before each time whether to give up, which leaves the rest
+/// uncut.
 pub fn split_areas_under_overhangs(
     nodes: &mut NodeStore,
     areas: &mut AreaStore,
     world: &World,
     opts: &GenOptions,
-) {
-    while split_first_overhang(nodes, areas, world, opts) {}
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), Stopped> {
+    loop {
+        if stop() {
+            return Err(Stopped);
+        }
+        if !split_first_overhang(nodes, areas, world, opts) {
+            return Ok(());
+        }
+    }
 }
 
 /// Whether there was one to cut.
@@ -590,7 +601,8 @@ mod tests {
     fn split_overhangs(s: &mut AreaStore) {
         let world = load(flat_room()).1;
         let opts = GenOptions::default();
-        split_areas_under_overhangs(&mut NodeStore::default(), s, &world, &opts);
+        split_areas_under_overhangs(&mut NodeStore::default(), s, &world, &opts, &mut || false)
+            .unwrap();
         assert_links_consistent(s);
     }
 
@@ -786,7 +798,14 @@ mod tests {
     /// The areas of a map as they are before squaring.
     fn unsquared(map: MapBuilder, opts: &GenOptions) -> Generated {
         let mut made = Generated::merged(map, &[], opts);
-        split_areas_under_overhangs(&mut made.nodes, &mut made.areas, &made.world, opts);
+        split_areas_under_overhangs(
+            &mut made.nodes,
+            &mut made.areas,
+            &made.world,
+            opts,
+            &mut || false,
+        )
+        .unwrap();
         made
     }
 

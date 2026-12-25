@@ -185,13 +185,15 @@ const PASSES: [Pass; 12] = [
     Pass::Quick(|d, world, opts| mark_player_clip_areas(&mut d.areas, world, opts)),
     Pass::Quick(|d, world, opts| mark_jump_areas(&mut d.areas, world, opts)),
     Pass::Slow(|d, _, opts, stop| merge_generated_areas(&mut d.nodes, &mut d.areas, opts, stop)),
-    Pass::Quick(|d, world, opts| {
-        split_areas_under_overhangs(&mut d.nodes, &mut d.areas, world, opts)
+    Pass::Slow(|d, world, opts, stop| {
+        split_areas_under_overhangs(&mut d.nodes, &mut d.areas, world, opts, stop)
     }),
     Pass::Quick(|d, world, opts| square_up_areas(&mut d.nodes, &mut d.areas, world, opts)),
     Pass::Quick(|d, world, opts| mark_stair_areas(&mut d.areas, world, opts)),
     Pass::Quick(|d, world, opts| stitch_and_remove_jump_areas(&mut d.areas, world, opts)),
-    Pass::Quick(|d, world, opts| handle_obstacle_top_areas(&d.nodes, &mut d.areas, world, opts)),
+    Pass::Slow(|d, world, opts, stop| {
+        handle_obstacle_top_areas(&d.nodes, &mut d.areas, world, opts, stop)
+    }),
     Pass::Quick(|d, world, opts| fix_up_generated_areas(&d.nodes, &mut d.areas, world, opts)),
     Pass::Quick(|d, world, opts| connect_ladders(&mut d.ladders, &mut d.areas, world, opts)),
 ];
