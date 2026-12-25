@@ -29,6 +29,8 @@ pub enum BspError {
     Lzma { lump: usize },
     #[error("lump {lump} refers to an index that does not exist")]
     BadIndex { lump: usize },
+    #[error("lump {lump} has more records than the engine allows")]
+    TooMany { lump: usize },
 }
 
 /// The parts of a map that nav generation reads.
