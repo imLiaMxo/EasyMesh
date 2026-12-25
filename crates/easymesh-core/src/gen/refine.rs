@@ -20,7 +20,6 @@ use crate::nav::{Corner, Dir, NavAttr};
 pub fn split_areas_under_overhangs(
     nodes: &mut NodeStore,
     areas: &mut AreaStore,
-    world: &World,
     opts: &GenOptions,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), Stopped> {
@@ -28,24 +27,19 @@ pub fn split_areas_under_overhangs(
         if stop() {
             return Err(Stopped);
         }
-        if !split_first_overhang(nodes, areas, world, opts) {
+        if !split_first_overhang(nodes, areas, opts) {
             return Ok(());
         }
     }
 }
 
 /// Whether there was one to cut.
-fn split_first_overhang(
-    nodes: &mut NodeStore,
-    areas: &mut AreaStore,
-    world: &World,
-    opts: &GenOptions,
-) -> bool {
+fn split_first_overhang(nodes: &mut NodeStore, areas: &mut AreaStore, opts: &GenOptions) -> bool {
     for id in areas.ids() {
         for dir in Dir::ALL {
             let mut index = 0;
             while let Some(&other) = areas.get(id).connect[dir as usize].get(index) {
-                if split_overhang(nodes, areas, world, opts, id, other, dir) {
+                if split_overhang(nodes, areas, opts, id, other, dir) {
                     return true;
                 }
                 // If the link was removed without a cut, this passes over the
@@ -65,7 +59,6 @@ fn split_first_overhang(
 fn split_overhang(
     nodes: &mut NodeStore,
     areas: &mut AreaStore,
-    world: &World,
     opts: &GenOptions,
     id: u32,
     other: u32,
@@ -121,7 +114,7 @@ fn split_overhang(
     if leads_down {
         areas.disconnect(above, below);
     }
-    let Some((first, second)) = areas.split(below, cut_along_x, edge, nodes, world, opts) else {
+    let Some((first, second)) = areas.split(below, cut_along_x, edge, nodes) else {
         return false;
     };
     // There is no new link from below to above. The engine tries to add it, but
@@ -134,12 +127,7 @@ fn split_overhang(
 
 /// Cuts areas that are more than three times as long as wide into pieces that
 /// are not.
-pub fn square_up_areas(
-    nodes: &mut NodeStore,
-    areas: &mut AreaStore,
-    world: &World,
-    opts: &GenOptions,
-) {
+pub fn square_up_areas(nodes: &mut NodeStore, areas: &mut AreaStore) {
     let mut ids = areas.ids();
     let mut index = 0;
     while let Some(&id) = ids.get(index) {
@@ -147,7 +135,7 @@ pub fn square_up_areas(
         let area = areas.get(id);
         let cut_along_x = area.size_x() <= area.size_y();
         let first_new = areas.next_id();
-        if area.has_nodes() && halve(nodes, areas, world, opts, id, cut_along_x) {
+        if area.has_nodes() && halve(nodes, areas, id, cut_along_x) {
             // The engine takes the area out of its list, so the next one moves
             // to its place and is passed over. The new areas are at the end.
             index += 1;
@@ -158,14 +146,7 @@ pub fn square_up_areas(
 
 /// Cuts an area in half, and the halves too, until they are roughly square.
 /// `false` if it is already, or too small.
-fn halve(
-    nodes: &mut NodeStore,
-    areas: &mut AreaStore,
-    world: &World,
-    opts: &GenOptions,
-    id: u32,
-    cut_along_x: bool,
-) -> bool {
+fn halve(nodes: &mut NodeStore, areas: &mut AreaStore, id: u32, cut_along_x: bool) -> bool {
     const TOO_CLOSE: f32 = 0.1;
 
     let area = areas.get(id);
@@ -181,11 +162,11 @@ fn halve(
     if (edge - start).abs() < TOO_CLOSE || (edge - end).abs() < TOO_CLOSE {
         return false;
     }
-    let Some((first, second)) = areas.split(id, cut_along_x, edge, nodes, world, opts) else {
+    let Some((first, second)) = areas.split(id, cut_along_x, edge, nodes) else {
         return false;
     };
-    halve(nodes, areas, world, opts, first, cut_along_x);
-    halve(nodes, areas, world, opts, second, cut_along_x);
+    halve(nodes, areas, first, cut_along_x);
+    halve(nodes, areas, second, cut_along_x);
     true
 }
 
@@ -599,10 +580,8 @@ mod tests {
     }
 
     fn split_overhangs(s: &mut AreaStore) {
-        let world = load(flat_room()).1;
         let opts = GenOptions::default();
-        split_areas_under_overhangs(&mut NodeStore::default(), s, &world, &opts, &mut || false)
-            .unwrap();
+        split_areas_under_overhangs(&mut NodeStore::default(), s, &opts, &mut || false).unwrap();
         assert_links_consistent(s);
     }
 
@@ -752,9 +731,7 @@ mod tests {
     // Squaring.
 
     fn squared(mut tiles: Tiles) -> Vec<(u32, [usize; 4])> {
-        let world = load(flat_room()).1;
-        let opts = GenOptions::default();
-        square_up_areas(&mut tiles.nodes, &mut tiles.areas, &world, &opts);
+        square_up_areas(&mut tiles.nodes, &mut tiles.areas);
         assert_links_consistent(&tiles.areas);
         all(&tiles.areas)
             .iter()
@@ -764,29 +741,24 @@ mod tests {
 
     /// The same, taking the list from the store again after every cut. It defines
     /// the result that `square_up_areas` has to give.
-    fn square_up_areas_reference(
-        nodes: &mut NodeStore,
-        areas: &mut AreaStore,
-        world: &World,
-        opts: &GenOptions,
-    ) {
+    fn square_up_areas_reference(nodes: &mut NodeStore, areas: &mut AreaStore) {
         let mut ids = areas.ids();
         let mut index = 0;
         while let Some(&id) = ids.get(index) {
             index += 1;
             let area = areas.get(id);
             let cut_along_x = area.size_x() <= area.size_y();
-            if area.has_nodes() && halve(nodes, areas, world, opts, id, cut_along_x) {
+            if area.has_nodes() && halve(nodes, areas, id, cut_along_x) {
                 ids = areas.ids();
             }
         }
     }
 
     /// Squares up with both, and returns the number of cuts.
-    fn assert_same_squares(made: &Generated, opts: &GenOptions, what: &str) -> usize {
-        let run = |square: fn(&mut NodeStore, &mut AreaStore, &World, &GenOptions)| {
+    fn assert_same_squares(made: &Generated, what: &str) -> usize {
+        let run = |square: fn(&mut NodeStore, &mut AreaStore)| {
             let (mut nodes, mut areas) = (made.nodes.clone(), made.areas.clone());
-            square(&mut nodes, &mut areas, &made.world, opts);
+            square(&mut nodes, &mut areas);
             (nodes, areas)
         };
         let (nodes, areas) = run(square_up_areas);
@@ -798,14 +770,7 @@ mod tests {
     /// The areas of a map as they are before squaring.
     fn unsquared(map: MapBuilder, opts: &GenOptions) -> Generated {
         let mut made = Generated::merged(map, &[], opts);
-        split_areas_under_overhangs(
-            &mut made.nodes,
-            &mut made.areas,
-            &made.world,
-            opts,
-            &mut || false,
-        )
-        .unwrap();
+        split_areas_under_overhangs(&mut made.nodes, &mut made.areas, opts, &mut || false).unwrap();
         made
     }
 
@@ -814,7 +779,7 @@ mod tests {
         for size in [50, 7] {
             let opts = max_area_size(size);
             for (name, map) in shared_maps() {
-                assert_same_squares(&unsquared(map, &opts), &opts, name);
+                assert_same_squares(&unsquared(map, &opts), name);
             }
         }
     }
@@ -827,7 +792,7 @@ mod tests {
             let map = random_map(&mut random);
             let opts = max_area_size(random.between(4, 50) as i32);
             let made = unsquared(map, &opts);
-            let made_cuts = assert_same_squares(&made, &opts, &format!("map {number}"));
+            let made_cuts = assert_same_squares(&made, &format!("map {number}"));
             cuts += made_cuts;
             many += usize::from(made_cuts >= 5);
         }

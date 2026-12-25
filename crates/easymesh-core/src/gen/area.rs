@@ -565,8 +565,6 @@ impl AreaStore {
         split_along_x: bool,
         edge: f32,
         nodes: &mut NodeStore,
-        world: &World,
-        opts: &GenOptions,
     ) -> Option<(u32, u32)> {
         /// Neither half may be thinner than this.
         const MIN_SIZE: f32 = 1.0;
@@ -599,13 +597,6 @@ impl AreaStore {
         self.connect(beta, alpha, dir.opposite());
         self.finish_half(&original, alpha, dir, nodes);
         self.finish_half(&original, beta, dir.opposite(), nodes);
-
-        // The engine only does this when an area is split by hand, never while
-        // generating. Here it is an option.
-        if opts.split_place_on_ground {
-            self.place_on_ground(alpha, world, opts);
-            self.place_on_ground(beta, world, opts);
-        }
 
         // Generation connects ladders after the last split, so there are none
         // yet. The engine would give each to the nearer half.
@@ -816,54 +807,6 @@ impl AreaStore {
         self.get(id).closest_point(pos)
     }
 
-    /// Moves all four corners to the ground.
-    fn place_on_ground(&mut self, id: u32, world: &World, opts: &GenOptions) {
-        let [nw, ne, se, sw] = CORNERS.map(|corner| self.get(id).corner(corner));
-        for (corner, pos, beside) in [
-            (Corner::NorthWest, nw, [ne, sw]),
-            (Corner::NorthEast, ne, [nw, se]),
-            (Corner::SouthWest, sw, [nw, se]),
-            (Corner::SouthEast, se, [ne, sw]),
-        ] {
-            let ground = ground_z(world, opts, pos, beside);
-            // The engine drops the fraction.
-            self.raise_corner(id, corner, (ground - pos.z) as i32 as f32);
-        }
-    }
-
-    /// Moves a corner up, and brings those of other areas that were next to it
-    /// to about the same height.
-    fn raise_corner(&mut self, id: u32, corner: Corner, amount: f32) {
-        const NEXT_TO: f32 = 18.0;
-
-        let before = self.get(id).corner(corner);
-        *corner_z(self.get_mut(id), corner) += amount;
-        if self.grid.cells.is_empty() {
-            return;
-        }
-
-        let (column, row) = self.grid.cell_at(before.x, before.y);
-        let mut seen = vec![id];
-        for x in column.saturating_sub(1)..=(column + 1).min(self.grid.size_x - 1) {
-            for y in row.saturating_sub(1)..=(row + 1).min(self.grid.size_y - 1) {
-                let here: Vec<u32> = self.areas_in_cell(x, y).map(|area| area.id).collect();
-                for other in here {
-                    if seen.contains(&other) {
-                        continue;
-                    }
-                    seen.push(other);
-                    for corner in CORNERS {
-                        let pos = self.get(other).corner(corner);
-                        if pos.distance(before) < NEXT_TO {
-                            let difference = (before.z + amount - pos.z) as i32 as f32;
-                            *corner_z(self.get_mut(other), corner) += difference;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// The finished areas, oldest first. Links that only come in are not
     /// listed: the file has none.
     pub fn into_nav_areas(self) -> Vec<NavArea> {
@@ -884,15 +827,6 @@ impl AreaStore {
 fn remove_from(list: &mut Vec<u32>, id: u32) {
     if let Some(index) = list.iter().position(|&other| other == id) {
         list.remove(index);
-    }
-}
-
-fn corner_z(area: &mut Area, corner: Corner) -> &mut f32 {
-    match corner {
-        Corner::NorthWest => &mut area.nw.z,
-        Corner::NorthEast => &mut area.ne_z,
-        Corner::SouthEast => &mut area.se.z,
-        Corner::SouthWest => &mut area.sw_z,
     }
 }
 
@@ -948,48 +882,6 @@ fn assign_nodes(corners: [NodeId; 4], area: u32, nodes: &mut NodeStore) {
     }
 }
 
-/// The height of the ground at a corner, reached from the two beside it. If
-/// they lead to different floors, the one closest to `corner` is taken.
-fn ground_z(world: &World, opts: &GenOptions, corner: Vec3, beside: [Vec3; 2]) -> f32 {
-    let [first, second] = beside.map(|start| ground_z_from(world, opts, corner, start));
-    let disagree = (first - second).abs() > opts.hull.step_height;
-    if disagree && (corner.z - first).abs() > (corner.z - second).abs() {
-        second
-    } else {
-        first
-    }
-}
-
-/// Follows the ground from `start` to `end`, a sampling step at a time, and
-/// gives its height there.
-fn ground_z_from(world: &World, opts: &GenOptions, end: Vec3, start: Vec3) -> f32 {
-    let step_up = opts.hull.step_height;
-    let way = end - start;
-    let toward = |distance: f32| {
-        if distance < 0.0 {
-            -GENERATION_STEP_SIZE
-        } else {
-            GENERATION_STEP_SIZE
-        }
-    };
-    let step = if way.x.abs() > way.y.abs() {
-        vec3(toward(way.x), 0.0, step_up)
-    } else {
-        vec3(0.0, toward(way.y), step_up)
-    };
-    let settle = |raised: Vec3| match get_ground_height(world, opts, raised) {
-        Some((z, _)) => z,
-        None => raised.z - step_up,
-    };
-
-    let mut point = start;
-    while point.truncate().distance(end.truncate()) > GENERATION_STEP_SIZE {
-        point += step;
-        point.z = settle(point);
-    }
-    settle(vec3(end.x, end.y, point.z + step_up))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,11 +903,9 @@ mod tests {
         s.connect(b, a, dir.opposite());
     }
 
-    /// Splits an area that has no nodes, in a world that is not looked at.
+    /// Splits an area that has no nodes.
     fn split(s: &mut AreaStore, id: u32, along_x: bool, edge: f32) -> Option<(u32, u32)> {
-        let world = load(flat_room()).1;
-        let nodes = &mut NodeStore::default();
-        s.split(id, along_x, edge, nodes, &world, &GenOptions::default())
+        s.split(id, along_x, edge, &mut NodeStore::default())
     }
 
     fn corners(a: &Area) -> [Vec3; 4] {
@@ -1481,8 +1371,7 @@ mod tests {
         let mut sheet = Sheet::new(5, 3, |column, _| if column == 2 { 10. } else { 0. });
         let mut s = AreaStore::default();
         let id = sheet.area(&mut s, (0, 0), (4, 2));
-        let (world, opts) = (load(flat_room()).1, GenOptions::default());
-        let halves = s.split(id, false, 50., &mut sheet.nodes, &world, &opts);
+        let halves = s.split(id, false, 50., &mut sheet.nodes);
         let (a, b) = halves.unwrap();
         let expected = [(0, 0), (2, 0), (2, 2), (0, 2)].map(|(x, y)| Some(sheet.at(x, y)));
         assert_eq!(s.get(a).corner_nodes, expected);
@@ -1501,8 +1390,7 @@ mod tests {
         let mut sheet = Sheet::new(3, 5, |_, row| if row == 3 { 8. } else { 0. });
         let mut s = AreaStore::default();
         let id = sheet.area(&mut s, (0, 0), (2, 4));
-        let (world, opts) = (load(flat_room()).1, GenOptions::default());
-        let halves = s.split(id, true, 75., &mut sheet.nodes, &world, &opts);
+        let halves = s.split(id, true, 75., &mut sheet.nodes);
         let (a, b) = halves.unwrap();
         assert_eq!(corners(s.get(a)).map(|c| c.z), [0., 0., 8., 8.]);
         assert_eq!(corners(s.get(b)).map(|c| c.z), [8., 8., 0., 0.]);
@@ -1596,43 +1484,13 @@ mod tests {
             let mut sheet = Sheet::new(6, 2, |_, _| 0.);
             let mut s = AreaStore::default();
             let id = sheet.area(&mut s, (0, 0), (5, 1));
-            let (world, opts) = (load(flat_room()).1, GenOptions::default());
-            let halves = s.split(id, false, edge, &mut sheet.nodes, &world, &opts);
+            let halves = s.split(id, false, edge, &mut sheet.nodes);
             let (a, b) = halves.unwrap();
             let node = Some(sheet.at(column, 0));
             assert_eq!(s.get(a).corner_nodes[Corner::NorthEast as usize], node);
             assert_eq!(s.get(b).corner_nodes[Corner::NorthWest as usize], node);
             assert_eq!((s.get(a).se.x, s.get(b).nw.x), (edge, edge));
         }
-    }
-
-    #[test]
-    fn raising_a_corner_brings_close_ones_along_even_from_the_next_cell() {
-        let mut s = AreaStore::default();
-        let close = sq(&mut s, 0., 0., 299., 299., 0.);
-        let just_close = sq(&mut s, 0., 0., 299., 299., 17.);
-        let apart = sq(&mut s, 0., 0., 299., 299., 18.);
-        let id = sq(&mut s, 300., 300., 400., 400., 0.);
-        s.rebuild_grid();
-        s.raise_corner(id, Corner::NorthWest, 5.);
-        assert_eq!(corners(s.get(id)).map(|c| c.z), [5., 0., 0., 0.]);
-        assert_eq!(corners(s.get(close)).map(|c| c.z), [0., 0., 5., 0.]);
-        assert_eq!(corners(s.get(just_close)).map(|c| c.z), [17., 17., 5., 17.]);
-        assert_eq!(corners(s.get(apart)).map(|c| c.z), [18.; 4]);
-    }
-
-    #[test]
-    fn a_corner_goes_to_the_closest_floor_if_its_sides_disagree() {
-        // Without ground, each side is followed at its own height.
-        let solid = MapBuilder::new().solid_box(Vec3::splat(-1000.0), Vec3::splat(1000.0));
-        let (world, opts) = (load(solid).1, GenOptions::default());
-        let ground = |z: f32, second: f32| {
-            let beside = [vec3(100., 0., 0.), vec3(0., 100., second)];
-            ground_z(&world, &opts, vec3(0., 0., z), beside)
-        };
-        assert_eq!((ground(1., 30.), ground(29., 30.)), (0., 30.));
-        // Within a step's height they agree, and the first is taken.
-        assert_eq!(ground(17., 18.), 0.);
     }
 
     #[test]
@@ -1860,39 +1718,6 @@ mod tests {
         assert!(!s.get(twisted).is_flat(&nodes, &opts));
         assert!(s.get(twisted).is_coplanar(s.get(flat), &nodes, &opts));
         assert!(s.get(flat).is_coplanar(s.get(twisted), &nodes, &opts));
-    }
-
-    #[test]
-    fn split_can_put_the_halves_on_the_ground() {
-        let world = load(flat_room()).1;
-        for place in [false, true] {
-            let opts = GenOptions {
-                split_place_on_ground: place,
-                ..GenOptions::default()
-            };
-            let mut s = AreaStore::default();
-            let id = sq(&mut s, -150., -100., -50., 100., 10.);
-            let east = sq(&mut s, -50., -100., 50., 100., 10.);
-            s.rebuild_grid();
-            let nodes = &mut NodeStore::default();
-            let (a, b) = s.split(id, true, 0., nodes, &world, &opts).unwrap();
-            // Corners move by whole units, so stop short of the floor.
-            let z = if place { 1. } else { 10. };
-            assert_eq!(corners(s.get(a)).map(|c| c.z), [z; 4]);
-            assert_eq!(corners(s.get(b)).map(|c| c.z), [z; 4]);
-            // Corners that were together stay together.
-            assert_eq!(corners(s.get(east)).map(|c| c.z), [z, 10., 10., z]);
-        }
-    }
-
-    #[test]
-    fn ground_is_followed_over_a_step() {
-        let world = load(crate::testmaps::two_levels(16.0)).1;
-        let opts = GenOptions::default();
-        let z = ground_z_from(&world, &opts, vec3(-100., 0., 0.), vec3(100., 0., 0.));
-        assert!(z.abs() < 0.1, "{z}");
-        let z = ground_z_from(&world, &opts, vec3(100., 0., 16.), vec3(-100., 0., 0.));
-        assert!((z - 16.0).abs() < 0.1, "{z}");
     }
 
     #[test]

@@ -8,14 +8,18 @@ use super::MAX_COORD;
 pub struct HullOptions {
     pub half_width: f32,
     pub height: f32,
+    /// Not worked out from `height`: whoever changes one has to change both.
     pub half_height: f32,
     pub crouch_height: f32,
     pub step_height: f32,
+    /// Generation does not read this. It is here because the engine names it with
+    /// the others, and analysis may need it.
     pub jump_height: f32,
     pub jump_crouch_height: f32,
     /// The furthest fall that is survived.
     pub death_drop: f32,
     pub climb_up_height: f32,
+    /// Not read by generation either, like `jump_height`.
     pub cliff_height: f32,
 }
 
@@ -52,7 +56,6 @@ pub struct GenOptions {
     pub coplanar_slope_limit: f32,
     pub coplanar_slope_limit_displacement: f32,
     pub displacement_test: i32,
-    pub split_place_on_ground: bool,
     /// Start from another kind of spawn if there is no `info_player_start`.
     pub spawn_fallback: bool,
     /// Find the map's ladders, and start from their ends too. The engine's
@@ -73,7 +76,6 @@ impl Default for GenOptions {
             coplanar_slope_limit: 0.99,
             coplanar_slope_limit_displacement: 0.7,
             displacement_test: 10000,
-            split_place_on_ground: false,
             spawn_fallback: true,
             ladders: false,
         }
@@ -272,6 +274,6 @@ mod tests {
             (0.1, 0.99, 0.7, 10000)
         );
         assert!(o.fence_tops && o.fixup_jump_areas && o.jump_connections && o.spawn_fallback);
-        assert!(!o.split_place_on_ground && !o.ladders);
+        assert!(!o.ladders);
     }
 }
