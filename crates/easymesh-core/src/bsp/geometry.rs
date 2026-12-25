@@ -136,12 +136,17 @@ fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspEr
         )?,
         visited: Vec::new(),
     };
+    let mut brushes_left = MAX_MODEL_BRUSHES;
     read_lump(lumps, LUMP_MODELS, MODEL_SIZE, MAX_MODELS, |r| {
+        let brushes = tree.brushes_under(r.i32(36))?;
+        brushes_left = brushes_left
+            .checked_sub(brushes.len())
+            .ok_or(BspError::TooMany { lump: LUMP_MODELS })?;
         Ok(BspModel {
             mins: r.vec3(0),
             maxs: r.vec3(12),
             origin: r.vec3(24),
-            brushes: tree.brushes_under(r.i32(36))?,
+            brushes,
         })
     })
 }
@@ -786,18 +791,18 @@ mod tests {
             .build();
         for (capped, size, max) in [
             (LUMP_ENTITIES, 1, 32 << 20),
-            (LUMP_PLANES, PLANE_SIZE, 65_536),
-            (LUMP_VERTEXES, VERTEX_SIZE, 65_536),
-            (LUMP_NODES, NODE_SIZE, 65_536),
-            (LUMP_TEXINFO, TEXINFO_SIZE, 32_768),
-            (LUMP_FACES, FACE_SIZE, 65_536),
-            (LUMP_LEAFS, LEAF_SIZE, 65_536),
-            (LUMP_EDGES, EDGE_SIZE, 256_000),
-            (LUMP_SURFEDGES, SURFEDGE_SIZE, 512_000),
-            (LUMP_LEAFBRUSHES, LEAFBRUSH_SIZE, 65_536),
-            (LUMP_BRUSHES, BRUSH_SIZE, 32_768),
-            (LUMP_BRUSHSIDES, BRUSHSIDE_SIZE, 655_360),
-            (LUMP_DISP_VERTS, DISP_VERT_SIZE, 9_469_952),
+            (LUMP_PLANES, PLANE_SIZE, 262_144),
+            (LUMP_VERTEXES, VERTEX_SIZE, 262_144),
+            (LUMP_NODES, NODE_SIZE, 262_144),
+            (LUMP_TEXINFO, TEXINFO_SIZE, 131_072),
+            (LUMP_FACES, FACE_SIZE, 262_144),
+            (LUMP_LEAFS, LEAF_SIZE, 262_144),
+            (LUMP_EDGES, EDGE_SIZE, 1_024_000),
+            (LUMP_SURFEDGES, SURFEDGE_SIZE, 2_048_000),
+            (LUMP_LEAFBRUSHES, LEAFBRUSH_SIZE, 262_144),
+            (LUMP_BRUSHES, BRUSH_SIZE, 131_072),
+            (LUMP_BRUSHSIDES, BRUSHSIDE_SIZE, 2_621_440),
+            (LUMP_DISP_VERTS, DISP_VERT_SIZE, 37_879_808),
         ] {
             let assert_too_many = |file: &[u8]| match Bsp::parse(file) {
                 Err(BspError::TooMany { lump }) => assert_eq!(lump, capped),
@@ -837,9 +842,33 @@ mod tests {
         let mut b = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE).build();
         let start = lump_start(&b, LUMP_MODELS);
         let model = b[start..start + MODEL_SIZE].to_vec();
-        replace(&mut b, LUMP_MODELS, 0, &model.repeat(1024));
-        assert_eq!(Bsp::parse(&b).unwrap().models.len(), 1024);
-        replace(&mut b, LUMP_MODELS, 0, &model.repeat(1025));
+        replace(&mut b, LUMP_MODELS, 0, &model.repeat(4096));
+        assert_eq!(Bsp::parse(&b).unwrap().models.len(), 4096);
+        replace(&mut b, LUMP_MODELS, 0, &model.repeat(4097));
+        assert!(matches!(
+            Bsp::parse(&b),
+            Err(BspError::TooMany { lump: LUMP_MODELS })
+        ));
+    }
+
+    /// The limits on models and brushes would allow far more.
+    #[test]
+    fn brushes_of_all_models_together_are_capped() {
+        const BRUSHES: usize = 32_768;
+        let mut b = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE).build();
+        let start = lump_start(&b, LUMP_MODELS);
+        let model = b[start..start + MODEL_SIZE].to_vec();
+        // Brushes without sides, all in the leaf that every model has.
+        replace(&mut b, LUMP_BRUSHES, 0, &vec![0; BRUSHES * BRUSH_SIZE]);
+        let entries: Vec<u8> = (0..BRUSHES as u16).flat_map(u16::to_le_bytes).collect();
+        replace(&mut b, LUMP_LEAFBRUSHES, 0, &entries);
+        patch(&mut b, LUMP_LEAFS, 26, &(BRUSHES as u16).to_le_bytes());
+
+        replace(&mut b, LUMP_MODELS, 0, &model.repeat(32));
+        let models = Bsp::parse(&b).unwrap().models;
+        let total: usize = models.iter().map(|m| m.brushes.len()).sum();
+        assert_eq!(total, 1_048_576);
+        replace(&mut b, LUMP_MODELS, 0, &model.repeat(33));
         assert!(matches!(
             Bsp::parse(&b),
             Err(BspError::TooMany { lump: LUMP_MODELS })
@@ -851,9 +880,9 @@ mod tests {
         let mut b = raised(0);
         let start = lump_start(&b, LUMP_DISPINFO);
         let info = b[start..start + DISPINFO_SIZE].to_vec();
-        replace(&mut b, LUMP_DISPINFO, 0, &info.repeat(32_768));
-        assert_eq!(Bsp::parse(&b).unwrap().displacements.len(), 32_768);
-        replace(&mut b, LUMP_DISPINFO, 0, &info.repeat(32_769));
+        replace(&mut b, LUMP_DISPINFO, 0, &info.repeat(131_072));
+        assert_eq!(Bsp::parse(&b).unwrap().displacements.len(), 131_072);
+        replace(&mut b, LUMP_DISPINFO, 0, &info.repeat(131_073));
         assert!(matches!(
             Bsp::parse(&b),
             Err(BspError::TooMany {

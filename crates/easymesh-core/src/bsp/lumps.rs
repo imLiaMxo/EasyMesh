@@ -42,24 +42,32 @@ pub(crate) const BRUSHSIDE_SIZE: usize = 8;
 pub(crate) const DISPINFO_SIZE: usize = 176;
 pub(crate) const DISP_VERT_SIZE: usize = 20;
 
-// The most records that the engine allows in each lump. Without them, a small
-// file could expand into any amount of output: lumps can be compressed, and
-// records can share what they point at.
-pub(crate) const MAX_PLANES: usize = 65_536;
-pub(crate) const MAX_VERTEXES: usize = 65_536;
-pub(crate) const MAX_NODES: usize = 65_536;
-pub(crate) const MAX_TEXINFOS: usize = 32_768;
-pub(crate) const MAX_FACES: usize = 65_536;
-pub(crate) const MAX_LEAFS: usize = 65_536;
-pub(crate) const MAX_EDGES: usize = 256_000;
-pub(crate) const MAX_SURFEDGES: usize = 512_000;
-pub(crate) const MAX_MODELS: usize = 1024;
-pub(crate) const MAX_LEAFBRUSHES: usize = 65_536;
-pub(crate) const MAX_BRUSHES: usize = 32_768;
-pub(crate) const MAX_BRUSHSIDES: usize = 655_360;
-pub(crate) const MAX_DISPINFOS: usize = 32_768;
+/// How many times the published SDK's limits a map may go to. Garry's Mod runs
+/// its own fork of the engine and has raised several of them, and refusing a map
+/// that it can load would be worse than using more memory.
+const HEADROOM: usize = 4;
+
+// The most records that are read from each lump: the SDK's limit with headroom.
+// Without these, a small file could expand into any amount of output, as lumps
+// can be compressed and records can share what they point at.
+pub(crate) const MAX_PLANES: usize = 65_536 * HEADROOM;
+pub(crate) const MAX_VERTEXES: usize = 65_536 * HEADROOM;
+pub(crate) const MAX_NODES: usize = 65_536 * HEADROOM;
+pub(crate) const MAX_TEXINFOS: usize = 32_768 * HEADROOM;
+pub(crate) const MAX_FACES: usize = 65_536 * HEADROOM;
+pub(crate) const MAX_LEAFS: usize = 65_536 * HEADROOM;
+pub(crate) const MAX_EDGES: usize = 256_000 * HEADROOM;
+pub(crate) const MAX_SURFEDGES: usize = 512_000 * HEADROOM;
+pub(crate) const MAX_MODELS: usize = 1024 * HEADROOM;
+pub(crate) const MAX_LEAFBRUSHES: usize = 65_536 * HEADROOM;
+pub(crate) const MAX_BRUSHES: usize = 32_768 * HEADROOM;
+pub(crate) const MAX_BRUSHSIDES: usize = 655_360 * HEADROOM;
+pub(crate) const MAX_DISPINFOS: usize = 32_768 * HEADROOM;
 /// As many as if every displacement had the highest power.
-pub(crate) const MAX_DISP_VERTS: usize = MAX_DISPINFOS * 17 * 17;
+pub(crate) const MAX_DISP_VERTS: usize = 32_768 * 17 * 17 * HEADROOM;
+/// Of all models together. Models can list the same brushes, so the limits on
+/// both do not keep this down.
+pub(crate) const MAX_MODEL_BRUSHES: usize = 1_048_576;
 /// Of text. The engine has no such limit, but no real map comes close.
 pub(crate) const MAX_ENTITIES_SIZE: usize = 32 << 20;
 
