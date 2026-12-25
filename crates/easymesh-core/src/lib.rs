@@ -2,4 +2,5 @@
 
 pub mod bsp;
 pub mod collision;
+pub mod gen;
 pub mod nav;
