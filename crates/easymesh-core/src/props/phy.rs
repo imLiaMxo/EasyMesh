@@ -382,7 +382,7 @@ pub fn write_phy(checksum: i32, solids: &[Vec<ConvexPiece>]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::{Duration, Instant};
 
     use glam::vec3;
@@ -396,7 +396,7 @@ mod tests {
     const SURFACE: usize = SOLID + 28;
     const FIRST_LEDGE: usize = SURFACE + 48;
 
-    fn box_piece(min: Vec3, max: Vec3) -> ConvexPiece {
+    pub fn box_piece(min: Vec3, max: Vec3) -> ConvexPiece {
         let corner = |i: u16| {
             let axis = |bit: u16, a: f32, b: f32| if i & bit == 0 { a } else { b };
             vec3(
@@ -428,7 +428,7 @@ mod tests {
         box_piece(Vec3::splat(at), Vec3::splat(at + 8.0))
     }
 
-    fn tetrahedron(points: [Vec3; 4]) -> ConvexPiece {
+    pub fn tetrahedron(points: [Vec3; 4]) -> ConvexPiece {
         ConvexPiece {
             points: points.to_vec(),
             triangles: vec![[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]],
@@ -934,32 +934,43 @@ mod tests {
         slivers
     }
 
-    /// The solids that a real map has for its brush models were written by the
-    /// same function of the physics engine as those of `.phy` files.
-    #[test]
-    fn solids_of_a_real_map_match_its_brush_models() {
+    /// The collision shape of every brush model of the real map, with the number
+    /// of the model, or `None` if the map is not there.
+    pub fn real_collisions() -> Option<Vec<(usize, Collision)>> {
         const LUMP_PHYSICS: usize = 29;
-        let Some(map) = real_map() else { return };
-        let models = Bsp::parse(&map).unwrap().models;
+        let map = real_map()?;
         let mut rest = &map[get(&map, 8 + LUMP_PHYSICS * 16) as usize..];
-        let (mut seen, mut faces, mut slivers) = (0, 0, 0);
+        let mut all = Vec::new();
         loop {
             // The model, size of the solids, size of the text, number of solids.
             let [model, size, text, count] = [0, 4, 8, 12].map(|at| get(rest, at));
             if size <= 0 {
-                break;
+                return Some(all);
             }
             let end = 16 + (size + text) as usize;
             let mut file = [16, 0, count, 0].map(i32::to_le_bytes).concat();
             file.extend(&rest[16..end]);
             rest = &rest[end..];
-            seen += 1;
 
             let found = read_collision(&file).unwrap();
             assert_eq!(found.solids.len(), count as usize);
+            all.push((model as usize, found));
+        }
+    }
+
+    /// The solids that a real map has for its brush models were written by the
+    /// same function of the physics engine as those of `.phy` files.
+    #[test]
+    fn solids_of_a_real_map_match_its_brush_models() {
+        let Some(collisions) = real_collisions() else {
+            return;
+        };
+        let models = Bsp::parse(&real_map().unwrap()).unwrap().models;
+        let (mut faces, mut slivers) = (0, 0);
+        for (model, found) in &collisions {
             assert_eq!((found.dropped_pieces, found.partly_read_solids), (0, 0));
             // The world's displacements are not made of convex pieces.
-            assert_eq!(found.unsupported_solids, if model == 0 { 3 } else { 0 });
+            assert_eq!(found.unsupported_solids, if *model == 0 { 3 } else { 0 });
 
             for piece in found.solids.iter().flatten() {
                 faces += piece.triangles.len();
@@ -967,8 +978,8 @@ mod tests {
             }
 
             // Brush models are made half a unit smaller, but not the world.
-            let expected = &models[model as usize];
-            let slack = if model == 0 { 0.01 } else { 1.5 };
+            let expected = &models[*model];
+            let slack = if *model == 0 { 0.01 } else { 1.5 };
             let (lo, hi) = bounds(found.solids.iter().flatten());
             assert!(lo.abs_diff_eq(expected.mins, slack), "model {model}: {lo}");
             assert!(hi.abs_diff_eq(expected.maxs, slack), "model {model}: {hi}");
@@ -987,7 +998,7 @@ mod tests {
                 "model {model}"
             );
         }
-        assert!(seen > 30);
+        assert!(collisions.len() > 30);
         assert!(slivers * 100 < faces, "{slivers} of {faces} faces");
     }
 }

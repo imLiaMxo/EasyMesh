@@ -1,11 +1,13 @@
 //! The props of a map: models that stand in it.
 
+mod hull;
 mod lump;
 mod mdl;
 mod phy;
 
 use glam::Vec3;
 
+pub use hull::{angle_matrix, box_to_brush, piece_to_brush, Hull, Placement};
 pub(crate) use lump::{read_static_props, unreadable_static_props};
 #[cfg(any(test, feature = "test-support"))]
 pub use mdl::write_mdl;

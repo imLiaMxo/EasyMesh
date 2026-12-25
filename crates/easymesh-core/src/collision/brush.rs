@@ -126,7 +126,7 @@ impl Brush {
 
     /// The brush shifted by `offset`, or `None` if that takes it out of the
     /// range of numbers.
-    pub(super) fn moved_by(mut self, offset: Vec3) -> Option<Brush> {
+    pub(crate) fn moved_by(mut self, offset: Vec3) -> Option<Brush> {
         for side in &mut self.sides {
             side.dist += side.normal.dot(offset);
         }
@@ -204,6 +204,22 @@ impl Brush {
 /// How far the box `mins..maxs` reaches along `direction`.
 pub(super) fn support(mins: Vec3, maxs: Vec3, direction: Vec3) -> f32 {
     Vec3::select(direction.cmplt(Vec3::ZERO), mins, maxs).dot(direction)
+}
+
+/// Whether `sides` leave no way out to infinity, wherever they are. Usually takes
+/// time with the square of their number, at worst with the cube.
+pub(crate) fn encloses(sides: &[BrushSide]) -> bool {
+    let mut parallel = true;
+    for (i, a) in sides.iter().enumerate() {
+        for (j, b) in sides.iter().enumerate().skip(i + 1) {
+            let edge = a.normal.cross(b.normal);
+            if is_open_along(sides, [i, j], edge) || is_open_along(sides, [i, j], -edge) {
+                return false;
+            }
+            parallel &= edge == Vec3::ZERO;
+        }
+    }
+    !parallel
 }
 
 /// The extent of the solid enclosed by `sides`, or `None` if they are open or
@@ -567,6 +583,21 @@ mod tests {
             bevel: false,
         };
         planes.map(side).collect()
+    }
+
+    #[test]
+    fn only_closed_shapes_enclose() {
+        for closed in [floor().sides, diamond(Vec3::ZERO).sides, prism(500)] {
+            assert!(encloses(&closed));
+        }
+        for missing in 0..6 {
+            let mut sides = floor().sides;
+            sides.remove(missing);
+            assert!(!encloses(&sides), "without side {missing}");
+        }
+        assert!(!encloses(&prism(5)[..5]));
+        assert!(!encloses(&floor().sides[..2]));
+        assert!(!encloses(&[]));
     }
 
     #[test]
