@@ -82,6 +82,13 @@ pub(crate) const HEADER_SIZE: usize = 8 + HEADER_LUMPS * LUMP_ENTRY_SIZE + 4;
 /// Offset, length, version and uncompressed size.
 const LUMP_ENTRY_SIZE: usize = 16;
 
+/// The version that Left 4 Dead 2 shares with maps in the usual format.
+const L4D2_VERSION: u32 = 21;
+/// How many lumps have to look like Left 4 Dead 2's before a map counts as one.
+/// Any map that can be played has more, and a few damaged entries do not get
+/// there.
+const MIN_L4D2_LUMPS: usize = 4;
+
 pub(crate) const IDENT: &[u8; 4] = b"VBSP";
 const MIN_VERSION: u32 = 19;
 const MAX_VERSION: u32 = 21;
@@ -108,6 +115,10 @@ impl<'a> Lumps<'a> {
         }
         if bytes.len() < HEADER_SIZE {
             return Err(BspError::Truncated { lump: 0 });
+        }
+
+        if version == L4D2_VERSION && has_l4d2_directory(bytes) {
+            return Err(BspError::UnsupportedFormat("Left 4 Dead 2 map format"));
         }
 
         let mut data: [&[u8]; HEADER_LUMPS] = [&[]; HEADER_LUMPS];
@@ -149,6 +160,25 @@ impl<'a> Lumps<'a> {
             .map(Cow::Owned)
             .ok_or(BspError::Lzma { lump })
     }
+}
+
+/// Whether the directory entries hold version, offset and length instead of
+/// offset, length and version.
+///
+/// Read in the usual order, such an entry has its small version number as the
+/// offset, which would put the lump inside the header. So this is the case if
+/// no lump makes sense in the usual order and several do in the other.
+fn has_l4d2_directory(bytes: &[u8]) -> bool {
+    // Whether two neighbouring fields are the offset and length of a lump.
+    let is_lump = |at: usize| {
+        let (Some(offset), Some(length)) = (u32_at(bytes, at), u32_at(bytes, at + 4)) else {
+            return false;
+        };
+        let end = u64::from(offset) + u64::from(length);
+        length > 0 && offset as usize >= HEADER_SIZE && end <= bytes.len() as u64
+    };
+    let entries = || (0..HEADER_LUMPS).map(|lump| 8 + lump * LUMP_ENTRY_SIZE);
+    !entries().any(is_lump) && entries().filter(|&at| is_lump(at + 4)).count() >= MIN_L4D2_LUMPS
 }
 
 /// The bytes named by the directory entry at `entry`.

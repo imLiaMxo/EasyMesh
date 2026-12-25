@@ -129,18 +129,35 @@ struct DispTriangle {
     triangle: u32,
 }
 
+/// What a number in the index stands for.
+enum Primitive<'a> {
+    Brush(&'a SolidBrush),
+    Triangle(DispTriangle),
+}
+
+/// The box around the brushes of an entity.
+#[derive(Clone, Copy, Debug)]
+struct EntityBounds {
+    entity: u32,
+    mins: Vec3,
+    maxs: Vec3,
+}
+
 /// Everything solid in a map.
 ///
 /// Brushes and displacement triangles share one numbering: world brushes, then
-/// entity brushes, then triangles, each in file order. Traces test them in that
-/// order, so the lower number wins when two are hit at the same moment.
+/// triangles, then entity brushes, each in file order. Traces test them in that
+/// order, so the lower number wins when two are hit at the same moment. The
+/// engine too traces the world, displacements included, before the entities.
 #[derive(Clone, Debug)]
 pub struct World {
+    /// The world's, then those of entities.
     brushes: Vec<SolidBrush>,
     /// How many of `brushes`, from the front, are the world's.
     world_brushes: usize,
     meshes: Vec<DispMesh>,
     triangles: Vec<DispTriangle>,
+    entity_bounds: Vec<EntityBounds>,
     /// The box around everything; zero if there is nothing.
     bounds: (Vec3, Vec3),
     index: Index,
@@ -165,13 +182,18 @@ impl World {
             bsp,
             sides_left: bsp.brush_sides.len() + MAX_SHARED_SIDES,
             brushes: Vec::new(),
+            entity_bounds: Vec::new(),
         };
         loader.add_model(0, Vec3::ZERO, None);
         let world_brushes = loader.brushes.len();
         if options.brush_entities {
             loader.add_entities();
         }
-        let brushes = loader.brushes;
+        let BrushLoader {
+            brushes,
+            entity_bounds,
+            ..
+        } = loader;
 
         let meshes: Vec<_> = bsp
             .displacements
@@ -179,10 +201,8 @@ impl World {
             .filter_map(DispMesh::from_bsp)
             .collect();
         let mut triangles = Vec::new();
-        let mut boxes: Vec<_> = brushes
-            .iter()
-            .map(|b| (b.brush.mins, b.brush.maxs))
-            .collect();
+        let box_of = |b: &SolidBrush| (b.brush.mins, b.brush.maxs);
+        let mut boxes: Vec<_> = brushes[..world_brushes].iter().map(box_of).collect();
         for (mesh, disp) in meshes.iter().enumerate() {
             for (triangle, &[a, b, c]) in disp.triangles().iter().enumerate() {
                 triangles.push(DispTriangle {
@@ -192,8 +212,8 @@ impl World {
                 boxes.push((a.min(b).min(c), a.max(b).max(c)));
             }
         }
-        let around = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
-        let bounds = boxes.iter().copied().reduce(around).unwrap_or_default();
+        boxes.extend(brushes[world_brushes..].iter().map(box_of));
+        let bounds = box_around(boxes.iter().copied()).unwrap_or_default();
         for (mins, maxs) in &mut boxes {
             *mins -= INDEX_PADDING;
             *maxs += INDEX_PADDING;
@@ -203,6 +223,7 @@ impl World {
             world_brushes,
             meshes,
             triangles,
+            entity_bounds,
             bounds,
             index: Index::new(&boxes),
         }
@@ -230,23 +251,24 @@ impl World {
 
         let mut trace = Trace::miss(end);
         for &id in candidates.as_slice() {
-            let id = id as usize;
-            if let Some(SolidBrush { brush, owner }) = self.brushes.get(id) {
-                let before = trace.fraction;
-                brush.sweep(start, end, mins, maxs, &mut trace);
-                if trace.fraction < before {
-                    trace.entity = owner.map(|o| o.entity);
+            match self.primitive(id as usize) {
+                Primitive::Brush(SolidBrush { brush, owner }) => {
+                    let before = trace.fraction;
+                    brush.sweep(start, end, mins, maxs, &mut trace);
+                    if trace.fraction < before {
+                        trace.entity = owner.map(|o| o.entity);
+                    }
                 }
-            } else {
-                let DispTriangle { mesh, triangle } = self.triangles[id - self.brushes.len()];
-                self.meshes[mesh as usize].sweep(
-                    triangle as usize,
-                    start,
-                    end,
-                    mins,
-                    maxs,
-                    &mut trace,
-                );
+                Primitive::Triangle(DispTriangle { mesh, triangle }) => {
+                    self.meshes[mesh as usize].sweep(
+                        triangle as usize,
+                        start,
+                        end,
+                        mins,
+                        maxs,
+                        &mut trace,
+                    );
+                }
             }
         }
         trace
@@ -268,17 +290,13 @@ impl World {
 
     /// The box around the brushes of an entity, by its index in the map. `None`
     /// if the world has none of them, as for entities that are not solid: their
-    /// brushes are never loaded.
+    /// brushes are never loaded. A `func_simpleladder` has a box although it
+    /// blocks nothing.
     pub fn entity_bounds(&self, entity: usize) -> Option<(Vec3, Vec3)> {
         // In entity order.
-        let owned = &self.brushes[self.world_brushes..];
-        let index = |b: &SolidBrush| b.owner.map_or(0, |owner| owner.entity as usize);
-        let first = owned.partition_point(|b| index(b) < entity);
-        owned[first..]
-            .iter()
-            .take_while(|b| index(b) == entity)
-            .map(|b| (b.brush.mins, b.brush.maxs))
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        let all = &self.entity_bounds;
+        let found = all.binary_search_by_key(&entity, |b| b.entity as usize);
+        found.ok().map(|i| (all[i].mins, all[i].maxs))
     }
 
     /// The box around everything solid; zero if there is nothing.
@@ -286,10 +304,21 @@ impl World {
         self.bounds
     }
 
+    /// What `id`, which must come from the index, stands for.
+    fn primitive(&self, id: usize) -> Primitive<'_> {
+        let Some(after_world) = id.checked_sub(self.world_brushes) else {
+            return Primitive::Brush(&self.brushes[id]);
+        };
+        match self.triangles.get(after_world) {
+            Some(&triangle) => Primitive::Triangle(triangle),
+            None => Primitive::Brush(&self.brushes[id - self.triangles.len()]),
+        }
+    }
+
     /// Whether a trace with this mask and filter takes notice of `id`.
     fn blocks(&self, id: usize, mask: u32, filter: TraceFilter) -> bool {
-        match self.brushes.get(id) {
-            Some(SolidBrush { brush, owner }) => {
+        match self.primitive(id) {
+            Primitive::Brush(SolidBrush { brush, owner }) => {
                 let passes = match (filter, owner) {
                     (TraceFilter::WalkThru(flags), Some(owner)) => owner.walk_thru & flags != 0,
                     (TraceFilter::Ground, Some(owner)) => owner.breakable || owner.walk_thru != 0,
@@ -297,12 +326,16 @@ impl World {
                 };
                 brush.contents & mask != 0 && !passes
             }
-            None => {
-                let mesh = self.triangles[id - self.brushes.len()].mesh;
+            Primitive::Triangle(DispTriangle { mesh, .. }) => {
                 self.meshes[mesh as usize].contents & mask != 0
             }
         }
     }
+}
+
+/// The box around `boxes`, or `None` if there are none.
+fn box_around(boxes: impl Iterator<Item = (Vec3, Vec3)>) -> Option<(Vec3, Vec3)> {
+    boxes.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// Collects the solid brushes of a map.
@@ -311,14 +344,17 @@ struct BrushLoader<'a> {
     /// How many more sides may be read.
     sides_left: usize,
     brushes: Vec<SolidBrush>,
+    /// In entity order, for entities with brushes that could be read.
+    entity_bounds: Vec<EntityBounds>,
 }
 
 impl BrushLoader<'_> {
     fn add_entities(&mut self) {
         for (i, entity) in self.bsp.entities.iter().enumerate() {
-            let walk_thru = match classify(entity) {
+            let solidity = classify(entity);
+            let walk_thru = match solidity {
                 EntitySolidity::NotSolid => continue,
-                EntitySolidity::Solid => 0,
+                EntitySolidity::Solid | EntitySolidity::BoundsOnly => 0,
                 EntitySolidity::WalkThru(class) => class.flag(),
             };
             // Model 0 is the world, which is there already.
@@ -331,7 +367,19 @@ impl BrushLoader<'_> {
                 breakable: entity.classname().eq_ignore_ascii_case("func_breakable"),
             };
             let origin = entity.vec3("origin").unwrap_or_default();
+            let first = self.brushes.len();
             self.add_model(model, origin, Some(owner));
+            let added = self.brushes[first..].iter();
+            if let Some((mins, maxs)) = box_around(added.map(|b| (b.brush.mins, b.brush.maxs))) {
+                self.entity_bounds.push(EntityBounds {
+                    entity: owner.entity,
+                    mins,
+                    maxs,
+                });
+            }
+            if solidity == EntitySolidity::BoundsOnly {
+                self.brushes.truncate(first);
+            }
         }
     }
 
@@ -601,6 +649,111 @@ mod tests {
     fn trigger_never_blocks() {
         let w = room_with(&[("classname", "trigger_multiple")]);
         assert_eq!(cross(&w, 1., TraceFilter::None).fraction, 1.0);
+    }
+
+    /// Checks that an entity blocks every trace without `pairs`, and none
+    /// with them.
+    fn assert_turned_off_by(class: &str, pairs: &[(&str, &str)]) {
+        let plain = [("classname", class)];
+        let off = room_with(&[&plain, pairs].concat());
+        let on = room_with(&plain);
+        for filter in [TraceFilter::None, WALK] {
+            let t = cross(&on, 1., filter);
+            assert!(t.fraction < 1.0, "{class} {filter:?}");
+            assert_eq!(t.entity, Some(1), "{class} {filter:?}");
+            assert_eq!(cross(&off, 1., filter).fraction, 1.0, "{class} {filter:?}");
+        }
+    }
+
+    #[test]
+    fn a_rotating_brush_that_is_not_solid_never_blocks() {
+        assert_turned_off_by("func_rotating", &[("spawnflags", "64")]);
+    }
+
+    #[test]
+    fn a_passable_train_never_blocks() {
+        assert_turned_off_by("func_tracktrain", &[("spawnflags", "8")]);
+        assert_turned_off_by("func_tanktrain", &[("spawnflags", "8")]);
+    }
+
+    #[test]
+    fn a_linear_mover_that_is_not_solid_never_blocks() {
+        assert_turned_off_by("func_movelinear", &[("spawnflags", "8")]);
+    }
+
+    #[test]
+    fn a_vehicle_clip_never_blocks() {
+        let w = room_with(&[("classname", "func_vehicleclip")]);
+        for filter in [TraceFilter::None, WALK] {
+            assert_eq!(cross(&w, 1., filter).fraction, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_disabled_func_brush_never_blocks() {
+        let brush = |solidity, disabled| {
+            room_with(&[
+                ("classname", "func_brush"),
+                ("Solidity", solidity),
+                ("StartDisabled", disabled),
+            ])
+        };
+        for filter in [TraceFilter::None, WALK] {
+            assert_eq!(cross(&brush("0", "1"), 1., filter).fraction, 1.0);
+            // Unless it is always solid: then the engine only hides it.
+            assert!(cross(&brush("2", "1"), 1., filter).fraction < 1.0);
+        }
+        // An enabled one blocks what does not ask to walk through it.
+        let enabled = brush("0", "0");
+        assert!(cross(&enabled, 1., TraceFilter::None).fraction < 1.0);
+        assert_eq!(cross(&enabled, 1., WALK).fraction, 1.0);
+    }
+
+    #[test]
+    fn a_simple_ladder_keeps_its_bounds_and_blocks_nothing() {
+        let wall = (vec3(300., 0., 0.), vec3(310., 32., 64.), CONTENTS_SOLID);
+        let map = room_map()
+            .brush_entity(
+                &[("classname", "func_simpleladder"), ("origin", "0 0 1000")],
+                &[SLAB],
+            )
+            .brush_entity(&[("classname", "func_simpleladder")], &[SLAB])
+            .brush_entity(&[("classname", "func_wall")], &[wall]);
+        let w = world(map);
+        for filter in [TraceFilter::None, WALK, TraceFilter::Ground] {
+            assert_eq!(cross(&w, 1., filter).fraction, 1.0);
+        }
+        let up = Vec3::Z * 1000.0;
+        assert_eq!(w.entity_bounds(1), Some((SLAB.0 + up, SLAB.1 + up)));
+        assert_eq!(w.entity_bounds(2), Some((SLAB.0, SLAB.1)));
+        assert_eq!(w.entity_bounds(3), Some((wall.0, wall.1)));
+        // They are not part of what is solid.
+        assert_eq!(w.bounds().1, vec3(310., 216., 256.));
+    }
+
+    #[test]
+    fn equal_fraction_between_displacement_and_entity_goes_to_the_displacement() {
+        let corners = [
+            vec3(-64., -64., 32.),
+            vec3(-64., 64., 32.),
+            vec3(64., 64., 32.),
+            vec3(64., -64., 32.),
+        ];
+        let block = (vec3(-64., -64., 0.), vec3(64., 64., 32.), CONTENTS_SOLID);
+        let wall = [("classname", "func_wall")];
+        let (start, end) = (vec3(10., 20., 100.), vec3(10., 20., -50.));
+
+        let alone = world(room_map().brush_entity(&wall, &[block]));
+        let entity_hit = hull(&alone, start, end, WALK);
+        assert_eq!(entity_hit.entity, Some(1));
+
+        let map = room_map()
+            .brush_entity(&wall, &[block])
+            .displacement(corners, 2, &[0.0; 25]);
+        let t = hull(&world(map), start, end, WALK);
+        assert_eq!(t.fraction, entity_hit.fraction);
+        assert!(t.on_displacement);
+        assert_eq!(t.entity, None);
     }
 
     #[test]
@@ -896,6 +1049,27 @@ mod tests {
             let heights: Vec<_> = (0..count).map(|_| random.between(0., 60.)).collect();
             map = map.displacement(corners, power, &heights);
         }
+        // Entities, each with the filters that see it: unfiltered, walk-through.
+        type Kind = (&'static [(&'static str, &'static str)], [bool; 2]);
+        let kinds: [Kind; 6] = [
+            (&[("classname", "func_wall")], [true, true]),
+            (&[("classname", "func_door")], [true, false]),
+            (&[("classname", "func_brush")], [true, false]),
+            (&[("classname", "trigger_multiple")], [false, false]),
+            (&[("classname", "func_simpleladder")], [false, false]),
+            (
+                &[("classname", "func_rotating"), ("spawnflags", "64")],
+                [false, false],
+            ),
+        ];
+        let mut entities = Vec::new();
+        for (i, (mins, maxs)) in random.boxes(60, 512.0).into_iter().enumerate() {
+            let (pairs, seen_by) = kinds[i % kinds.len()];
+            map = map.brush_entity(pairs, &[(mins, maxs, CONTENTS_SOLID)]);
+            let brush = Brush::from_box(mins, maxs, CONTENTS_SOLID);
+            // Entity 0 is worldspawn.
+            entities.push((i as u32 + 1, brush, seen_by));
+        }
         let bsp = bsp(map);
         let w = World::from_bsp(&bsp, &SolidOptions::default());
 
@@ -914,6 +1088,7 @@ mod tests {
             (vec3(-16., -16., 0.), vec3(16., 16., 72.)),
         ];
         let mut seen = HashSet::new();
+        let mut kinds_hit = HashSet::new();
         for i in 0..1500 {
             let start = random.point(Vec3::splat(-700.), Vec3::splat(700.));
             let end = match i % 5 {
@@ -924,19 +1099,37 @@ mod tests {
                 _ => start,
             };
             let (mins, maxs) = hulls[i % 3];
-            let mut expected = Trace::miss(end);
+            let mut world_only = Trace::miss(end);
             for brush in &brushes {
-                brush.sweep(start, end, mins, maxs, &mut expected);
+                brush.sweep(start, end, mins, maxs, &mut world_only);
             }
             for mesh in &meshes {
                 for t in 0..mesh.triangles().len() {
-                    mesh.sweep(t, start, end, mins, maxs, &mut expected);
+                    mesh.sweep(t, start, end, mins, maxs, &mut world_only);
                 }
             }
-            let got = w.trace_hull(start, end, mins, maxs, CONTENTS_SOLID, TraceFilter::None);
-            assert_eq!(got, expected, "{start} to {end}, hull {mins} {maxs}");
-            seen.insert((got.on_displacement, got.start_solid, got.fraction < 1.0));
+            for (f, filter) in [TraceFilter::None, WALK].into_iter().enumerate() {
+                let mut expected = world_only;
+                for (entity, brush, _) in entities.iter().filter(|(_, _, by)| by[f]) {
+                    let before = expected.fraction;
+                    brush.sweep(start, end, mins, maxs, &mut expected);
+                    if expected.fraction < before {
+                        expected.entity = Some(*entity);
+                    }
+                }
+                let got = w.trace_hull(start, end, mins, maxs, CONTENTS_SOLID, filter);
+                assert_eq!(
+                    got, expected,
+                    "{start} to {end}, hull {mins} {maxs}, {filter:?}"
+                );
+                seen.insert((got.on_displacement, got.start_solid, got.fraction < 1.0));
+                if let Some(entity) = got.entity {
+                    kinds_hit.insert((f, (entity as usize - 1) % kinds.len()));
+                }
+            }
         }
+        // Solid entities stopped both filters, the others only the first.
+        assert_eq!(kinds_hit, HashSet::from([(0, 0), (0, 1), (0, 2), (1, 0)]));
         // Hits and position tests on both kinds, and misses, all took part.
         for kind in [
             (false, false, true),

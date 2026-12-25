@@ -23,6 +23,9 @@ pub enum BspError {
     NotBsp,
     #[error("unsupported BSP version {0}")]
     UnsupportedVersion(u32),
+    /// Holds the name of the format.
+    #[error("the {0} is not supported")]
+    UnsupportedFormat(&'static str),
     #[error("lump {lump} runs past the end of the file")]
     Truncated { lump: usize },
     #[error("lump {lump} is not a whole number of records")]
@@ -121,6 +124,64 @@ mod tests {
             b[4] = version;
             assert_eq!(Bsp::parse(&b).unwrap().version, u32::from(version));
         }
+    }
+
+    /// Reorders every directory entry to version, offset, length, four-byte
+    /// code, as in Left 4 Dead 2.
+    fn in_l4d2_order(mut b: Vec<u8>) -> Vec<u8> {
+        b[4] = 21;
+        for i in 0..64 {
+            // The version moves in front of the offset and the length.
+            b[entry(i)..entry(i) + 12].rotate_right(4);
+        }
+        b
+    }
+
+    #[test]
+    fn l4d2_directory_order_is_reported_as_unsupported() {
+        for compress in [false, true] {
+            let b = in_l4d2_order(sample().compress_lumps(compress).build());
+            let error = Bsp::parse(&b).unwrap_err();
+            assert!(matches!(
+                error,
+                BspError::UnsupportedFormat("Left 4 Dead 2 map format")
+            ));
+            assert_eq!(
+                error.to_string(),
+                "the Left 4 Dead 2 map format is not supported"
+            );
+        }
+    }
+
+    #[test]
+    fn only_version_21_maps_can_be_in_l4d2_order() {
+        for version in [19, 20] {
+            let mut b = in_l4d2_order(sample().build());
+            b[4] = version;
+            assert!(!matches!(
+                Bsp::parse(&b),
+                Ok(_) | Err(BspError::UnsupportedFormat(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn damaged_version_21_maps_are_not_taken_for_l4d2() {
+        let mut good = sample().build();
+        good[4] = 21;
+        assert_eq!(Bsp::parse(&good).unwrap().brushes.len(), 2);
+        // One bad entry, whichever field it is in.
+        for at in entry(0)..entry(64) {
+            for value in [0x00, 0x7f, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = value;
+                let result = Bsp::parse(&bad);
+                assert!(!matches!(result, Err(BspError::UnsupportedFormat(_))));
+            }
+        }
+        // Cut short, so that most lumps are missing.
+        let result = Bsp::parse(&good[..lumps::HEADER_SIZE]);
+        assert!(matches!(result, Err(BspError::Truncated { .. })));
     }
 
     #[test]
