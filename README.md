@@ -2,9 +2,19 @@
 
 EasyMesh is a Rust library and command-line tool that turns Source engine `.bsp` maps into Garry's Mod `.nav` files without running the game. It is in early development. The generation method follows Valve's published navigation mesh generator from the Source SDK 2013; no SDK code is included in this repository (`scripts/fetch-reference.sh` downloads a local, git-ignored copy for development reference).
 
+## Getting the Windows build
+
+Every push to `main` is tested and built on Windows by GitHub. To download the command-line tool, open the repository's **Actions** tab, pick the latest successful **Build** run, and download `easymesh-cli-windows` under **Artifacts** (you need to be signed in to GitHub; artifacts are kept for 90 days). Unzip it and run `easymesh-cli.exe` from a terminal:
+
+```
+easymesh-cli.exe generate "C:\Program Files (x86)\Steam\steamapps\common\GarrysMod\garrysmod\maps\gm_construct.bsp"
+```
+
+Windows may warn that the file is from an unknown publisher, because the build is not code-signed.
+
 ## Command line
 
-Run the tool with `cargo run --release -p easymesh-cli --` followed by a command.
+From a checkout, run the tool with `cargo run --release -p easymesh-cli --` followed by a command. With the Windows build, use `easymesh-cli.exe` instead.
 
 ### generate
 
@@ -38,4 +48,4 @@ Prints the version, map size, analysed flag, area, connection and ladder counts,
 
 ## Status
 
-Props are not collided with yet, and analysis (hiding spots, visibility and so on) is not generated. GMod prints a "needs nav_analyze" note when it loads such a file; the mesh is usable. The tool has so far only been tested on Linux.
+Props are not collided with yet, and analysis (hiding spots, visibility and so on) is not generated. GMod prints a "needs nav_analyze" note when it loads such a file; the mesh is usable. The test suite runs on Linux and on Windows; the tool has not yet been tried on real Garry's Mod maps.

@@ -1,0 +1,39 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build the command-line tool
+        run: cargo build --release -p easymesh-cli
+
+      - name: Upload the command-line tool
+        uses: actions/upload-artifact@v4
+        with:
+          name: easymesh-cli-windows
+          path: target/release/easymesh-cli.exe
+          if-no-files-found: error
