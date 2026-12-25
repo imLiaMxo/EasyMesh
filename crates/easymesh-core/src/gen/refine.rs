@@ -260,7 +260,7 @@ fn find_steps(world: &World, opts: &GenOptions, start: Vec3, end: Vec3) -> Optio
         return Some(false);
     }
     // What a walkable slope can rise by between two points is not a step.
-    let min_step = INCREMENT * opts.slope_limit.acos().tan();
+    let min_step = rise_of_slope(INCREMENT, opts.slope_limit);
     let half_width = INCREMENT / 2.0;
     let (half_x, half_y) = if (start.x - end.x).abs() > (start.y - end.y).abs() {
         (REACH, half_width)
@@ -301,6 +301,16 @@ fn find_steps(world: &World, opts: &GenOptions, start: Vec3, end: Vec3) -> Optio
         t += increment;
     }
     Some(found)
+}
+
+/// How far the ground of a slope rises over `run`. `normal_z` is the upward part
+/// of its normal.
+///
+/// This is `run * tan(acos(normal_z))`, but `acos` and `tan` can differ between
+/// platforms. These operations are rounded exactly on all of them.
+fn rise_of_slope(run: f32, normal_z: f32) -> f32 {
+    let z = f64::from(normal_z);
+    (f64::from(run) * (1.0 - z * z).sqrt() / z) as f32
 }
 
 /// Links the areas on opposite sides of each jump area, and then removes the
@@ -849,6 +859,14 @@ mod tests {
             let marked = mark_over(ramp_room(normal_z), area, z);
             assert_eq!(marked, NavAttr::CROUCH, "{normal_z}");
         }
+    }
+
+    /// 5.1010203, the same on every platform.
+    #[test]
+    fn the_rise_of_the_default_slope_limit_is_exact() {
+        let rise = rise_of_slope(5.0, GenOptions::default().slope_limit);
+        assert_eq!(rise.to_bits(), 0x40a3_3b8f);
+        assert_eq!(rise_of_slope(5.0, 1.0), 0.0);
     }
 
     /// A step has to be higher than the ground of the steepest slope rises over
