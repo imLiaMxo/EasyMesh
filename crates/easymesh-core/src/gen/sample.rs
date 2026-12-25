@@ -390,7 +390,7 @@ fn bit(dir: Dir) -> u8 {
     1 << dir as u8
 }
 
-fn moved(pos: Vec3, dir: Dir, distance: f32) -> Vec3 {
+pub(super) fn moved(pos: Vec3, dir: Dir, distance: f32) -> Vec3 {
     let mut moved = pos;
     match dir {
         Dir::North => moved.y -= distance,
@@ -402,7 +402,13 @@ fn moved(pos: Vec3, dir: Dir, distance: f32) -> Vec3 {
 }
 
 /// Moves the thin box that generation traces with.
-fn trace(world: &World, opts: &GenOptions, start: Vec3, end: Vec3, filter: TraceFilter) -> Trace {
+pub(super) fn trace(
+    world: &World,
+    opts: &GenOptions,
+    start: Vec3,
+    end: Vec3,
+    filter: TraceFilter,
+) -> Trace {
     let (mins, maxs) = (nav_trace_mins(), nav_trace_maxs(opts));
     world.trace_hull(start, end, mins, maxs, MASK_NPCSOLID_BRUSHONLY, filter)
 }

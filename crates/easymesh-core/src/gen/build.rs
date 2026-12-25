@@ -33,11 +33,11 @@ pub fn build_areas(nodes: &mut NodeStore, areas: &mut AreaStore, world: &World, 
 }
 
 /// The node that a link in this direction leads to.
-fn next(nodes: &NodeStore, node: NodeId, dir: Dir) -> Option<NodeId> {
+pub(super) fn next(nodes: &NodeStore, node: NodeId, dir: Dir) -> Option<NodeId> {
     nodes.get(node).to[dir as usize]
 }
 
-fn is_linked_both_ways(nodes: &NodeStore, node: NodeId, dir: Dir) -> bool {
+pub(super) fn is_linked_both_ways(nodes: &NodeStore, node: NodeId, dir: Dir) -> bool {
     next(nodes, node, dir).is_some_and(|to| next(nodes, to, dir.opposite()) == Some(node))
 }
 

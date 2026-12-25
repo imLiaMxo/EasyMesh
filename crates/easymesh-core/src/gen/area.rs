@@ -928,7 +928,7 @@ fn ground_z_from(world: &World, opts: &GenOptions, end: Vec3, start: Vec3) -> f3
 mod tests {
     use super::*;
     use crate::bsp::MapBuilder;
-    use crate::gen::test_support::load;
+    use crate::gen::test_support::{assert_links_consistent, load};
     use crate::testmaps::flat_room;
 
     fn sq(s: &mut AreaStore, x0: f32, y0: f32, x1: f32, y1: f32, z: f32) -> u32 {
@@ -954,29 +954,6 @@ mod tests {
 
     fn corners(a: &Area) -> [Vec3; 4] {
         CORNERS.map(|c| a.corner(c))
-    }
-
-    /// `incoming` holds exactly the links that are not returned.
-    fn assert_links_consistent(s: &AreaStore) {
-        let ids = s.ids();
-        for &a in &ids {
-            for d in Dir::ALL {
-                let (out, back) = (d as usize, d.opposite() as usize);
-                for list in [&s.get(a).connect[out], &s.get(a).incoming[out]] {
-                    let mut unique = list.clone();
-                    unique.sort_unstable();
-                    unique.dedup();
-                    assert_eq!(unique.len(), list.len(), "repeats in {list:?}");
-                    assert!(list.iter().all(|id| *id != a && ids.contains(id)));
-                }
-                for &b in &ids {
-                    let one_way =
-                        s.get(a).connect[out].contains(&b) && !s.get(b).connect[back].contains(&a);
-                    let listed = s.get(b).incoming[back].contains(&a);
-                    assert_eq!(one_way, listed, "{a} -> {b} {d:?}");
-                }
-            }
-        }
     }
 
     /// A sheet of nodes `columns` by `rows`, linked both ways, from (0, 0).
