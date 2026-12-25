@@ -103,6 +103,9 @@ pub enum GenError {
     /// There is no spawn, or no walkable ground could be found from it.
     #[error("no usable spawn point")]
     NoSeed,
+    /// Going on could use up all memory. No playable map comes close.
+    #[error("the map produces more than {MAX_NODES} sample points")]
+    TooLarge,
     #[error("cancelled")]
     Cancelled,
     /// The mesh would not be safe to load, which is a mistake in EasyMesh.
@@ -138,6 +141,9 @@ pub struct GenOutput {
     pub mesh: NavMesh,
     pub stats: Stats,
 }
+
+/// The most nodes that are sampled.
+const MAX_NODES: usize = 20_000_000;
 
 /// How many sampling steps are taken between reports.
 const STEPS_PER_REPORT: u32 = 1024;
@@ -200,17 +206,24 @@ const PASSES: [Pass; 12] = [
 
 impl Draft {
     /// Finds the ladders and explores the map from `seeds`. `entities` are
-    /// those that `world` was made from.
+    /// those that `world` was made from. Fails if there are more than `max_nodes`
+    /// nodes to find, which is noticed when the next report is due.
     fn sample(
         world: &World,
         entities: &[Entity],
         opts: &GenOptions,
         seeds: Vec<Seed>,
+        max_nodes: usize,
         ctl: &mut dyn GenControl,
     ) -> Result<Draft, GenError> {
         let ladders = build_ladders(world, entities, opts);
         let mut sampler = Sampler::new(world, opts, seeds, ladder_ends(&ladders));
-        let mut report = |nodes: usize| checkpoint(ctl, Phase::Sampling, nodes, None);
+        let mut report = |nodes: usize| {
+            if nodes > max_nodes {
+                return Err(GenError::TooLarge);
+            }
+            checkpoint(ctl, Phase::Sampling, nodes, None)
+        };
         report(0)?;
         while (0..STEPS_PER_REPORT).all(|_| sampler.step()) {
             report(sampler.nodes().len())?;
@@ -252,12 +265,23 @@ pub fn generate(
     opts: &GenOptions,
     ctl: &mut dyn GenControl,
 ) -> Result<GenOutput, GenError> {
+    generate_within(MAX_NODES, bsp, world, opts, ctl)
+}
+
+/// `generate` with another limit on the number of nodes.
+fn generate_within(
+    max_nodes: usize,
+    bsp: &Bsp,
+    world: &World,
+    opts: &GenOptions,
+    ctl: &mut dyn GenControl,
+) -> Result<GenOutput, GenError> {
     opts.validate().map_err(GenError::InvalidOptions)?;
     let choice = find_seeds(world, &bsp.entities, opts);
     if choice.seeds.is_empty() {
         return Err(GenError::NoSeed);
     }
-    let mut draft = Draft::sample(world, &bsp.entities, opts, choice.seeds, ctl)?;
+    let mut draft = Draft::sample(world, &bsp.entities, opts, choice.seeds, max_nodes, ctl)?;
     for (done, pass) in PASSES.iter().enumerate() {
         checkpoint(ctl, Phase::CreatingAreas, done, Some(PASSES.len()))?;
         pass.run(&mut draft, world, opts, &mut || ctl.cancelled())?;
@@ -290,3 +314,47 @@ pub fn generate(
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::load;
+    use super::*;
+    use crate::bsp::MapBuilder;
+    use crate::testmaps::flat_room;
+
+    #[test]
+    fn sampling_stops_at_the_node_limit() {
+        let (bsp, world) = load(flat_room());
+        let run = |max_nodes| {
+            let opts = GenOptions::default();
+            generate_within(max_nodes, &bsp, &world, &opts, &mut NoControl)
+        };
+        assert_eq!(run(225).unwrap().stats.nodes, 225);
+        assert!(matches!(run(224), Err(GenError::TooLarge)));
+        assert_eq!(
+            GenError::TooLarge.to_string(),
+            "the map produces more than 20000000 sample points"
+        );
+    }
+
+    /// Not after all of the map has been explored.
+    #[test]
+    fn a_map_that_is_too_large_is_given_up_early() {
+        struct Last(u64);
+        impl GenControl for Last {
+            fn progress(&mut self, p: Progress) {
+                self.0 = p.current;
+            }
+        }
+        // 14,400 nodes.
+        let floor = vec3(1500.0, 1500.0, 0.0);
+        let map = MapBuilder::new()
+            .solid_box(-floor - Vec3::Z, floor)
+            .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")]);
+        let (bsp, world) = load(map);
+        let mut last = Last(0);
+        let result = generate_within(2000, &bsp, &world, &GenOptions::default(), &mut last);
+        assert!(matches!(result, Err(GenError::TooLarge)));
+        assert!((1..=2000).contains(&last.0), "{}", last.0);
+    }
+}

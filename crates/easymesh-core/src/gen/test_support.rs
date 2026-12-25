@@ -66,8 +66,15 @@ impl Generated {
         } else {
             spots.iter().map(seed_at).collect()
         };
-        let mut draft = Draft::sample(&world, &bsp.entities, opts, seeds, &mut NoControl)
-            .expect("nothing cancels");
+        let mut draft = Draft::sample(
+            &world,
+            &bsp.entities,
+            opts,
+            seeds,
+            MAX_NODES,
+            &mut NoControl,
+        )
+        .expect("nothing cancels");
         for pass in &PASSES[..MERGED] {
             pass.run(&mut draft, &world, opts, &mut || false).unwrap();
         }
