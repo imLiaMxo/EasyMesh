@@ -7,3 +7,11 @@ pub mod nav;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testmaps;
+
+pub use bsp::{Bsp, BspError};
+pub use collision::{SolidOptions, World};
+pub use gen::{
+    generate, GenControl, GenError, GenOptions, GenOutput, HullOptions, NoControl, Phase, Progress,
+    Stats,
+};
+pub use nav::{read_nav, write_nav, Dir, NavArea, NavAttr, NavError, NavLadder, NavMesh};

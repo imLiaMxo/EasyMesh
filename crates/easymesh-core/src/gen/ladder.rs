@@ -8,13 +8,10 @@ use glam::{vec3, Vec3};
 
 use super::connect::find_first_area_in_direction;
 use super::sample::moved;
-use super::{AreaStore, GenOptions, GENERATION_STEP_SIZE};
+use super::{is_in_map, AreaStore, GenOptions, GENERATION_STEP_SIZE};
 use crate::bsp::Entity;
 use crate::collision::{Trace, TraceFilter, World, CONTENTS_LADDER, MASK_NPCSOLID_BRUSHONLY};
 use crate::nav::{Dir, NavLadder};
-
-/// The engine's maps end this far from the origin, along each axis.
-const MAX_COORD: f32 = 16384.0;
 
 /// The width of a ladder that has only two end points: that of a player.
 const USEABLE_LADDER_WIDTH: f32 = 32.0;
@@ -73,10 +70,6 @@ pub fn build_ladders(world: &World, entities: &[Entity], opts: &GenOptions) -> V
         ladder.id = id;
     }
     ladders
-}
-
-fn is_in_map(pos: Vec3) -> bool {
-    pos.abs().cmple(Vec3::splat(MAX_COORD)).all()
 }
 
 /// The bottom and then the top of each ladder, with the way it faces, as

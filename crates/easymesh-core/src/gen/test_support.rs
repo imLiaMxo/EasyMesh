@@ -37,6 +37,9 @@ pub fn assert_links_consistent(s: &AreaStore) {
     }
 }
 
+/// How many of `PASSES` run until the areas are merged.
+const MERGED: usize = 5;
+
 /// A map with what has been made from it so far.
 pub struct Generated {
     pub world: World,
@@ -59,16 +62,16 @@ impl Generated {
         } else {
             spots.iter().map(seed_at).collect()
         };
-        let ladders = build_ladders(&world, &bsp.entities, opts);
-        let mut sampler = Sampler::new(&world, opts, seeds, ladder_ends(&ladders));
-        while sampler.step() {}
-        let mut nodes = sampler.into_nodes();
-        let mut areas = AreaStore::default();
-        build_areas(&mut nodes, &mut areas, &world, opts);
-        connect_generated_areas(&nodes, &mut areas, &world, opts);
-        mark_player_clip_areas(&mut areas, &world, opts);
-        mark_jump_areas(&mut areas, &world, opts);
-        merge_generated_areas(&mut nodes, &mut areas, opts);
+        let mut draft = Draft::sample(&world, &bsp.entities, opts, seeds, &mut NoControl)
+            .expect("nothing cancels");
+        for pass in &PASSES[..MERGED] {
+            pass(&mut draft, &world, opts);
+        }
+        let Draft {
+            nodes,
+            areas,
+            ladders,
+        } = draft;
         Generated {
             world,
             nodes,
@@ -77,26 +80,20 @@ impl Generated {
         }
     }
 
-    /// The steps after merging, in the engine's order.
+    /// The passes after merging. The links are checked after each of them.
     pub fn refine(&mut self, opts: &GenOptions) {
-        let Generated {
-            world,
-            nodes,
-            areas,
-            ladders,
-        } = self;
-        split_areas_under_overhangs(nodes, areas, world, opts);
-        assert_links_consistent(areas);
-        square_up_areas(nodes, areas, world, opts);
-        assert_links_consistent(areas);
-        mark_stair_areas(areas, world, opts);
-        stitch_and_remove_jump_areas(areas, world, opts);
-        assert_links_consistent(areas);
-        handle_obstacle_top_areas(nodes, areas, world, opts);
-        assert_links_consistent(areas);
-        fix_up_generated_areas(nodes, areas, world, opts);
-        assert_links_consistent(areas);
-        connect_ladders(ladders, areas, world, opts);
+        let mut draft = Draft {
+            nodes: std::mem::take(&mut self.nodes),
+            areas: std::mem::take(&mut self.areas),
+            ladders: std::mem::take(&mut self.ladders),
+        };
+        for pass in &PASSES[MERGED..] {
+            pass(&mut draft, &self.world, opts);
+            assert_links_consistent(&draft.areas);
+        }
+        self.nodes = draft.nodes;
+        self.areas = draft.areas;
+        self.ladders = draft.ladders;
     }
 }
 

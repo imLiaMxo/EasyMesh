@@ -5,7 +5,7 @@ use glam::{vec3, Vec3};
 use super::node::{snap_to_grid, NodeId, NodeStore};
 use super::options::GenOptions;
 use super::seed::Seed;
-use super::{nav_trace_maxs, nav_trace_mins, GENERATION_STEP_SIZE};
+use super::{is_in_map, nav_trace_maxs, nav_trace_mins, GENERATION_STEP_SIZE};
 use crate::collision::{
     Trace, TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, SURF_SKY, SURF_SKY2D, WALK_THRU_EVERYTHING,
 };
@@ -168,6 +168,11 @@ impl<'a> Sampler<'a> {
         let (world, opts) = (self.world, self.opts);
         let on_grid = vec3(snap_to_grid(from.x), snap_to_grid(from.y), from.z);
         let target = moved(on_grid, dir, GENERATION_STEP_SIZE);
+        // The engine's maps have nothing out there, but a file can say
+        // anything, and far enough out a step is lost to rounding.
+        if !is_in_map(target) {
+            return None;
+        }
 
         let (walkable, walk) = trace_adjacent_node(world, opts, from, target, opts.hull.death_drop);
         let (pos, normal, mut obstacle) = if walkable {
