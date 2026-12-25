@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use glam::Vec3;
 
 use super::BspError;
-use crate::bytes::{u16_at, u32_at};
+use crate::bytes::u32_at;
 use crate::lzma;
 
 pub(crate) const LUMP_ENTITIES: usize = 0;
@@ -106,10 +106,18 @@ pub(crate) const GAME_ENTRY_SIZE: usize = 16;
 /// Set in the flags of a game lump entry whose contents are compressed.
 pub(crate) const GAME_FLAG_COMPRESSED: u16 = 1;
 
-/// One part of the game lump.
-pub(crate) struct GamePart<'a> {
+const GAME_TRUNCATED: BspError = BspError::Truncated { lump: LUMP_GAME };
+
+/// Where one part of the game lump is.
+pub(crate) struct GameEntry {
     pub version: u16,
-    pub contents: Cow<'a, [u8]>,
+    compressed: bool,
+    /// Unlike all else in a lump, this counts from the start of the file.
+    start: usize,
+    /// Of the contents before compression.
+    length: usize,
+    /// Where the part after this one starts.
+    next: Option<usize>,
 }
 
 /// A `.bsp` whose header and lump directory have been checked.
@@ -169,57 +177,61 @@ impl<'a> Lumps<'a> {
         contents(data, data.starts_with(LZMA_ID), lump, max_size)
     }
 
-    /// The part `id` of the game lump, decompressed if necessary. `None` if
-    /// there is no such part. Fails if its contents are longer than `max_size`
-    /// bytes.
-    pub fn game_part(
-        &self,
-        id: &[u8; 4],
-        max_size: usize,
-    ) -> Result<Option<GamePart<'a>>, BspError> {
-        const TRUNCATED: BspError = BspError::Truncated { lump: LUMP_GAME };
-
+    /// The directory entry of the part `id` of the game lump. `None` if there is
+    /// no such part.
+    pub fn game_entry(&self, id: &[u8; 4]) -> Result<Option<GameEntry>, BspError> {
         let data = self.raw(LUMP_GAME);
         if data.is_empty() {
             return Ok(None);
         }
-        let count = u32_at(data, 0).ok_or(TRUNCATED)? as usize;
+        let count = u32_at(data, 0).ok_or(GAME_TRUNCATED)? as usize;
         let entries = data[4..].chunks_exact(GAME_ENTRY_SIZE);
         if count > entries.len() {
-            return Err(TRUNCATED);
+            return Err(GAME_TRUNCATED);
         }
-        let mut entries = entries.take(count);
+        let mut entries = entries.take(count).map(Record);
         // The engine's tools use the first if there are several.
-        let Some(entry) = entries.find(|entry| entry.starts_with(id)) else {
+        let Some(entry) = entries.find(|entry| entry.0.starts_with(id)) else {
             return Ok(None);
         };
-        let field = |at| u32_at(entry, at).ok_or(TRUNCATED);
-        let flags = u16_at(entry, 4).ok_or(TRUNCATED)?;
-        let version = u16_at(entry, 6).ok_or(TRUNCATED)?;
-        // Unlike all else in a lump, this counts from the start of the file.
-        let start = field(8)? as usize;
-        let length = field(12)? as usize;
+        Ok(Some(GameEntry {
+            compressed: entry.u16(4) & GAME_FLAG_COMPRESSED != 0,
+            version: entry.u16(6),
+            start: entry.u32(8) as usize,
+            length: entry.u32(12) as usize,
+            next: entries.next().map(|next| next.u32(8) as usize),
+        }))
+    }
 
-        if length == 0 {
-            let contents = Cow::Borrowed(&[][..]);
-            return Ok(Some(GamePart { version, contents }));
+    /// The contents of a part of the game lump, decompressed if necessary.
+    /// Fails if they are longer than `max_size` bytes.
+    pub fn game_contents(
+        &self,
+        entry: &GameEntry,
+        max_size: usize,
+    ) -> Result<Cow<'a, [u8]>, BspError> {
+        let start = entry.start;
+        if entry.length == 0 {
+            return Ok(Cow::Borrowed(&[]));
         }
-
-        let packed = flags & GAME_FLAG_COMPRESSED != 0;
-        let end = if packed {
+        let end = if entry.compressed {
             // The length is that of the unpacked contents, so they end where
             // the next part starts. The entry that the engine's tools add to
             // mark the end may have no offset.
-            let next = entries.next().and_then(|next| u32_at(next, 8));
-            next.map(|offset| offset as usize)
-                .filter(|&offset| offset > start)
+            entry
+                .next
+                .filter(|&next| next > start)
                 .or_else(|| self.end_of(LUMP_GAME))
         } else {
-            start.checked_add(length)
+            start.checked_add(entry.length)
         };
         let stored = end.and_then(|end| self.file.get(start..end));
-        let contents = contents(stored.ok_or(TRUNCATED)?, packed, LUMP_GAME, max_size)?;
-        Ok(Some(GamePart { version, contents }))
+        contents(
+            stored.ok_or(GAME_TRUNCATED)?,
+            entry.compressed,
+            LUMP_GAME,
+            max_size,
+        )
     }
 
     /// Where in the file lump `lump` ends.

@@ -12,15 +12,20 @@ const LEAF_SIZE: usize = 2;
 
 /// Sizes of the records that can be read. Engine branches use the same version
 /// numbers for different records, so the size tells more than the version does.
-/// The fields that are read are at the same offsets in all of these, and none
-/// is known to hold a scale.
+///
+/// The published SDK has only the versions named here. It keeps the fields that
+/// are read at the same offsets in all four, and none of them has a scale. The
+/// other two sizes are reported from other branches: that they have the same
+/// offsets is an assumption, not checked against any file.
+///
+/// In ascending order.
 const RECORD_SIZES: [usize; 6] = [
     56, // Version 4.
     60, // Version 5.
     64, // Version 6.
-    68, // Version 7.
-    72, // Versions 8 and 9, and version 10 of the published SDK.
-    76, // Version 10 of other branches.
+    68, // Unverified.
+    72, // Version 10.
+    76, // Unverified.
 ];
 
 // Offsets of the fields in a record.
@@ -31,14 +36,20 @@ const SOLID: usize = 30;
 /// Up to the end of the last field that is read.
 const MIN_RECORD_SIZE: usize = SOLID + 1;
 
-// Props and leaves refer to these by 16-bit numbers.
+// Props refer to names and to their first leaf by 16-bit numbers.
 const MAX_NAMES: usize = 65_536 * HEADROOM;
 const MAX_LEAVES: usize = 65_536 * HEADROOM;
-const MAX_PROPS: usize = 65_536 * HEADROOM;
+/// The map compiler drops props that touch no leaf, so there are no more props
+/// than leaves in the list.
+const MAX_PROPS: usize = MAX_LEAVES;
 /// Three counts and what they count, with the largest records.
-const MAX_SIZE: usize = 12 + MAX_NAMES * NAME_SIZE + MAX_LEAVES * LEAF_SIZE + MAX_PROPS * 76;
+const MAX_SIZE: usize = 12
+    + MAX_NAMES * NAME_SIZE
+    + MAX_LEAVES * LEAF_SIZE
+    + MAX_PROPS * RECORD_SIZES[RECORD_SIZES.len() - 1];
 
-/// Reads the static props of a map, if it has any.
+/// Reads the static props of a map, if it has any. An error must not stop the
+/// map from being used: see [`unreadable_static_props`].
 pub(crate) fn read_static_props(lumps: &Lumps) -> Result<StaticProps, BspError> {
     // The engine's tools only ever compress the parts of the game lump, whose
     // offsets would mean nothing if it were compressed as a whole.
@@ -48,9 +59,26 @@ pub(crate) fn read_static_props(lumps: &Lumps) -> Result<StaticProps, BspError> 
             ..StaticProps::default()
         });
     }
-    match lumps.game_part(STATIC_PROPS_ID, MAX_SIZE)? {
-        Some(part) => parse(part.version, &part.contents),
+    match lumps.game_entry(STATIC_PROPS_ID)? {
+        Some(entry) => parse(entry.version, &lumps.game_contents(&entry, MAX_SIZE)?),
         None => Ok(StaticProps::default()),
+    }
+}
+
+/// What a map has instead of static props if reading them failed with `error`.
+pub(crate) fn unreadable_static_props(lumps: &Lumps, error: &BspError) -> StaticProps {
+    let reason = match error {
+        BspError::Truncated { .. } => "they are cut short or in an unknown format".to_owned(),
+        BspError::TooMany { .. } => "there are more than any map needs".to_owned(),
+        BspError::Lzma { .. } => "they could not be decompressed".to_owned(),
+        BspError::BadIndex { .. } => "one uses a model that is not in the map's list".to_owned(),
+        other => other.to_string(),
+    };
+    let entry = lumps.game_entry(STATIC_PROPS_ID).ok().flatten();
+    StaticProps {
+        version: entry.map_or(0, |entry| entry.version),
+        props: Vec::new(),
+        unsupported: Some(format!("the static props could not be read: {reason}")),
     }
 }
 
@@ -147,7 +175,8 @@ mod tests {
 
     use super::*;
     use crate::bsp::{Bsp, MapBuilder};
-    use crate::testmaps::real_map;
+    use crate::testmaps::{flat_room, real_map};
+    use crate::{generate, GenOptions, NavMesh, NoControl, SolidOptions, World};
 
     /// Byte offset of the game lump's directory entry.
     const ENTRY: usize = 8 + LUMP_GAME * 16;
@@ -264,6 +293,16 @@ mod tests {
 
     fn read(file: &[u8]) -> StaticProps {
         Bsp::parse(file).unwrap().static_props
+    }
+
+    /// Why reading the props of `file` fails. The map itself must be fine, with
+    /// `version` and a reason in place of the props.
+    fn failure(file: &[u8], version: u16) -> BspError {
+        let found = read(file);
+        assert_eq!((found.version, found.props.len()), (version, 0));
+        let reason = found.unsupported.unwrap();
+        assert!(reason.starts_with("the static props could not be read: "));
+        read_static_props(&Lumps::new(file).unwrap()).unwrap_err()
     }
 
     fn sample() -> MapBuilder {
@@ -388,13 +427,12 @@ mod tests {
 
     #[test]
     fn prop_type_out_of_range_is_bad_index() {
-        let mut data = props_lump(64, 1);
+        // Only the last of them is wrong, but none is kept.
+        let mut data = props_lump(64, 3);
         let model = data.len() - 64 + MODEL;
         data[model] = 1;
-        assert!(matches!(
-            Bsp::parse(&map_with(&[plain(STATIC_PROPS_ID, 6, &data)])),
-            Err(BspError::BadIndex { lump: LUMP_GAME })
-        ));
+        let error = failure(&map_with(&[plain(STATIC_PROPS_ID, 6, &data)]), 6);
+        assert!(matches!(error, BspError::BadIndex { lump: LUMP_GAME }));
     }
 
     #[test]
@@ -456,8 +494,8 @@ mod tests {
         let mut damaged = packed(STATIC_PROPS_ID, 6, &props_lump(64, 1));
         damaged.stored[4] ^= 1;
         for part in [unpacked, cut, damaged] {
-            let result = Bsp::parse(&map_with(&[part, plain(b"prpd", 4, &[1; 900])]));
-            assert!(matches!(result, Err(BspError::Lzma { lump: LUMP_GAME })));
+            let error = failure(&map_with(&[part, plain(b"prpd", 4, &[1; 900])]), 6);
+            assert!(matches!(error, BspError::Lzma { lump: LUMP_GAME }));
         }
     }
 
@@ -489,10 +527,8 @@ mod tests {
                 if flags == 1 && at == length {
                     continue;
                 }
-                assert!(matches!(
-                    Bsp::parse(&bad),
-                    Err(BspError::Truncated { lump: LUMP_GAME })
-                ));
+                let error = failure(&bad, 6);
+                assert!(matches!(error, BspError::Truncated { lump: LUMP_GAME }));
             }
         }
     }
@@ -503,10 +539,8 @@ mod tests {
         let start = get_u32(&file, ENTRY);
         for count in [2, u32::MAX as usize] {
             put_u32(&mut file, start, count);
-            assert!(matches!(
-                Bsp::parse(&file),
-                Err(BspError::Truncated { lump: LUMP_GAME })
-            ));
+            let error = failure(&file, 0);
+            assert!(matches!(error, BspError::Truncated { lump: LUMP_GAME }));
         }
     }
 
@@ -545,14 +579,12 @@ mod tests {
     fn compressed_static_props_may_not_unpack_without_bound() {
         let mut part = packed(STATIC_PROPS_ID, 6, &props_lump(64, 1));
         part.stored[4..8].copy_from_slice(&(MAX_SIZE as u32 + 1).to_le_bytes());
-        assert!(matches!(
-            Bsp::parse(&map_with(&[part])),
-            Err(BspError::TooMany { lump: LUMP_GAME })
-        ));
+        let error = failure(&map_with(&[part]), 6);
+        assert!(matches!(error, BspError::TooMany { lump: LUMP_GAME }));
     }
 
     #[test]
-    fn damaged_game_lumps_never_panic() {
+    fn damaged_game_lumps_never_stop_the_map() {
         for compress in [false, true] {
             let good = sample().compress_lumps(compress).build();
             let start = get_u32(&good, ENTRY);
@@ -560,18 +592,58 @@ mod tests {
             for n in 0..length {
                 let mut bad = good.clone();
                 put_u32(&mut bad, ENTRY + 4, n);
-                let _ = Bsp::parse(&bad);
+                read(&bad);
                 bad.truncate(start + n);
-                let _ = Bsp::parse(&bad);
+                read(&bad);
             }
             for i in start..start + length {
                 for flip in [0x01, 0x80, 0xff] {
                     let mut bad = good.clone();
                     bad[i] ^= flip;
-                    let _ = Bsp::parse(&bad);
+                    read(&bad);
                 }
             }
         }
+    }
+
+    /// Only damage to the game lump itself is forgiven.
+    #[test]
+    fn a_game_lump_outside_the_file_stops_the_map() {
+        let mut file = sample().build();
+        let length = file.len();
+        put_u32(&mut file, ENTRY + 4, length);
+        assert!(matches!(
+            Bsp::parse(&file),
+            Err(BspError::Truncated { lump: LUMP_GAME })
+        ));
+    }
+
+    #[test]
+    fn maps_with_a_damaged_game_lump_generate_as_without_props() {
+        /// The mesh but for the size of the map file, which is stored in it.
+        fn mesh(bsp: &Bsp) -> NavMesh {
+            let world = World::from_bsp(bsp, &SolidOptions::default());
+            let out = generate(bsp, &world, &GenOptions::default(), &mut NoControl).unwrap();
+            NavMesh {
+                bsp_size: 0,
+                ..out.mesh
+            }
+        }
+
+        let plain = Bsp::parse(&flat_room().build()).unwrap();
+        let mut damaged = flat_room()
+            .static_prop(BARREL, Vec3::ZERO, Vec3::ZERO, 6)
+            .build();
+        let start = get_u32(&damaged, ENTRY);
+        put_u32(&mut damaged, start, 1000);
+        let damaged = Bsp::parse(&damaged).unwrap();
+
+        assert!(damaged.static_props.unsupported.is_some());
+        assert_eq!(damaged.entities, plain.entities);
+        assert_eq!(damaged.brushes.len(), plain.brushes.len());
+        let expected = mesh(&plain);
+        assert!(!expected.areas.is_empty());
+        assert_eq!(mesh(&damaged), expected);
     }
 
     #[test]
@@ -584,6 +656,16 @@ mod tests {
             && p.model.ends_with(".mdl")
             && p.origin.is_finite()
             && p.angles.is_finite()));
-        assert!(sp.props.iter().any(|p| p.solid == PropSolid::Collision));
+        let count = |solid| sp.props.iter().filter(|p| p.solid == solid).count();
+        assert_eq!(count(PropSolid::Collision), 229);
+        assert_eq!(count(PropSolid::None), 32);
+        assert_eq!(count(PropSolid::BoundingBox), 0);
+        let first = &sp.props[0];
+        assert_eq!(
+            first.model,
+            "models/props_debris/concrete_spawnhole001a.mdl"
+        );
+        assert_eq!(first.origin, vec3(-2848.0, 4288.0, -1.392));
+        assert_eq!(first.angles, vec3(0.0, 180.0, 0.0));
     }
 }

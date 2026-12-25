@@ -14,7 +14,7 @@ pub(crate) use lumps::{records, Lumps, HEADROOM, LUMP_GAME, LZMA_ID};
 
 pub(crate) use geometry::DISP_POWERS;
 
-use crate::props::{read_static_props, StaticProps};
+use crate::props::{read_static_props, unreadable_static_props, StaticProps};
 use geometry::Geometry;
 
 /// Why a `.bsp` could not be read.
@@ -73,7 +73,9 @@ impl Bsp {
             displacements: geometry.displacements,
             // The engine never compresses this lump, only the files in it.
             pakfile: lumps.raw(lumps::LUMP_PAKFILE).to_vec(),
-            static_props: read_static_props(&lumps)?,
+            // Damage in there is no reason to do without the map.
+            static_props: read_static_props(&lumps)
+                .unwrap_or_else(|error| unreadable_static_props(&lumps, &error)),
         })
     }
 }
