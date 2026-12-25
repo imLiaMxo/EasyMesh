@@ -408,7 +408,11 @@ mod tests {
     fn load(bsp: &Bsp, limits: Limits) -> (World, LoadReport) {
         let (content, warning) = map_search_path(bsp, SearchPath::default());
         assert_eq!(warning, None);
-        World::with_limits(bsp, &content, &SolidOptions::default(), limits)
+        let options = SolidOptions {
+            dynamic_props: true,
+            ..SolidOptions::default()
+        };
+        World::with_limits(bsp, &content, &options, limits)
     }
 
     fn placed(report: &LoadReport) -> (usize, usize) {

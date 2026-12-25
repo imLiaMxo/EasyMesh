@@ -58,6 +58,15 @@ fn load(map: MapBuilder) -> (World, LoadReport) {
     load_with(&parse(map), SearchPath::default(), &SolidOptions::default())
 }
 
+/// Like `load`, with fixed entity props and doors, which are off by default.
+fn load_dynamic(map: MapBuilder) -> (World, LoadReport) {
+    let options = SolidOptions {
+        dynamic_props: true,
+        ..SolidOptions::default()
+    };
+    load_with(&parse(map), SearchPath::default(), &options)
+}
+
 /// A thin box moved along X, 10 above the floor.
 fn cross(world: &World, y: f32, filter: TraceFilter) -> Trace {
     let (mins, maxs) = (vec3(-1., -1., 0.), vec3(1., 1., 10.));
@@ -154,7 +163,7 @@ fn a_bounding_box_prop_uses_the_model_hull_oriented_by_its_angles() {
 #[test]
 fn a_bounding_box_entity_is_not_turned() {
     let pairs = prop_entity("prop_dynamic", &[("solid", "2"), ("angles", "0 90 0")]);
-    let (world, report) = load(pillar_room().entity(&pairs));
+    let (world, report) = load_dynamic(pillar_room().entity(&pairs));
     assert_wall(&world, 30., -4.);
     assert_eq!(counts(&report), (0, 1, 0));
 }
@@ -199,7 +208,7 @@ fn a_missing_model_is_reported_once_with_its_count() {
         ])
         .static_prop("../secret.mdl", Vec3::ZERO, Vec3::ZERO, 6)
         .entity(&[("classname", "prop_dynamic"), ("solid", "6")]);
-    let (_, report) = load(map);
+    let (_, report) = load_dynamic(map);
     let skipped = |name: &str, count| (name.to_owned(), SkipReason::ModelNotFound, count);
     assert_eq!(
         report.skipped,
@@ -331,7 +340,7 @@ fn placements_that_are_not_numbers_are_reported() {
             &[("solid", "6"), (key, value)],
         ));
     }
-    let (world, report) = load(map);
+    let (world, report) = load_dynamic(map);
     assert_eq!(wall_at(&world, 0.), None);
     assert_eq!(counts(&report), (0, 0, 0));
     let expected = (PILLAR.to_owned(), SkipReason::BadPlacement, 8);
@@ -341,7 +350,7 @@ fn placements_that_are_not_numbers_are_reported() {
 #[test]
 fn prop_dynamic_respects_its_keys() {
     let with = |extra: &[(&'static str, &'static str)]| {
-        load(pillar_room().entity(&prop_entity("prop_dynamic", extra)))
+        load_dynamic(pillar_room().entity(&prop_entity("prop_dynamic", extra)))
     };
     let (world, report) = with(&[("solid", "6"), ("origin", "10 0 0")]);
     // It is no door and cannot be broken, so nothing walks through it.
@@ -368,15 +377,45 @@ fn prop_dynamic_respects_its_keys() {
         assert_eq!(wall_at(&world, 0.), None, "{extra:?}");
         assert_eq!(report, LoadReport::default(), "{extra:?}");
     }
+}
 
-    let bsp = parse(pillar_room().entity(&prop_entity("prop_dynamic", &[("solid", "6")])));
-    let options = SolidOptions {
-        dynamic_props: false,
-        ..SolidOptions::default()
+/// Valve's generator ignores them too. Nothing is wrong with them, so they are
+/// not reported, not even if their model is missing.
+#[test]
+fn entity_props_are_left_out_by_default() {
+    let missing = [
+        ("classname", "prop_dynamic"),
+        ("solid", "6"),
+        ("model", "models/missing.mdl"),
+    ];
+    let map = || {
+        pillar_room()
+            .entity(&prop_entity(
+                "prop_dynamic",
+                &[("solid", "6"), ("origin", "0 -100 0")],
+            ))
+            .entity(&prop_entity("prop_door_rotating", &[]))
+            .entity(&prop_entity(
+                "prop_physics",
+                &[("spawnflags", "8"), ("origin", "0 100 0")],
+            ))
+            .entity(&missing)
     };
-    let (world, report) = load_with(&bsp, SearchPath::default(), &options);
-    assert_eq!(wall_at(&world, 0.), None);
+    let (world, report) = load(map());
+    for y in [-100., 0., 100.] {
+        for filter in [TraceFilter::None, WALK, TraceFilter::Ground] {
+            let t = cross(&world, y, filter);
+            assert_eq!((t.fraction, t.start_solid), (1.0, false), "{y} {filter:?}");
+        }
+    }
     assert_eq!(report, LoadReport::default());
+
+    // They are there if asked for.
+    let (world, report) = load_dynamic(map());
+    for y in [-100., 0., 100.] {
+        assert!(cross(&world, y, TraceFilter::None).fraction < 1.0);
+    }
+    assert_eq!((counts(&report), report.skipped.len()), ((0, 3, 0), 1));
 }
 
 #[test]
@@ -403,7 +442,8 @@ fn prop_physics_is_ignored_unless_loose_props_is_on_or_it_is_frozen() {
 
 #[test]
 fn a_prop_door_blocks_unfiltered_and_passes_walk_thru() {
-    let (world, report) = load(pillar_room().entity(&prop_entity("prop_door_rotating", &[])));
+    let (world, report) =
+        load_dynamic(pillar_room().entity(&prop_entity("prop_door_rotating", &[])));
     assert_eq!(counts(&report), (0, 1, 0));
     let doors = TraceFilter::WalkThru(WALK_THRU_PROP_DOORS);
     let others = TraceFilter::WalkThru(WALK_THRU_EVERYTHING & !WALK_THRU_PROP_DOORS);
@@ -436,7 +476,7 @@ fn entity_props_report_their_entity_and_static_props_do_not() {
             &[("solid", "6"), ("origin", "9 0 0")],
         ))
         .static_prop(PILLAR, vec3(0., 100., 0.), Vec3::ZERO, 6);
-    let (world, report) = load(map);
+    let (world, report) = load_dynamic(map);
     assert_eq!(counts(&report), (1, 2, 0));
     let entity = |y| {
         let t = cross(&world, y, TraceFilter::None);
@@ -457,7 +497,7 @@ fn ties_go_to_static_props_then_to_entities_in_order() {
     let face = (vec3(-32., -32., 0.), vec3(0., 32., 128.), 1);
     let door = || prop_entity("prop_dynamic", &[("solid", "6")]);
     let wall = [("classname", "func_wall")];
-    let hit = |map: MapBuilder| cross(&load(map).0, 0., TraceFilter::None).entity;
+    let hit = |map: MapBuilder| cross(&load_dynamic(map).0, 0., TraceFilter::None).entity;
     assert_eq!(
         hit(pillar_room().entity(&door()).brush_entity(&wall, &[face])),
         Some(2)

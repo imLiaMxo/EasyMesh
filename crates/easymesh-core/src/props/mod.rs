@@ -64,7 +64,8 @@ pub enum SkipReason {
 /// What became of the props when a map's collision world was made.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadReport {
-    /// How many props are in the world, by kind.
+    /// How many props are in the world, by kind. Nothing counts the solid props
+    /// of a kind that the options leave out, since nothing is wrong with them.
     pub static_props: usize,
     /// Fixed props that are entities, and doors.
     pub dynamic_props: usize,

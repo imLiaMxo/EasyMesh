@@ -55,6 +55,7 @@ fn lockdown_reports_every_prop_as_missing_without_game_content() {
     let (content, warning) = map_search_path(&bsp, SearchPath::default());
     assert_eq!(warning, None);
     let options = SolidOptions {
+        dynamic_props: true,
         loose_props: true,
         ..SolidOptions::default()
     };

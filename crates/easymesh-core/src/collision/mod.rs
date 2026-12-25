@@ -103,8 +103,11 @@ pub struct SolidOptions {
     /// Props that are part of the map itself.
     pub static_props: bool,
     /// Props that are entities but stay where they are, and doors made of props.
+    /// Off by default: Valve's generator explores a map as if props that are
+    /// entities were not there, so this goes beyond what the game does.
     pub dynamic_props: bool,
-    /// Props that can be pushed around.
+    /// Props that can be pushed around. Off by default, and beyond what the game
+    /// does, like `dynamic_props`.
     pub loose_props: bool,
 }
 
@@ -113,7 +116,7 @@ impl Default for SolidOptions {
         SolidOptions {
             brush_entities: true,
             static_props: true,
-            dynamic_props: true,
+            dynamic_props: false,
             loose_props: false,
         }
     }
