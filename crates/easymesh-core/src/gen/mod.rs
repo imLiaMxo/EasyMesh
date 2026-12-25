@@ -1,6 +1,7 @@
 //! Builds a navigation mesh by exploring a map, as `nav_generate` does.
 
 pub mod area;
+pub mod build;
 pub mod node;
 pub mod options;
 pub mod sample;
@@ -9,6 +10,7 @@ pub mod seed;
 use glam::{vec3, Vec3};
 
 pub use area::{Area, AreaStore};
+pub use build::build_areas;
 pub use node::{snap_to_grid, Node, NodeId, NodeStore};
 pub use options::{GenOptions, HullOptions};
 pub use sample::Sampler;
