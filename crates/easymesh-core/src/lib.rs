@@ -4,6 +4,7 @@ pub mod bsp;
 pub mod collision;
 pub mod content;
 pub mod gen;
+mod lzma;
 pub mod nav;
 pub mod save;
 

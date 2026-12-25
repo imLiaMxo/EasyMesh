@@ -50,6 +50,8 @@ pub struct Bsp {
     /// Model 0 is the world; brush entities refer to the others by number.
     pub models: Vec<BspModel>,
     pub displacements: Vec<BspDisplacement>,
+    /// The zip archive of files packed into the map, or empty if it has none.
+    pub pakfile: Vec<u8>,
 }
 
 impl Bsp {
@@ -67,6 +69,8 @@ impl Bsp {
             brushes: geometry.brushes,
             models: geometry.models,
             displacements: geometry.displacements,
+            // The engine never compresses this lump, only the files in it.
+            pakfile: lumps.raw(lumps::LUMP_PAKFILE).to_vec(),
         })
     }
 }
@@ -267,6 +271,20 @@ mod tests {
         assert_eq!(packed.brushes.len(), 2);
         assert_eq!(packed.models[1].brushes, plain.models[1].brushes);
         assert_eq!(packed.displacements[0].verts, plain.displacements[0].verts);
+    }
+
+    #[test]
+    fn pakfile_is_the_raw_lump() {
+        for compress in [false, true] {
+            let map = sample().compress_lumps(compress);
+            assert!(Bsp::parse(&map.build()).unwrap().pakfile.is_empty());
+
+            let map = sample()
+                .compress_lumps(compress)
+                .packed_file("a.txt", b"hello");
+            let pakfile = Bsp::parse(&map.build()).unwrap().pakfile;
+            assert!(pakfile.starts_with(b"PK\x03\x04"));
+        }
     }
 
     #[test]

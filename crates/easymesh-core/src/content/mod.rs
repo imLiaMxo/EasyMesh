@@ -1,8 +1,10 @@
 //! Read-by-path access to game content, stacked from several sources.
 
 mod dir;
+mod zip;
 
 pub use dir::DirSource;
+pub use zip::ZipSource;
 
 /// Longest content path accepted, in bytes. Real Source paths stay well under
 /// this; the cap keeps names from untrusted files small.

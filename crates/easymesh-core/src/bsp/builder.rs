@@ -66,6 +66,8 @@ pub struct MapBuilder {
     /// The brushes of models 1 and up.
     models: Vec<Vec<Brush>>,
     displacements: Vec<Displacement>,
+    /// Name and contents of each packed file.
+    packed: Vec<(String, Vec<u8>)>,
     compress: bool,
 }
 
@@ -131,6 +133,13 @@ impl MapBuilder {
         self
     }
 
+    /// A file in the map's own archive, stored without compression.
+    pub fn packed_file(mut self, path: &str, bytes: &[u8]) -> Self {
+        self.packed.push((path.to_owned(), bytes.to_vec()));
+        self
+    }
+
+    /// Compresses every lump but the packed files, as the engine's tools do.
     pub fn compress_lumps(mut self, yes: bool) -> Self {
         self.compress = yes;
         self
@@ -143,6 +152,7 @@ impl MapBuilder {
         self.write_models(&mut lumps, &mut texinfo);
         self.write_displacements(&mut lumps, &mut texinfo);
         lumps[LUMP_TEXINFO] = texinfo.lump();
+        lumps[LUMP_PAKFILE] = zip_archive(&self.packed);
         write_file(&lumps, self.compress)
     }
 
@@ -332,7 +342,7 @@ fn write_file(lumps: &[Vec<u8>], compress: bool) -> Vec<u8> {
         if lump.is_empty() {
             continue;
         }
-        let (stored, uncompressed_size) = if compress {
+        let (stored, uncompressed_size) = if compress && i != LUMP_PAKFILE {
             (compressed(lump), lump.len() as u32)
         } else {
             (lump.clone(), 0)
@@ -355,6 +365,60 @@ fn write_file(lumps: &[Vec<u8>], compress: bool) -> Vec<u8> {
     file
 }
 
+/// A zip archive of stored `files`, or nothing if there are none.
+fn zip_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut archive = Vec::new();
+    let mut directory = Vec::new();
+    for (name, bytes) in files {
+        let header_offset = archive.len() as u32;
+        // The fields that both kinds of header have: version needed (1.0),
+        // flags, method, time, date, checksum, both sizes, length of the name
+        // and of the extra field.
+        let mut common = Vec::new();
+        put(&mut common, &[10_u16, 0, 0, 0, 0]);
+        put(&mut common, &[crc32(bytes)]);
+        put(&mut common, &[bytes.len() as u32; 2]);
+        put(&mut common, &[name.len() as u16, 0]);
+
+        archive.extend(b"PK\x03\x04");
+        archive.extend(&common);
+        archive.extend(name.as_bytes());
+        archive.extend(bytes);
+
+        directory.extend(b"PK\x01\x02");
+        // Version made by.
+        put(&mut directory, &[10_u16]);
+        directory.extend(&common);
+        // Comment length, disk, internal and external attributes.
+        put(&mut directory, &[0_u16, 0, 0]);
+        put(&mut directory, &[0, header_offset]);
+        directory.extend(name.as_bytes());
+    }
+
+    let directory_offset = archive.len() as u32;
+    archive.extend(&directory);
+    archive.extend(b"PK\x05\x06");
+    // This disk, the directory's disk, entries on this disk and in total.
+    let count = files.len() as u16;
+    put(&mut archive, &[0, 0, count, count]);
+    put(&mut archive, &[directory.len() as u32, directory_offset]);
+    // Comment length.
+    put(&mut archive, &[0_u16]);
+    archive
+}
+
+/// The CRC-32 that zip uses.
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
+        })
+    })
+}
+
 /// Wraps `data` the way Source stores a compressed lump.
 fn compressed(data: &[u8]) -> Vec<u8> {
     let mut lzma = Vec::new();
@@ -368,4 +432,16 @@ fn compressed(data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&header[..5]);
     out.extend_from_slice(stream);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The value that every description of this checksum gives as its check.
+    #[test]
+    fn crc32_gives_the_published_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
 }

@@ -1,11 +1,11 @@
 //! The file header, the lump directory and the records inside lumps.
 
 use std::borrow::Cow;
-use std::io::Read;
 
 use glam::Vec3;
 
 use super::BspError;
+use crate::lzma;
 
 pub(crate) const LUMP_ENTITIES: usize = 0;
 pub(crate) const LUMP_PLANES: usize = 1;
@@ -22,6 +22,7 @@ pub(crate) const LUMP_BRUSHES: usize = 18;
 pub(crate) const LUMP_BRUSHSIDES: usize = 19;
 pub(crate) const LUMP_DISPINFO: usize = 26;
 pub(crate) const LUMP_DISP_VERTS: usize = 33;
+pub(crate) const LUMP_PAKFILE: usize = 40;
 
 // Record sizes, including the padding the map compiler leaves in.
 pub(crate) const PLANE_SIZE: usize = 20;
@@ -140,6 +141,11 @@ impl<'a> Lumps<'a> {
         self.lump_versions[lump]
     }
 
+    /// The contents of lump `lump` as they are in the file.
+    pub fn raw(&self, lump: usize) -> &'a [u8] {
+        self.data[lump]
+    }
+
     /// The contents of lump `lump`, decompressed if it was stored with LZMA.
     /// Fails if they are longer than `max_size` bytes.
     pub fn lump(&self, lump: usize, max_size: usize) -> Result<Cow<'a, [u8]>, BspError> {
@@ -196,17 +202,10 @@ fn slice_of(bytes: &[u8], entry: usize) -> Option<&[u8]> {
 fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     let actual_size = u32_at(data, 4)?;
     let packed_size = u32_at(data, 8)? as usize;
-    let properties = data.get(12..LZMA_HEADER_SIZE)?;
+    let properties = data.get(12..LZMA_HEADER_SIZE)?.try_into().ok()?;
     let stream = data.get(LZMA_HEADER_SIZE..LZMA_HEADER_SIZE.checked_add(packed_size)?)?;
 
-    // The classic .lzma header: the properties and a 64-bit unpacked size.
-    let mut header = [0; 13];
-    header[..5].copy_from_slice(properties);
-    header[5..].copy_from_slice(&u64::from(actual_size).to_le_bytes());
-
-    let mut out = Vec::new();
-    lzma_rs::lzma_decompress(&mut header.as_slice().chain(stream), &mut out).ok()?;
-    (out.len() == actual_size as usize).then_some(out)
+    lzma::decompress(properties, actual_size, stream)
 }
 
 /// The little-endian `u32` at `offset`, if `data` is long enough.
