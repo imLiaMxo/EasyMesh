@@ -37,6 +37,10 @@ const AXES: [Vec3; 6] = [
 /// How far outside a plane a corner may lie through rounding.
 const CORNER_EPSILON: f32 = 0.03125;
 
+/// Finding the corners of a brush takes time with the fourth power of its
+/// sides, so above this many its extent is read off the axial sides.
+const MAX_SIDES_FOR_CORNERS: usize = 64;
+
 impl Brush {
     pub fn from_box(mins: Vec3, maxs: Vec3, contents: u32) -> Brush {
         let sides = AXES
@@ -103,13 +107,40 @@ impl Brush {
         }
     }
 
+    /// A brush made of a map file's sides, kept as they are. `None` if they
+    /// enclose nothing, or if there are too many to work out what they enclose.
+    pub(super) fn from_sides(sides: Vec<BrushSide>, contents: u32) -> Option<Brush> {
+        let shape: Vec<_> = sides.iter().filter(|s| !s.bevel).cloned().collect();
+        let (mins, maxs) = if shape.len() <= MAX_SIDES_FOR_CORNERS {
+            bounds(&shape)?
+        } else {
+            axial_bounds(&sides)?
+        };
+        Some(Brush {
+            sides,
+            contents,
+            mins,
+            maxs,
+        })
+    }
+
+    /// The brush shifted by `offset`, or `None` if that takes it out of the
+    /// range of numbers.
+    pub(super) fn moved_by(mut self, offset: Vec3) -> Option<Brush> {
+        for side in &mut self.sides {
+            side.dist += side.normal.dot(offset);
+        }
+        self.mins += offset;
+        self.maxs += offset;
+        (self.mins.is_finite() && self.maxs.is_finite()).then_some(self)
+    }
+
     /// Moves the box `mins..maxs` from `start` to `end` and records in `trace`
     /// where it hits this brush, unless `trace` already holds an earlier hit.
     /// `start_solid` and `all_solid` are only ever set, never cleared.
     ///
     /// A hit replaces the rest of the trace, so `entity` becomes `None`: a
     /// caller that knows the brush's entity fills it in afterwards.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the collision world"))]
     pub(crate) fn sweep(&self, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3, trace: &mut Trace) {
         if self.sides.is_empty() {
             return;
@@ -198,6 +229,22 @@ fn bounds(sides: &[BrushSide]) -> Option<(Vec3, Vec3)> {
             }
         }
     }
+    mins.cmplt(maxs).all().then_some((mins, maxs))
+}
+
+/// The extent that the sides facing along the axes leave, or `None` if one of
+/// the six directions has no such side or they leave no room.
+fn axial_bounds(sides: &[BrushSide]) -> Option<(Vec3, Vec3)> {
+    let reach = |normal: Vec3| {
+        let facing = sides.iter().filter(|s| s.normal == normal);
+        facing.map(|s| s.dist).reduce(f32::min)
+    };
+    let maxs = Vec3::new(reach(Vec3::X)?, reach(Vec3::Y)?, reach(Vec3::Z)?);
+    let mins = -Vec3::new(
+        reach(Vec3::NEG_X)?,
+        reach(Vec3::NEG_Y)?,
+        reach(Vec3::NEG_Z)?,
+    );
     mins.cmplt(maxs).all().then_some((mins, maxs))
 }
 
@@ -503,5 +550,66 @@ mod tests {
             let (start, end) = (vec3(-1., -1., 50.), vec3(-1., -1., -100.));
             assert_eq!(sweep(&brush, start, end, MINS, MAXS), Trace::miss(end));
         }
+    }
+
+    /// An upright prism with `count` slanted walls around the z axis.
+    fn prism(count: usize) -> Vec<BrushSide> {
+        let wall = |i| {
+            let angle = (i as f32 + 0.5) / count as f32 * std::f32::consts::TAU;
+            (vec3(angle.cos(), angle.sin(), 0.), 64.0)
+        };
+        let caps = [(Vec3::Z, 32.0), (Vec3::NEG_Z, 0.0)];
+        let planes = (0..count).map(wall).chain(caps);
+        let side = |(normal, dist)| BrushSide {
+            normal,
+            dist,
+            surface_flags: 0,
+            bevel: false,
+        };
+        planes.map(side).collect()
+    }
+
+    #[test]
+    fn many_sided_brush_takes_its_extent_from_the_axial_bevels() {
+        assert!(Brush::from_sides(prism(500), 1).is_none());
+        let mut sides = prism(500);
+        for normal in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y] {
+            sides.push(BrushSide {
+                normal,
+                dist: 65.0,
+                surface_flags: 0,
+                bevel: true,
+            });
+        }
+        let brush = Brush::from_sides(sides, 1).unwrap();
+        assert_eq!(brush.sides.len(), 506);
+        assert_eq!(brush.mins, vec3(-65., -65., 0.));
+        assert_eq!(brush.maxs, vec3(65., 65., 32.));
+    }
+
+    #[test]
+    fn extent_of_few_sides_ignores_loose_bevels() {
+        let mut sides = prism(6);
+        sides.push(BrushSide {
+            normal: Vec3::X,
+            dist: 500.0,
+            surface_flags: 0,
+            bevel: true,
+        });
+        let brush = Brush::from_sides(sides, 1).unwrap();
+        assert!(brush.maxs.x < 75.0);
+    }
+
+    #[test]
+    fn moved_brush_keeps_its_shape() {
+        let offset = vec3(100., -20., 7.);
+        let moved = diamond(Vec3::ZERO).moved_by(offset).unwrap();
+        let expected = diamond(offset);
+        assert_close(moved.mins, expected.mins, 1e-3);
+        assert_close(moved.maxs, expected.maxs, 1e-3);
+        for (a, b) in moved.sides.iter().zip(&expected.sides) {
+            assert!(a.normal == b.normal && (a.dist - b.dist).abs() < 1e-3);
+        }
+        assert!(floor().moved_by(Vec3::splat(f32::MAX) * 2.0).is_none());
     }
 }

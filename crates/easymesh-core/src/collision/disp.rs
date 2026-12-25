@@ -63,14 +63,12 @@ impl DispMesh {
         })
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the collision world"))]
     pub(crate) fn triangles(&self) -> &[[Vec3; 3]] {
         &self.triangles
     }
 
     /// Like `sweep_box_triangle` for the triangle at `index`, and fills in the
     /// contents and surface flags of a hit.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the collision world"))]
     pub(crate) fn sweep(
         &self,
         index: usize,
