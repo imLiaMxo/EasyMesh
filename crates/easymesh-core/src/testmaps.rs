@@ -19,8 +19,8 @@ pub fn empty_room() -> MapBuilder {
 
 /// `empty_room` with an `info_player_start` at (-100, 0, 1).
 ///
-/// That is open floor in the maps below that add something over x >= 0. In
-/// `ramp_room` it is the foot of the ramp, a fraction of a unit up.
+/// That is open floor in the maps below too, which add things over x >= 0 or
+/// y >= 25.
 pub fn flat_room() -> MapBuilder {
     empty_room().entity(&[("classname", "info_player_start"), ("origin", "-100 0 1")])
 }
@@ -30,12 +30,12 @@ pub fn two_levels(step: f32) -> MapBuilder {
     flat_room().solid_box(vec3(0.0, -200.0, 0.0), vec3(200.0, 200.0, step))
 }
 
-/// `flat_room` with a ramp over y >= 0 that rises toward +Y from the floor.
+/// `flat_room` with a ramp over y >= 25 that rises toward +Y from the floor.
 /// `normal_z` is the upward part of its surface normal.
 pub fn ramp_room(normal_z: f32) -> MapBuilder {
     let slope = vec3(0.0, -(1.0 - normal_z * normal_z).sqrt(), normal_z);
     let sides = [
-        (slope, 0.0),
+        (slope, slope.y * 25.0),
         (Vec3::NEG_Z, 0.0),
         (Vec3::Y, 200.0),
         (Vec3::X, 200.0),

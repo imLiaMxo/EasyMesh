@@ -483,6 +483,9 @@ pub(crate) fn check_cliff(
 /// The height and normal of the highest ground below `pos`, or up to 100 above
 /// it, that has half a player's height of room. If nothing is below, this is a
 /// point far down.
+///
+/// `None` means that everything there is solid. Where the engine goes on
+/// regardless, it does so with a height of 0 and a normal that points up.
 pub(crate) fn get_ground_height(
     world: &World,
     opts: &GenOptions,
@@ -686,9 +689,11 @@ mod tests {
         let opts = GenOptions::default();
         let mut s = Sampler::new(&world, &opts, vec![seed_at(&world, 0.0, 0.0)], Vec::new());
         assert!(s.nodes().is_empty());
-        // The seed itself and the node to its north.
+        // The seed itself and the node to its north, which need not look back.
         assert!(s.step());
         assert_eq!(s.nodes().len(), 2);
+        assert_eq!(s.nodes().get(NodeId(0)).visited, bit(Dir::North));
+        assert_eq!(s.nodes().get(NodeId(1)).visited, bit(Dir::South));
         assert!(s.step());
         assert_eq!(s.nodes().len(), 3);
     }
@@ -786,35 +791,173 @@ mod tests {
         assert!(all(&n).iter().all(|n| n.pos.z < 1.0));
     }
 
-    // Both ways the box front is 0.45 ahead of the position and stops 1/32
-    // short of the fence.
+    // The platform is 8 x 15 nodes and the floor beside it 7 x 15. The walls
+    // are 256 high, so from 56 up they can just be climbed. On a wall, only the
+    // two nodes next to a corner of the room have floor diagonally next to
+    // them, which makes four at the platform's two corners.
     #[test]
-    fn a_fence_between_two_nodes_is_remembered() {
-        let map = flat_room().solid_box(vec3(10., -200., 0.), vec3(14., 200., 50.));
-        let n = sample(map);
-        assert_eq!(n.len(), 225);
-        let (near, far) = (node_at(&n, 0., 0., 0.), node_at(&n, 25., 0., 0.));
-        for (node, dir, start, end) in [
-            (near, Dir::East, 9.52, 14.48),
-            (far, Dir::West, 10.52, 15.48),
-        ] {
-            let d = dir as usize;
-            assert!(node.to[d].is_some());
-            assert!((50.0..=51.0).contains(&node.obstacle_height[d]));
-            assert!((node.obstacle_start[d] - start).abs() < 0.01);
-            assert!((node.obstacle_end[d] - end).abs() < 0.01);
+    fn climbs_of_up_to_200_are_made() {
+        assert_eq!(sample(two_levels(55.0)).len(), 225);
+        let n = sample(two_levels(56.0));
+        assert_eq!(n.len(), 225 + 4);
+        for (x, y) in [(175., 200.), (200., 175.), (175., -200.), (200., -175.)] {
+            node_at(&n, x, y, 256.0);
         }
     }
 
+    // Under a slab at 60 a fence of the same height leaves no way across. The
+    // slab's top at 76 is low enough to climb to, but the slab itself is in the
+    // way up. That leaves x from -175 to 0.
+    #[test]
+    fn a_climb_needs_headroom() {
+        let map = flat_room()
+            .solid_box(vec3(-200., -200., 60.), vec3(200., 200., 76.))
+            .solid_box(vec3(10., -200., 0.), vec3(14., 200., 60.));
+        let n = sample(map);
+        assert_eq!(n.len(), 8 * 15);
+        // The seed is only checked once a neighbour links to it.
+        for node in all(&n) {
+            assert!(is_marked_crouch(node) && node.crouch == [true; 4]);
+        }
+    }
+
+    /// Checks the links between the nodes at x and x + 25 in every row, given
+    /// what is in the way going east. Pairs are for the western and the eastern
+    /// node; `felt` is where the obstacle begins and ends.
+    fn assert_obstacle(n: &NodeStore, x: f32, z: (f32, f32), height: (f32, f32), felt: (f32, f32)) {
+        for row in -7..=7 {
+            let y = 25.0 * row as f32;
+            let west = node_at(n, x, y, z.0);
+            let east = node_at(n, x + 25.0, y, z.1);
+            for (node, dir, height, start, end) in [
+                (west, Dir::East, height.0, felt.0, felt.1),
+                (east, Dir::West, height.1, 25.0 - felt.1, 25.0 - felt.0),
+            ] {
+                let d = dir as usize;
+                assert!(node.to[d].is_some(), "{dir:?} at {y}");
+                assert!(
+                    (node.obstacle_height[d] - height).abs() < 1e-3,
+                    "{dir:?} at {y}"
+                );
+                assert!((node.obstacle_start[d] - start).abs() < 1e-3);
+                assert!((node.obstacle_end[d] - end).abs() < 1e-3);
+            }
+        }
+    }
+
+    // The box is 0.45 ahead of its position on either side and stops 1/32
+    // short, so an obstacle from 10 to 14 is felt from 9.51875 to 14.48125.
+    // Nodes are 1/32 above the floor, so climbing exactly its height is enough.
+    const FELT: (f32, f32) = (9.51875, 14.48125);
+
+    #[test]
+    fn obstacles_between_two_nodes_are_remembered() {
+        // The lower one is within a jump, but too high to walk over.
+        for height in [30.0, 50.0] {
+            let map = flat_room().solid_box(vec3(10., -200., 0.), vec3(14., 200., height));
+            let n = sample(map);
+            assert_eq!(n.len(), 225);
+            assert_obstacle(&n, 0.0, (0.0, 0.0), (height, height), FELT);
+        }
+    }
+
+    // A kerb from 6 to 18 with a narrower fence on it.
+    #[test]
+    fn an_obstacle_is_measured_at_its_top() {
+        let map = flat_room()
+            .solid_box(vec3(6., -200., 0.), vec3(18., 200., 30.))
+            .solid_box(vec3(10., -200., 30.), vec3(14., 200., 60.));
+        assert_obstacle(&sample(map), 0.0, (0.0, 0.0), (60.0, 60.0), FELT);
+    }
+
+    // The fence is 80 above the floor and 50 above the platform. It is 11 to 15
+    // from the nodes at x = -25.
+    #[test]
+    fn an_obstacle_is_lower_seen_from_higher_ground() {
+        let map = two_levels(30.0).solid_box(vec3(-14., -200., 0.), vec3(-10., 200., 80.));
+        let felt = (FELT.0 + 1.0, FELT.1 + 1.0);
+        assert_obstacle(&sample(map), -25.0, (0.0, 30.0), (80.0, 50.0), felt);
+    }
+
+    #[test]
+    fn only_nodes_of_similar_height_are_linked_back_unseen() {
+        /// The first node on the platform, as it is when it is added.
+        fn first_up(step: f32) -> Node {
+            let (world, seeds) = load_with_seeds(two_levels(step));
+            let opts = GenOptions::default();
+            let mut s = Sampler::new(&world, &opts, seeds, Vec::new());
+            loop {
+                assert!(s.step(), "the platform is reached");
+                let newest = s.nodes().iter_newest_first().next().unwrap();
+                if s.nodes().get(newest).pos.x == 0.0 {
+                    return s.nodes().get(newest).clone();
+                }
+            }
+        }
+        let near = first_up(40.0);
+        assert_eq!(near.visited, bit(Dir::West));
+        assert_eq!(near.to[Dir::West as usize], near.parent);
+        let far = first_up(60.0);
+        assert_eq!((far.visited, far.to), (0, [None; 4]));
+    }
+
+    // At y = 100 the box's uphill edge is 75.45 along the ramp, which is 43.6
+    // high there. From y = 175, 86.9 up, the wall tops at the ramp's two
+    // corners can be climbed to, as in `climbs_of_up_to_200_are_made`.
     #[test]
     fn gentle_ramp_is_sampled_and_steep_ramp_is_not() {
         let gentle = sample(ramp_room(0.866));
-        // The ramp is 57.7 high at y = 100.
-        let on_ramp = node_at(&gentle, 50.0, 100.0, 58.0);
+        assert_eq!(gentle.len(), 225 + 4);
+        let on_ramp = node_at(&gentle, 50.0, 100.0, 43.6);
+        assert!((on_ramp.pos.z - 43.6).abs() < 0.1);
         assert!((on_ramp.normal.z - 0.866).abs() < 1e-3);
+        // Only y from -175 to 0 is left, not even the foot at y = 25.
         let steep = sample(ramp_room(0.6));
-        assert!(steep.len() > 100);
-        assert!(all(&steep).iter().all(|n| n.pos.z <= 20.0));
+        assert_eq!(steep.len(), 15 * 8);
+        assert!(all(&steep).iter().all(|n| n.pos.y <= 0.0));
+    }
+
+    // A small wedge under the node at (100, 0). It is low enough to step onto
+    // from every side, so only its slope keeps the node out.
+    #[test]
+    fn one_steep_spot_leaves_one_node_out() {
+        let sides = |normal_z: f32| {
+            let slope = vec3(-(1.0 - normal_z * normal_z).sqrt(), 0.0, normal_z);
+            [
+                (slope, slope.x * 95.0),
+                (Vec3::NEG_Z, 0.0),
+                (Vec3::X, 105.0),
+                (Vec3::Y, 5.0),
+                (Vec3::NEG_Y, 5.0),
+            ]
+        };
+        let with_wedge = |normal_z| sample(flat_room().brush(&sides(normal_z), CONTENTS_SOLID));
+        let steep = with_wedge(0.6);
+        assert_eq!(steep.len(), 224);
+        assert_eq!(steep.find(vec3(100.0, 0.0, 7.0)), None);
+        assert_eq!(with_wedge(0.8).len(), 225);
+    }
+
+    // Beyond a kerb that has to be stepped over, the ground is 100 lower. The
+    // limit of 50 only counts for the first drop, which is at the kerb.
+    #[test]
+    fn the_drop_limit_counts_before_the_first_step_up() {
+        let reached = |kerb: bool, z_limit| {
+            let mut map = MapBuilder::new()
+                .solid_box(vec3(-50., -50., -116.), vec3(14., 50., 0.))
+                .solid_box(vec3(14., -50., -116.), vec3(50., 50., -100.));
+            if kerb {
+                map = map.solid_box(vec3(10., -50., 0.), vec3(14., 50., 15.));
+            }
+            let (_, world) = load(map);
+            let (start, end) = (vec3(0., 0., 0.03125), vec3(25., 0., 0.03125));
+            let opts = GenOptions::default();
+            let (walkable, last) = trace_adjacent_node(&world, &opts, start, end, z_limit);
+            walkable.then_some(last.endpos.z.round())
+        };
+        assert_eq!(reached(false, 50.0), None);
+        assert_eq!(reached(false, 150.0), Some(-100.0));
+        assert_eq!(reached(true, 50.0), Some(-100.0));
     }
 
     // Room is looked for 16 to each side, so nodes a step away from the
@@ -967,6 +1110,36 @@ mod tests {
         assert!((top.pos.z - 250.0).abs() < 0.1);
         assert_eq!((top.normal, top.parent), (Vec3::Z, None));
         assert!(nodes.iter().any(|n| n.pos.x == 175.0 && n.pos.z > 249.0));
+    }
+
+    // The spots around the ladder that are west of the partition are known.
+    // The first one that is not is a step to the east, behind the partition.
+    // Unlike walking, this search is stopped by doors.
+    #[test]
+    fn ladder_ends_are_not_searched_through_walls_or_doors() {
+        let partition = (vec3(4., -200., 0.), vec3(8., 200., 256.), CONTENTS_SOLID);
+        let search = |class: Option<&str>| {
+            let map = match class {
+                Some(class) => empty_room().brush_entity(&[("classname", class)], &[partition]),
+                None => empty_room(),
+            };
+            let (_, world) = load(map);
+            let opts = GenOptions::default();
+            let mut s = Sampler::new(&world, &opts, Vec::new(), Vec::new());
+            for (x, y) in [(0., 0.), (0., -25.), (0., 25.), (-25., 0.)]
+                .into_iter()
+                .chain([(0., -50.), (0., 50.), (-50., 0.)])
+            {
+                let ground = seed_at(&world, x, y);
+                s.nodes.add(ground.pos, ground.normal, None, false);
+            }
+            // The search is centred 16 in front of this, at x = -11.
+            let found = s.search_ladder_end(vec3(5.0, 0.0, 1.0), Dir::West);
+            found.map(|(pos, _)| pos.truncate())
+        };
+        assert_eq!(search(None), Some(vec2(25.0, 0.0)));
+        assert_eq!(search(Some("func_wall")), None);
+        assert_eq!(search(Some("func_door")), None);
     }
 
     #[test]
