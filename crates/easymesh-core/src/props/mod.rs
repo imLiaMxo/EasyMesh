@@ -72,10 +72,17 @@ pub struct LoadReport {
     pub loose_props: usize,
     /// Models, why props with them are not in the world, and how many there are.
     /// In order of model, then reason. Props that were not asked for or are not
-    /// solid are not in here, nor are those that a warning says were left out.
+    /// solid are not in here, nor are those in `left_out`.
     pub skipped: Vec<(String, SkipReason, usize)>,
+    /// How many more props are not in the world because a limit was reached,
+    /// which a warning explains.
+    pub left_out: usize,
     /// How many collision pieces in the world are only the box around the piece.
     pub boxed_pieces: usize,
+    /// How many of the models in use have a collision file of which parts could
+    /// not be read or are not solid shapes. Their props are in the world, with
+    /// what is left.
+    pub damaged_models: usize,
     /// Things that concern the props as a whole, for the user to read.
     pub warnings: Vec<String>,
 }

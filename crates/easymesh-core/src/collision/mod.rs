@@ -242,8 +242,10 @@ impl World {
         } = loader;
         if let Some(outcome) = props.map(PropLoader::finish) {
             report.skipped = outcome.skipped;
+            report.left_out = outcome.left_out;
             report.boxed_pieces = outcome.boxed_pieces;
-            report.warnings.extend(outcome.warning);
+            report.damaged_models = outcome.damaged_models;
+            report.warnings.extend(outcome.warnings);
         }
 
         let meshes: Vec<_> = bsp

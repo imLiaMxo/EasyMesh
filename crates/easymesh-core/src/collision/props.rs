@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::content::{ContentError, ContentPath, SearchPath};
+use crate::content::{ContentPath, SearchPath};
 use crate::props::{
     box_to_brush, piece_to_brush, read_collision, read_model_header, ConvexPiece, Hull,
     ModelHeader, Placement, PropSolid, SkipReason,
@@ -23,9 +23,11 @@ pub(super) struct Limits {
     /// about 10 sides if the prop is only turned about the vertical axis, and
     /// about 30 if it is tilted.
     pub sides: usize,
-    /// In steps as in `conversion_work`, so that no map keeps this busy for much
-    /// more than half a minute. A real piece counts for some twenty thousand, so
-    /// real props run into the limit on brushes first.
+    /// In steps as in `conversion_work`, for converting pieces and for files that
+    /// can be read. All of it takes about half a minute. What a file costs that
+    /// turns out unreadable cannot be known, so that is not in here: see
+    /// `MAX_FAILED_READS`, which can add about a minute. A real piece counts for
+    /// some twenty thousand, so real props run into the limit on brushes first.
     pub work: u64,
     /// Memory for the shapes of all the different models. Those of common props
     /// take some ten kilobytes each.
@@ -48,6 +50,16 @@ const LOOKUP_WORK: u64 = 100_000;
 /// The work of reading a byte of a file, which may be compressed.
 const BYTE_WORK: u64 = 16;
 
+/// How often a source may fail to deliver a file that it has. After that, no
+/// source is asked for any more files.
+///
+/// A small damaged archive can have thousands of files that each unpack to
+/// `MAX_CONTENT_FILE` before the damage shows, which takes about a second, and a
+/// source does not tell how far it got. So this alone limits the time for them,
+/// to that of 64 such files. Archives that are in order never fail, and one that
+/// fails this often has little to offer.
+const MAX_FAILED_READS: usize = 64;
+
 /// Takes `amount` from `left`. If that is too little, the props stop there.
 fn take<T: Copy + PartialOrd + std::ops::SubAssign>(
     left: &mut T,
@@ -66,6 +78,8 @@ enum Refusal {
     Skip(SkipReason),
     /// Nor is any after it: the map needs more of this than is allowed.
     Stop(&'static str),
+    /// Its files were not looked for, after `MAX_FAILED_READS`.
+    Unresolved,
 }
 
 impl From<SkipReason> for Refusal {
@@ -106,13 +120,21 @@ pub(super) struct PropLoader<'a> {
     boxed_pieces: usize,
     /// What there was too much of, and how many props that leaves out.
     stopped: Option<(&'static str, usize)>,
+    /// How often a source has failed, at most `MAX_FAILED_READS`.
+    failed_reads: usize,
+    /// How many props are left out because of that.
+    unresolved: usize,
+    /// How many models are used although parts of their shape are missing.
+    damaged_models: usize,
 }
 
 /// What became of the props, but for how many were placed.
 pub(super) struct Outcome {
     pub skipped: Vec<(String, SkipReason, usize)>,
+    pub left_out: usize,
     pub boxed_pieces: usize,
-    pub warning: Option<String>,
+    pub damaged_models: usize,
+    pub warnings: Vec<String>,
 }
 
 impl<'a> PropLoader<'a> {
@@ -126,6 +148,9 @@ impl<'a> PropLoader<'a> {
             skipped: BTreeMap::new(),
             boxed_pieces: 0,
             stopped: None,
+            failed_reads: 0,
+            unresolved: 0,
+            damaged_models: 0,
         }
     }
 
@@ -164,22 +189,43 @@ impl<'a> PropLoader<'a> {
                 *self.skipped.entry((name.to_owned(), reason)).or_default() += 1;
             }
             Refusal::Stop(what) => self.stopped = Some((what, 1)),
+            Refusal::Unresolved => self.unresolved += 1,
         }
         false
     }
 
     pub fn finish(self) -> Outcome {
+        let mut warnings = Vec::new();
+        if self.damaged_models > 0 {
+            warnings.push(match self.damaged_models {
+                1 => "parts of the collision shape of 1 model are missing or damaged".to_owned(),
+                n => format!("parts of the collision shapes of {n} models are missing or damaged"),
+            });
+        }
+        let props_were = |count| match count {
+            1 => "1 prop was".to_owned(),
+            n => format!("{n} props were"),
+        };
+        if self.unresolved > 0 {
+            warnings.push(format!(
+                "{} left out, because {MAX_FAILED_READS} files with models could not be read \
+                 and no more were tried",
+                props_were(self.unresolved)
+            ));
+        }
+        if let Some((what, count)) = self.stopped {
+            warnings.push(format!(
+                "{} left out, because the props of this map need more {what} than is allowed",
+                props_were(count)
+            ));
+        }
         let skipped = self.skipped.into_iter();
         Outcome {
             skipped: skipped.map(|((m, reason), n)| (m, reason, n)).collect(),
+            left_out: self.unresolved + self.stopped.map_or(0, |(_, count)| count),
             boxed_pieces: self.boxed_pieces,
-            warning: self.stopped.map(|(what, count)| {
-                let props = if count == 1 { "prop was" } else { "props were" };
-                format!(
-                    "{count} {props} left out, because the props of this map need more {what} \
-                     than is allowed"
-                )
-            }),
+            damaged_models: self.damaged_models,
+            warnings,
         }
     }
 
@@ -221,8 +267,8 @@ impl<'a> PropLoader<'a> {
             brushes.push(SolidBrush { brush, owner });
         });
         let result = match result {
-            Err(Refusal::Stop(what)) => return Err(Refusal::Stop(what)),
             Err(Refusal::Skip(reason)) => Err(reason),
+            Err(other) => return Err(other),
             Ok(_) if brushes.len() == first => Err(SkipReason::NoUsablePieces),
             Ok(boxed) => Ok(Placed {
                 first,
@@ -281,7 +327,7 @@ impl<'a> PropLoader<'a> {
         let header = match self.read(path, SkipReason::ModelNotFound) {
             Ok(bytes) => read_model_header(&bytes).map_err(SkipReason::ModelUnreadable),
             Err(Refusal::Skip(reason)) => Err(reason),
-            Err(stop) => return Err(stop),
+            Err(other) => return Err(other),
         };
         let number = self.models.len();
         self.models.push(Model {
@@ -301,7 +347,7 @@ impl<'a> PropLoader<'a> {
         let pieces = match self.read_pieces(model) {
             Ok(pieces) => Ok(pieces),
             Err(Refusal::Skip(reason)) => Err(reason),
-            Err(stop) => return Err(stop),
+            Err(other) => return Err(other),
         };
         self.models[model].pieces = Some(pieces);
         Ok(())
@@ -316,7 +362,11 @@ impl<'a> PropLoader<'a> {
         if collision.checksum != checksum {
             return Err(SkipReason::ChecksumMismatch.into());
         }
-        // The other solids belong to moving parts.
+        let is_damaged = collision.partly_read_solids > 0 || collision.dropped_pieces > 0;
+        // Only solid 0 is used. The others belong to moving parts: a prop_dynamic
+        // whose model has several collides in the engine with a separate entity
+        // for each, which follows a bone. That is not done here. It concerns only
+        // props that are off by default.
         let pieces = collision.solids.into_iter().next().unwrap_or_default();
         if pieces.is_empty() {
             return Err(SkipReason::NoUsablePieces.into());
@@ -324,25 +374,36 @@ impl<'a> PropLoader<'a> {
         let size = |p: &ConvexPiece| size_of_val(&p.points[..]) + size_of_val(&p.triangles[..]);
         let size = pieces.iter().map(size).sum();
         take(&mut self.limits.shape_bytes, size, "memory")?;
+        self.damaged_models += usize::from(is_damaged);
         Ok(pieces)
     }
 
+    /// Like `SearchPath::read`, but counts every source that fails, even if a
+    /// later one has the file.
     fn read(&mut self, path: &ContentPath, missing: SkipReason) -> Result<Vec<u8>, Refusal> {
         take(&mut self.limits.work, LOOKUP_WORK, "work")?;
-        let unreadable = |error: ContentError| {
-            SkipReason::ContentUnreadable(format!("{}: {error}", path.as_str()))
-        };
-        let (bytes, _) = self
-            .content
-            .read(path)
-            .map_err(unreadable)?
-            .ok_or(missing)?;
-        take(
-            &mut self.limits.work,
-            bytes.len() as u64 * BYTE_WORK,
-            "work",
-        )?;
-        Ok(bytes)
+        let mut first_error = None;
+        for source in self.content.sources() {
+            if self.failed_reads == MAX_FAILED_READS {
+                return Err(Refusal::Unresolved);
+            }
+            match source.read(path) {
+                Ok(Some(bytes)) => {
+                    let work = bytes.len() as u64 * BYTE_WORK;
+                    take(&mut self.limits.work, work, "work")?;
+                    return Ok(bytes);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.failed_reads += 1;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(Refusal::Skip(match first_error {
+            Some(error) => SkipReason::ContentUnreadable(format!("{}: {error}", path.as_str())),
+            None => missing,
+        }))
     }
 }
 
@@ -370,12 +431,15 @@ fn conversion_work(piece: &ConvexPiece) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use glam::{vec3, Vec3};
 
     use super::*;
     use crate::bsp::{Bsp, MapBuilder};
     use crate::collision::{SolidOptions, World};
-    use crate::content::map_search_path;
+    use crate::content::{map_search_path, ContentError, Source};
     use crate::props::{write_mdl, write_phy, LoadReport};
     use crate::testmaps::box_piece;
 
@@ -446,6 +510,7 @@ mod tests {
                  allowed"
             );
             assert_eq!(report.warnings, [expected]);
+            assert_eq!(report.left_out, 3);
         }
 
         // These stop before the first one.
@@ -504,5 +569,137 @@ mod tests {
         assert_eq!(owners, [None, None, Some(1), Some(1)]);
         let bounds = |i: usize| (world.brushes[i].brush.mins, world.brushes[i].brush.maxs);
         assert_eq!((bounds(0), bounds(1)), (bounds(2), bounds(3)));
+    }
+
+    /// Fails for models whose name has `broken`, and lacks all others.
+    struct Damaged(Arc<AtomicUsize>);
+
+    impl Source for Damaged {
+        fn name(&self) -> &str {
+            "damaged"
+        }
+
+        fn contains(&self, path: &ContentPath) -> bool {
+            path.as_str().contains("broken")
+        }
+
+        fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+            if !self.contains(path) {
+                return Ok(None);
+            }
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(ContentError::Corrupt {
+                source_name: "damaged".to_owned(),
+                what: "bad entry",
+            })
+        }
+
+        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
+            Vec::new()
+        }
+    }
+
+    /// Has every file: a post for every model.
+    struct Complete;
+
+    impl Source for Complete {
+        fn name(&self) -> &str {
+            "complete"
+        }
+
+        fn contains(&self, _: &ContentPath) -> bool {
+            true
+        }
+
+        fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+            Ok(Some(if path.as_str().ends_with(".phy") {
+                write_phy(5, &[pieces()])
+            } else {
+                write_mdl(Vec3::ZERO, Vec3::ONE, 5)
+            }))
+        }
+
+        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
+            Vec::new()
+        }
+    }
+
+    /// A good model, then `count` different broken ones, then the good one again
+    /// and one that was not used before. Returns how often a read failed too.
+    fn with_broken(count: usize, complete: bool) -> (LoadReport, usize) {
+        let mut map = MapBuilder::new()
+            .packed_file(POST, &write_mdl(Vec3::ZERO, Vec3::ONE, 5))
+            .packed_file("models/post.phy", &write_phy(5, &[pieces()]))
+            .static_prop(POST, Vec3::ZERO, Vec3::ZERO, 6);
+        for i in 0..count {
+            let name = format!("models/broken{i}.mdl");
+            map = map.static_prop(&name, Vec3::ZERO, Vec3::ZERO, 6);
+        }
+        map = map.static_prop(POST, Vec3::ONE, Vec3::ZERO, 6).static_prop(
+            "models/new.mdl",
+            Vec3::ONE,
+            Vec3::ZERO,
+            6,
+        );
+        let bsp = Bsp::parse(&map.build()).unwrap();
+
+        let failures = Arc::new(AtomicUsize::new(0));
+        let mut rest = SearchPath::default();
+        rest.push(Box::new(Damaged(failures.clone())));
+        if complete {
+            rest.push(Box::new(Complete));
+        }
+        let (content, _) = map_search_path(&bsp, rest);
+        let (_, report) = World::from_bsp_with_content(&bsp, &content, &SolidOptions::default());
+        (report, failures.load(Ordering::Relaxed))
+    }
+
+    fn skipped(report: &LoadReport) -> usize {
+        report.skipped.iter().map(|(.., n)| n).sum()
+    }
+
+    #[test]
+    fn models_are_no_longer_tried_after_too_many_failed_reads() {
+        let (report, failures) = with_broken(300, false);
+        assert_eq!(failures, MAX_FAILED_READS);
+        // The good model was there already, so it can still be used.
+        assert_eq!(report.static_props, 2);
+        assert_eq!(skipped(&report), MAX_FAILED_READS);
+        let unreadable = |r: &SkipReason| matches!(r, SkipReason::ContentUnreadable(_));
+        assert!(report.skipped.iter().all(|(_, r, _)| unreadable(r)));
+        assert_eq!(report.left_out, 300 - MAX_FAILED_READS + 1);
+        assert_eq!(
+            report.warnings,
+            [
+                "237 props were left out, because 64 files with models could not be read and no \
+                 more were tried"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_few_failed_reads_leave_nothing_out() {
+        let (report, failures) = with_broken(MAX_FAILED_READS - 1, false);
+        assert_eq!(failures, MAX_FAILED_READS - 1);
+        // The new model is missing.
+        assert_eq!(skipped(&report), MAX_FAILED_READS);
+        assert_eq!((report.static_props, report.left_out), (2, 0));
+        assert!(report.warnings.is_empty());
+    }
+
+    /// Each broken model takes two failed reads, one for each of its files. The
+    /// last one allowed is final: no other source is asked for that file.
+    #[test]
+    fn failures_count_even_if_another_source_has_the_file() {
+        let (report, failures) = with_broken(300, true);
+        assert_eq!(failures, MAX_FAILED_READS);
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.static_props, 2 + MAX_FAILED_READS / 2 - 1);
+        assert_eq!(report.left_out, 300 - MAX_FAILED_READS / 2 + 2);
+        assert_eq!(report.warnings.len(), 1);
+
+        let (report, _) = with_broken(MAX_FAILED_READS / 2 - 1, true);
+        assert_eq!((report.left_out, skipped(&report)), (0, 0));
+        assert!(report.warnings.is_empty());
     }
 }

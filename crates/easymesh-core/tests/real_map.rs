@@ -3,8 +3,8 @@
 
 use easymesh_core::testmaps::{fnv1a, real_map};
 use easymesh_core::{
-    generate, map_search_path, write_nav, Bsp, GenOptions, GenOutput, NoControl, SearchPath,
-    SkipReason, SolidOptions, World,
+    generate, map_search_path, write_nav, Bsp, GenOptions, GenOutput, LoadReport, NoControl,
+    SearchPath, SkipReason, SolidOptions, World,
 };
 
 /// Of the file written with the default options. See
@@ -54,6 +54,14 @@ fn lockdown_reports_every_prop_as_missing_without_game_content() {
     let bsp = Bsp::parse(&bytes).unwrap();
     let (content, warning) = map_search_path(&bsp, SearchPath::default());
     assert_eq!(warning, None);
+    let placements = |report: &LoadReport| -> usize {
+        let skipped: usize = report.skipped.iter().map(|(.., n)| n).sum();
+        skipped + report.static_props + report.dynamic_props + report.loose_props
+    };
+    // The static props that are solid.
+    let (_, report) = World::from_bsp_with_content(&bsp, &content, &SolidOptions::default());
+    assert_eq!(placements(&report), 229);
+
     let options = SolidOptions {
         dynamic_props: true,
         loose_props: true,
@@ -73,8 +81,7 @@ fn lockdown_reports_every_prop_as_missing_without_game_content() {
     assert!(report.skipped.iter().all(|(_, reason, _)| missing(reason)));
     // 229 static props, 4 solid prop_dynamic, 100 prop_physics and 80
     // prop_physics_respawnable.
-    let count: usize = report.skipped.iter().map(|(.., n)| n).sum();
-    assert_eq!(count, 229 + 4 + 100 + 80);
+    assert_eq!(placements(&report), 229 + 4 + 100 + 80);
 
     let out = generate(&bsp, &world, &GenOptions::default(), &mut NoControl).unwrap();
     let mut nav = Vec::new();

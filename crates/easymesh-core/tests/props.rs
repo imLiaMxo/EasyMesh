@@ -559,6 +559,40 @@ fn pieces_replaced_by_boxes_are_counted_for_every_prop() {
     assert_eq!((report.static_props, report.boxed_pieces), (3, 3));
 }
 
+#[test]
+fn models_that_lost_part_of_their_shape_are_counted_once() {
+    let flat = ConvexPiece {
+        points: vec![Vec3::ZERO; 4],
+        triangles: vec![[0, 1, 2]],
+    };
+    let damaged = [pillar(), vec![flat.clone()]].concat();
+    let place = |map: MapBuilder, name| {
+        map.static_prop(name, Vec3::ZERO, Vec3::ZERO, 6)
+            .static_prop(name, Vec3::ONE, Vec3::ZERO, 6)
+    };
+    let mut map = model(flat_room(), PILLAR, pillar());
+    map = place(map, PILLAR);
+    // Nothing is left of this one, so it is skipped instead.
+    map = place(model(map, "models/gone.mdl", vec![flat]), "models/gone.mdl");
+    map = place(model(map, "models/a.mdl", damaged.clone()), "models/a.mdl");
+    let single = model(flat_room(), "models/a.mdl", damaged.clone());
+    let (_, report) = load(place(single, "models/a.mdl"));
+    assert_eq!((report.static_props, report.damaged_models), (2, 1));
+    assert_eq!(
+        report.warnings,
+        ["parts of the collision shape of 1 model are missing or damaged"]
+    );
+
+    let (_, report) = load(place(model(map, "models/b.mdl", damaged), "models/b.mdl"));
+    assert_eq!((report.static_props, report.damaged_models), (6, 2));
+    let gone = ("models/gone.mdl".to_owned(), SkipReason::NoUsablePieces, 2);
+    assert_eq!(report.skipped, [gone]);
+    assert_eq!(
+        report.warnings,
+        ["parts of the collision shapes of 2 models are missing or damaged"]
+    );
+}
+
 fn gen(bsp: &Bsp, world: &World) -> GenOutput {
     generate(bsp, world, &GenOptions::default(), &mut NoControl).unwrap()
 }

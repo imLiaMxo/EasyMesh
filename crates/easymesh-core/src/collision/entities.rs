@@ -349,7 +349,12 @@ mod tests {
             // Disabled is only hidden.
             let disabled = [("solid", "6"), ("StartDisabled", "1")];
             assert_eq!(prop(class, &disabled), collision);
-            for (flags, expected) in [("255", collision), ("256", None), ("320", None)] {
+            for (flags, expected) in [
+                ("255", collision),
+                ("512", collision),
+                ("256", None),
+                ("320", None),
+            ] {
                 let pairs = [("solid", "6"), ("spawnflags", flags)];
                 assert_eq!(prop(class, &pairs), expected, "{flags}");
             }
@@ -368,6 +373,8 @@ mod tests {
             let is = |role| Some((role, PropSolid::Collision));
             assert_eq!(prop(class, &[]), is(PropRole::Loose), "{class}");
             assert_eq!(role("256"), is(PropRole::Loose), "{class}");
+            // Every other flag.
+            assert_eq!(role("503"), is(PropRole::Loose), "{class}");
             assert_eq!(role("8"), is(PropRole::Fixed), "{class}");
             assert_eq!(role("264"), is(PropRole::Fixed), "{class}");
         }
