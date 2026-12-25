@@ -9,6 +9,7 @@ use std::time::Instant;
 use common::*;
 use easymesh_core::bsp::MapBuilder;
 use easymesh_core::collision::{CONTENTS_LADDER, CONTENTS_SOLID};
+use easymesh_core::testmaps::fnv1a;
 use easymesh_core::{
     generate, read_nav, write_nav, Bsp, GenControl, GenError, GenOptions, GenOutput, NavArea,
     NavAttr, NoControl, Phase, Progress, SolidOptions, World,
@@ -166,13 +167,6 @@ fn output_is_deterministic() {
     }
 }
 
-/// The 64-bit FNV-1a hash.
-fn digest(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 /// The written files have to be the same on every machine and in every version.
 /// If a digest is different, the output for the same map and options has changed.
 /// That must be deliberate, and the commit that updates the digest has to say
@@ -203,7 +197,7 @@ fn output_matches_the_pinned_digests() {
             0x5343_81a4_18fb_f19c,
         ),
     ] {
-        let found = digest(&nav_bytes(&gen_with(map, &opts, &mut NoControl).unwrap()));
+        let found = fnv1a(&nav_bytes(&gen_with(map, &opts, &mut NoControl).unwrap()));
         assert_eq!(found, pinned, "{name}: the digest is now {found:#018x}");
     }
 }

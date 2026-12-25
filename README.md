@@ -38,7 +38,7 @@ The output is refused if it is the map itself or ends in `.bsp`. The new mesh is
 
 If generation or writing fails, the existing file is still there unchanged. If the tool is killed or the power fails, the output is either the old file or the complete new one, but a temporary file may be left behind.
 
-On filesystems without hard links, such as FAT and exFAT, the old file has to be renamed to its backup name instead, and there are exceptions to both:
+When the old file cannot be hard-linked, as on FAT and exFAT, it has to be renamed to its backup name instead, and there are exceptions to both:
 
 - If the new file cannot be put in place and the old one then cannot be renamed back, there is no file at the output path. The old file is in the backup, which the error message names.
 - Being stopped between the two renames leaves only the backup, which holds the old file, and the temporary file. Being stopped just before them can leave an empty `.bak` file, with the old file still in place.

@@ -20,18 +20,19 @@ pub struct Saved {
 /// `path`. Until then the old file stays where it is, so being interrupted
 /// leaves one or the other at `path`.
 ///
-/// The exception is a filesystem without hard links. There an empty file takes
-/// the backup's name, the old file is renamed over it, and then the new one is
-/// renamed to `path`. Being killed after the first step can leave the empty
-/// `.bak` file, with the old file still at `path`. Being killed after the second
-/// leaves nothing at `path`, and the old file in the backup.
+/// The exception is when the old file cannot be hard-linked, as on FAT and
+/// exFAT. Then an empty file takes the backup's name, the old file is renamed
+/// over it, and then the new one is renamed to `path`. Being killed after the
+/// first step can leave the empty `.bak` file, with the old file still at
+/// `path`. Being killed after the second leaves nothing at `path`, and the old
+/// file in the backup.
 ///
 /// If this fails, `path` is as it was before, with one exception, also only
-/// without hard links: if the new file cannot be renamed to `path` and then the
-/// old one cannot be renamed back, nothing is at `path`, and the old file is in
-/// the backup that the error names. No file that was there already is
-/// overwritten or removed, whatever its name. The errors say which path they are
-/// about.
+/// when the old file cannot be hard-linked: if the new file cannot be renamed
+/// to `path` and then the old one cannot be renamed back, nothing is at `path`,
+/// and the old file is in the backup that the error names. No file that was
+/// there already is overwritten or removed, whatever its name. The errors say
+/// which path they are about.
 pub fn save_replacing(path: &Path, bytes: &[u8], stamp: &str) -> io::Result<Saved> {
     let steps = Steps {
         write: &write_synced,

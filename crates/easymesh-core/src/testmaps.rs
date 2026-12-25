@@ -1,10 +1,43 @@
 //! Small maps that tests share. Each gives a `MapBuilder`, so tests can add to
 //! it.
 
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
 use glam::{vec3, Vec3};
 
 use crate::bsp::MapBuilder;
 use crate::collision::{CONTENTS_LADDER, CONTENTS_SOLID};
+
+/// The 64-bit FNV-1a hash, by which tests pin the files that are written.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// `dm_lockdown.bsp` from Valve's SDK repository, which is not part of this
+/// one. `None`, with a note, if `scripts/fetch-reference.sh` has not been run.
+///
+/// # Panics
+///
+/// If the file is there but cannot be read.
+pub fn real_map() -> Option<Vec<u8>> {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("this crate is two levels below the workspace root");
+    let path = workspace.join(".reference/maps/dm_lockdown.bsp");
+    match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            eprintln!("skipped: run scripts/fetch-reference.sh");
+            None
+        }
+        Err(error) => panic!("{}: {error}", path.display()),
+    }
+}
 
 /// A floor at z = 0 with walls 256 high, their inner faces at x and y = -200
 /// and 200. It has no ceiling and no entities.

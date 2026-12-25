@@ -25,6 +25,10 @@ jobs:
       - name: Update Rust
         run: rustup update stable --no-self-update && rustup default stable
 
+      - name: Fetch the reference map
+        shell: bash
+        run: scripts/fetch-reference.sh
+
       - name: Test
         run: cargo test --workspace
 

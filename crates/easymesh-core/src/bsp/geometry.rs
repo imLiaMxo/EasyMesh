@@ -96,7 +96,7 @@ impl Geometry {
                 contents: r.u32(8),
             })
         })?;
-        let models = read_models(lumps, brushes.len())?;
+        let models = read_models(lumps, brushes.len(), MAX_MODEL_BRUSHES)?;
         let displacements = read_displacements(lumps, &texinfo_flags, MAX_DISP_GRID_VERTS)?;
         Ok(Geometry {
             planes,
@@ -108,7 +108,13 @@ impl Geometry {
     }
 }
 
-fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspError> {
+/// Fails if the models together have more than `max_leaf_brushes` entries to
+/// read from the leaf brush lump, so their lists cannot be longer either.
+fn read_models(
+    lumps: &Lumps,
+    brush_count: usize,
+    max_leaf_brushes: usize,
+) -> Result<Vec<BspModel>, BspError> {
     // Leaves used to end with a cube of ambient light.
     let leaf_size = match lumps.lump_version(LUMP_LEAFS) {
         0 => LEAF_SIZE_WITH_AMBIENT,
@@ -147,13 +153,10 @@ fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspEr
             },
         )?,
         visited: Vec::new(),
+        entries_left: max_leaf_brushes,
     };
-    let mut brushes_left = MAX_MODEL_BRUSHES;
     let with_brushes = |(mut model, head): (BspModel, i32)| {
         model.brushes = tree.brushes_under(head)?;
-        brushes_left = brushes_left
-            .checked_sub(model.brushes.len())
-            .ok_or(BspError::TooMany { lump: LUMP_MODELS })?;
         Ok(model)
     };
     models.into_iter().map(with_brushes).collect()
@@ -175,6 +178,9 @@ struct BrushTree {
     /// of leaves reached down too, as a tree has one more leaf than nodes.
     /// Leaves themselves may be shared, so their number is no limit.
     visits_left: usize,
+    /// How many more leaf brush entries the walks may read. Leaves may be
+    /// large and shared by any number of models.
+    entries_left: usize,
 }
 
 impl BrushTree {
@@ -211,8 +217,12 @@ impl BrushTree {
         let mut read_to = 0;
         for entries in leaf_entries {
             if entries.end > read_to {
-                found
-                    .extend_from_slice(&self.leaf_brushes[entries.start.max(read_to)..entries.end]);
+                let unread = entries.start.max(read_to)..entries.end;
+                self.entries_left = self
+                    .entries_left
+                    .checked_sub(unread.len())
+                    .ok_or(BspError::TooMany { lump: LUMP_MODELS })?;
+                found.extend_from_slice(&self.leaf_brushes[unread]);
                 read_to = entries.end;
             }
         }
@@ -898,6 +908,44 @@ mod tests {
         replace(&mut b, LUMP_MODELS, 0, &model.repeat(33));
         assert!(matches!(
             Bsp::parse(&b),
+            Err(BspError::TooMany { lump: LUMP_MODELS })
+        ));
+    }
+
+    /// Leaves 0 and 1 list 65,535 brush entries of their own each, and every
+    /// one of `models` has both.
+    fn two_full_leaves(models: usize) -> Vec<u8> {
+        let mut b = shared_tree(&[[-1, -2]], models);
+        let mut leaves = Vec::new();
+        for first in [0, u16::MAX] {
+            let mut leaf = [0; 32];
+            leaf[24..26].copy_from_slice(&first.to_le_bytes());
+            leaf[26..28].copy_from_slice(&u16::MAX.to_le_bytes());
+            leaves.extend(leaf);
+        }
+        replace(&mut b, LUMP_LEAFS, 1, &leaves);
+        let entries = [2_u16, 1, 0].map(u16::to_le_bytes).concat();
+        replace(&mut b, LUMP_LEAFBRUSHES, 0, &entries.repeat(43_690));
+        b
+    }
+
+    /// Each model ends up with three brushes, but reading its leaves is work
+    /// all the same.
+    #[test]
+    fn leaf_brushes_read_for_all_models_together_are_capped() {
+        assert!(matches!(
+            Bsp::parse(&two_full_leaves(4096)),
+            Err(BspError::TooMany { lump: LUMP_MODELS })
+        ));
+    }
+
+    #[test]
+    fn models_are_read_until_their_leaf_brushes_pass_the_limit() {
+        let b = two_full_leaves(2);
+        let read = |max| read_models(&Lumps::new(&b).unwrap(), 3, max).map(|m| m.len());
+        assert_eq!(read(4 * 65_535).unwrap(), 2);
+        assert!(matches!(
+            read(4 * 65_535 - 1),
             Err(BspError::TooMany { lump: LUMP_MODELS })
         ));
     }
