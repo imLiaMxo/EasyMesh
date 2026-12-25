@@ -64,6 +64,10 @@ pub struct ConvexPiece {
     /// Finite, and at least four of them differ. In file order.
     pub points: Vec<Vec3>,
     /// The corners of the faces, as indices into `points`.
+    ///
+    /// In real data they are counterclockwise seen from outside. That is not
+    /// checked, so code that must not go wrong on a damaged file has to work
+    /// out for itself which way a face points.
     pub triangles: Vec<[u16; 3]>,
 }
 
@@ -82,13 +86,19 @@ pub struct Collision {
     /// How many solids after the first are of a kind that cannot be read. They
     /// have no pieces in `solids`.
     pub unsupported_solids: usize,
-    /// How many solids are damaged part of the way through. They have the pieces
-    /// up to there.
+    /// How many solids are damaged or too large. They have the
+    /// pieces from before that, which may be none. If the file ends within a
+    /// solid after the first, that solid and any after it are missing from
+    /// `solids` and count as one here.
     pub partly_read_solids: usize,
 }
 
-/// Reads a `.phy` file. Fails if the first solid is of a kind that cannot be
-/// read, or if there is none; other solids of that kind are only counted.
+/// Reads a `.phy` file. Fails if there is no solid or if the first one, which is
+/// all that static props need, cannot be read. What is wrong with later solids is
+/// only counted.
+///
+/// Even the first solid may have pieces missing: see the counts in
+/// [`Collision`].
 pub fn read_collision(bytes: &[u8]) -> Result<Collision, PropError> {
     read_with_limit(bytes, MAX_POINTS)
 }
@@ -118,22 +128,33 @@ fn read_with_limit(bytes: &[u8], max_points: usize) -> Result<Collision, PropErr
     };
     let mut points_left = max_points;
     for index in 0..count {
-        let size = u32_at(rest, 0).ok_or(PropError::Truncated)? as usize;
-        let (solid, after) = rest[4..]
-            .split_at_checked(size)
-            .ok_or(PropError::Truncated)?;
-        rest = after;
-        let pieces = match surface_of(solid) {
-            Ok(surface) => read_pieces(surface, &mut points_left, &mut found)?,
-            Err(PropError::UnsupportedCollision(_)) if index > 0 => {
-                found.unsupported_solids += 1;
-                Vec::new()
+        let Some((solid, after)) = split_solid(rest) else {
+            if index == 0 {
+                return Err(PropError::Truncated);
             }
-            Err(error) => return Err(error),
+            found.partly_read_solids += 1;
+            break;
         };
+        rest = after;
+
+        let mut pieces = Vec::new();
+        let result = surface_of(solid)
+            .and_then(|surface| read_pieces(surface, &mut points_left, &mut pieces, &mut found));
+        match result {
+            Ok(()) => {}
+            Err(error) if index == 0 => return Err(error),
+            Err(PropError::UnsupportedCollision(_)) => found.unsupported_solids += 1,
+            Err(_) => found.partly_read_solids += 1,
+        }
         found.solids.push(pieces);
     }
     Ok(found)
+}
+
+/// Splits a solid, which has its size before it, from what follows it.
+fn split_solid(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let size = u32_at(bytes, 0)? as usize;
+    bytes[4..].split_at_checked(size)
 }
 
 /// What a solid has after its header, if it is made of convex pieces.
@@ -150,15 +171,17 @@ fn surface_of(solid: &[u8]) -> Result<&[u8], PropError> {
     }
 }
 
-/// Reads the pieces of a solid, and counts in `found` what is wrong with them.
+/// Adds the pieces of a solid to `pieces`, and counts in `found` what is wrong
+/// with them. If this fails, `pieces` has those from before the error.
 ///
 /// Nothing says how many ledges there are. They are back to back, up to the
 /// points of the first one or up to the ledge tree, whichever is earlier.
 fn read_pieces(
     surface: &[u8],
     points_left: &mut usize,
+    pieces: &mut Vec<ConvexPiece>,
     found: &mut Collision,
-) -> Result<Vec<ConvexPiece>, PropError> {
+) -> Result<(), PropError> {
     let tree = u32_at(surface, LEDGE_TREE).ok_or(PropError::Truncated)? as usize;
     let mut end = if (SURFACE_HEADER_SIZE + 1..surface.len()).contains(&tree) {
         tree
@@ -166,7 +189,6 @@ fn read_pieces(
         surface.len()
     };
 
-    let mut pieces = Vec::new();
     let mut ledges = 0;
     let mut at = SURFACE_HEADER_SIZE;
     while at < end {
@@ -178,10 +200,6 @@ fn read_pieces(
             found.partly_read_solids += 1;
             break;
         };
-        if ledge.triangles.is_empty() {
-            found.dropped_pieces += 1;
-            break;
-        }
         at += LEDGE_HEADER_SIZE + ledge.triangles.len();
         end = end.min(ledge.points);
         // The gaps between the pieces inside such a hull are not solid, and all
@@ -194,7 +212,7 @@ fn read_pieces(
             None => found.dropped_pieces += 1,
         }
     }
-    Ok(pieces)
+    Ok(())
 }
 
 struct Ledge<'a> {
@@ -417,6 +435,13 @@ mod tests {
         }
     }
 
+    fn no_faces() -> ConvexPiece {
+        ConvexPiece {
+            points: vec![Vec3::Z],
+            triangles: vec![],
+        }
+    }
+
     fn bounds<'a>(pieces: impl IntoIterator<Item = &'a ConvexPiece>) -> (Vec3, Vec3) {
         let points = pieces.into_iter().flat_map(|piece| &piece.points);
         points.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
@@ -603,13 +628,10 @@ mod tests {
                 cube(0.0),
                 three,
                 spread(vec3(0.0, f32::NAN, 0.0)),
+                no_faces(),
                 spread(vec3(0.0, 0.0, f32::INFINITY)),
                 huge,
                 cube(20.0),
-                ConvexPiece {
-                    points: vec![Vec3::Z],
-                    triangles: vec![],
-                },
             ]],
         );
         for at in (FIRST_LEDGE..file.len()).step_by(4) {
@@ -620,6 +642,23 @@ mod tests {
         let found = read_collision(&file).unwrap();
         assert_solid(&found.solids[0], &[cube(0.0), cube(20.0)]);
         assert_eq!((found.dropped_pieces, found.partly_read_solids), (5, 0));
+    }
+
+    #[test]
+    fn pieces_without_faces_do_not_hide_others() {
+        let (a, b) = (cube(0.0), cube(20.0));
+        for pieces in [
+            [no_faces(), a.clone(), b.clone()],
+            [a.clone(), no_faces(), b.clone()],
+            [a.clone(), b.clone(), no_faces()],
+        ] {
+            let found = read_collision(&write_phy(0, &[pieces.to_vec()])).unwrap();
+            assert_solid(&found.solids[0], &[a.clone(), b.clone()]);
+            assert_eq!((found.dropped_pieces, found.partly_read_solids), (1, 0));
+        }
+        let found = read_collision(&write_phy(0, &[vec![no_faces()]])).unwrap();
+        assert!(found.solids[0].is_empty());
+        assert_eq!((found.dropped_pieces, found.partly_read_solids), (1, 0));
     }
 
     /// Different numbers do not make points different.
@@ -707,32 +746,97 @@ mod tests {
     }
 
     #[test]
-    fn solids_outside_the_file_are_truncated() {
+    fn a_first_solid_outside_the_file_is_truncated() {
         let good = write_phy(0, &[vec![cube(0.0)]]);
         for size in [get(&good, 16) + 1, i32::MAX, i32::MIN, -1] {
             let mut bad = good.clone();
             put(&mut bad, 16, size);
             assert_eq!(read_collision(&bad), Err(PropError::Truncated));
         }
+    }
+
+    #[test]
+    fn a_later_solid_outside_the_file_keeps_those_before_it() {
+        let solids = [vec![cube(0.0)], vec![cube(20.0)], vec![cube(40.0)]];
+        let good = write_phy(0, &solids);
+        let second = second_solid(&good);
+        for size in [good.len() as i32, i32::MAX, i32::MIN, -1] {
+            let mut bad = good.clone();
+            put(&mut bad, second, size);
+            let found = read_collision(&bad).unwrap();
+            assert_eq!(found.solids.len(), 1);
+            assert_solid(&found.solids[0], &solids[0]);
+            assert_eq!(found.partly_read_solids, 1);
+        }
+        // More solids than there are.
         let mut bad = good;
-        put(&mut bad, 8, 2);
-        assert_eq!(read_collision(&bad), Err(PropError::Truncated));
+        put(&mut bad, 8, 4_096);
+        let found = read_collision(&bad).unwrap();
+        assert_eq!((found.solids.len(), found.partly_read_solids), (3, 1));
+    }
+
+    #[test]
+    fn defects_in_a_later_solid_do_not_fail_the_file() {
+        let sliver = ConvexPiece {
+            points: vec![Vec3::ZERO],
+            triangles: vec![[0; 3]],
+        };
+        let (first, last) = (vec![cube(0.0)], vec![cube(40.0)]);
+
+        // A point index outside the solid, in the second of its pieces.
+        let mut bad_index = write_phy(
+            0,
+            &[first.clone(), vec![cube(20.0), cube(30.0)], last.clone()],
+        );
+        let ledge = second_solid(&bad_index) + 4 + 28 + 48 + 16 + 12 * 16;
+        bad_index[ledge + 16 + 4..][..2].fill(0xff);
+        let too_many = write_phy(0, &[first.clone(), vec![sliver; 8_193], last.clone()]);
+        // One that ends within its header.
+        let mut short = write_phy(0, std::slice::from_ref(&first));
+        put(&mut short, 8, 3);
+        short.extend(6_i32.to_le_bytes());
+        short.extend(b"VPHY\0\0");
+        short.extend(&write_phy(0, std::slice::from_ref(&last))[16..]);
+
+        // What comes before the defect is kept.
+        for (file, kept) in [
+            (bad_index, vec![cube(20.0)]),
+            (too_many, vec![]),
+            (short, vec![]),
+        ] {
+            let found = read_collision(&file).unwrap();
+            assert_eq!(found.solids.len(), 3);
+            assert_solid(&found.solids[0], &first);
+            assert_solid(&found.solids[1], &kept);
+            assert_solid(&found.solids[2], &last);
+            assert_eq!((found.partly_read_solids, found.unsupported_solids), (1, 0));
+        }
     }
 
     #[test]
     fn every_truncation_and_byte_flip_of_a_collision_file_is_handled() {
         let good = write_phy(5, &[vec![cube(0.0), cube(20.0)], vec![cube(4.0)]]);
+        let first = read_collision(&good).unwrap().solids.swap_remove(0);
+        let second = second_solid(&good);
         for n in 0..good.len() {
             let result = read_collision(&good[..n]);
-            assert_eq!(result, Err(PropError::Truncated), "length {n}");
+            if n < second {
+                assert_eq!(result, Err(PropError::Truncated), "length {n}");
+            } else {
+                let found = result.unwrap();
+                assert_eq!(found.solids, std::slice::from_ref(&first), "length {n}");
+                assert_eq!(found.partly_read_solids, 1, "length {n}");
+            }
         }
         for i in 0..good.len() {
             for flip in [0x01, 0x80, 0xff] {
                 let mut bad = good.clone();
                 bad[i] ^= flip;
-                let Ok(found) = read_collision(&bad) else {
-                    continue;
-                };
+                let result = read_collision(&bad);
+                if i >= second {
+                    assert_eq!(result.as_ref().unwrap().solids[0], first, "byte {i}");
+                }
+                let Ok(found) = result else { continue };
                 for piece in found.solids.iter().flatten() {
                     assert!(piece.points.iter().all(|p| p.is_finite()));
                     let corners = piece.triangles.as_flattened();
@@ -783,9 +887,51 @@ mod tests {
         let file = write_phy(0, &[vec![cube(0.0); 3], vec![cube(0.0); 2]]);
         assert!(read_with_limit(&file, 40).is_ok());
         assert_eq!(
-            read_with_limit(&file, 39),
+            read_with_limit(&file, 23),
             Err(PropError::TooMany("points"))
         );
+        // Past the first solid, only what is too much is left out.
+        let found = read_with_limit(&file, 39).unwrap();
+        assert_eq!((found.solids[0].len(), found.solids[1].len()), (3, 1));
+        assert_eq!(found.partly_read_solids, 1);
+    }
+
+    /// Checks that `piece` is closed and convex, with its faces counterclockwise
+    /// from outside. Returns how many faces are too small to have a direction.
+    fn check_shape(piece: &ConvexPiece) -> usize {
+        /// Twice the area, in square units.
+        const SLIVER: f64 = 0.1;
+        /// In units. Coordinates of some thousands are exact to about 0.0005.
+        const TOLERANCE: f64 = 0.01;
+
+        let mut edges = std::collections::HashSet::new();
+        for &[a, b, c] in &piece.triangles {
+            for edge in [(a, b), (b, c), (c, a)] {
+                assert!(edges.insert(edge), "two faces have the edge {edge:?}");
+            }
+        }
+        assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))));
+
+        let points: Vec<_> = piece.points.iter().map(|p| p.as_dvec3()).collect();
+        let mut slivers = 0;
+        let mut volume = 0.0;
+        for triangle in &piece.triangles {
+            let [a, b, c] = triangle.map(|corner| points[usize::from(corner)]);
+            let (to_b, to_c) = (b - a, c - a);
+            let normal = to_b.cross(to_c);
+            volume += (a - points[0]).dot(normal) / 6.0;
+            if normal.length() < SLIVER {
+                slivers += 1;
+                continue;
+            }
+            let normal = normal.normalize();
+            for p in &points {
+                let outside = (*p - a).dot(normal);
+                assert!(outside < TOLERANCE, "{p} is {outside} outside");
+            }
+        }
+        assert!(volume > 0.0);
+        slivers
     }
 
     /// The solids that a real map has for its brush models were written by the
@@ -796,7 +942,7 @@ mod tests {
         let Some(map) = real_map() else { return };
         let models = Bsp::parse(&map).unwrap().models;
         let mut rest = &map[get(&map, 8 + LUMP_PHYSICS * 16) as usize..];
-        let mut seen = 0;
+        let (mut seen, mut faces, mut slivers) = (0, 0, 0);
         loop {
             // The model, size of the solids, size of the text, number of solids.
             let [model, size, text, count] = [0, 4, 8, 12].map(|at| get(rest, at));
@@ -814,6 +960,11 @@ mod tests {
             assert_eq!((found.dropped_pieces, found.partly_read_solids), (0, 0));
             // The world's displacements are not made of convex pieces.
             assert_eq!(found.unsupported_solids, if model == 0 { 3 } else { 0 });
+
+            for piece in found.solids.iter().flatten() {
+                faces += piece.triangles.len();
+                slivers += check_shape(piece);
+            }
 
             // Brush models are made half a unit smaller, but not the world.
             let expected = &models[model as usize];
@@ -837,5 +988,6 @@ mod tests {
             );
         }
         assert!(seen > 30);
+        assert!(slivers * 100 < faces, "{slivers} of {faces} faces");
     }
 }
