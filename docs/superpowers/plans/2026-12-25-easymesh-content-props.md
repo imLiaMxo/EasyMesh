@@ -17,7 +17,7 @@
 - Every reader of untrusted files (zip, VPK, GMA, MDL, PHY, VDF, static prop lump) bounds-checks every offset and count, caps what it allocates, and returns an error; every cap is `limit * HEADROOM` or a named constant with its reason.
 - Paths inside content sources are compared case-insensitively with `/` separators (`models/props_c17/oildrum001.mdl`). No path from a file is ever used to touch the real filesystem outside a source's root.
 - Formats not defined in the fetched SDK (VPK directory, GMA, the collision data inside `.phy`) are implemented from their publicly documented layouts given in this plan, and are marked in code as unverified against real files until the owner has run the `props` diagnostic on a real install.
-- Solids defaults from the design: static props on, fixed dynamic props on, loose physics props off.
+- Solids defaults from the design: static props on, fixed dynamic props off, loose physics props off (Valve's generator collides with static props only; the two entity-prop switches are opt-in improvements).
 - A model that cannot be found or read never stops generation: the prop is skipped and reported.
 - The real map `dm_lockdown.bsp` from Valve's SDK repository is fetched into the git-ignored `.reference/` by the script and used by tests that skip, with a printed note, when it is absent. It is never committed.
 
@@ -604,7 +604,7 @@ Caps: at most 1,000,000 prop brushes in total; beyond that the remaining placeme
 - Produces:
 
 ```
-easymesh-cli generate <MAP.bsp> [existing flags] [--game <GarrysMod folder>] [--no-game] [--no-static-props] [--no-dynamic-props] [--loose-props]
+easymesh-cli generate <MAP.bsp> [existing flags] [--game <GarrysMod folder>] [--no-game] [--no-static-props] [--dynamic-props] [--loose-props]
 easymesh-cli props <MAP.bsp> [--game <folder>] [--no-game]
 easymesh-cli where
 ```
@@ -619,7 +619,7 @@ easymesh-cli where
 ```rust
 #[test] fn generate_with_a_game_folder_collides_with_props() { /* flat room with a pillar prop: more than 1 area; stdout has "props: 1 static, 0 dynamic, 0 loose" */ }
 #[test] fn no_game_gives_the_plain_mesh_and_says_so() { /* 1 area; stderr contains "game content: not found" */ }
-#[test] fn prop_switches_change_what_blocks() { /* --no-static-props: 1 area; --loose-props with a prop_physics pillar: more than 1 */ }
+#[test] fn prop_switches_change_what_blocks() { /* --no-static-props: 1 area; --dynamic-props with a prop_dynamic pillar: more than 1; --loose-props with a prop_physics pillar: more than 1; neither flag: 1 area */ }
 #[test] fn skipped_props_are_summarised() {}
 #[test] fn props_lists_models_with_reasons() { /* one found model with "ok 1 pieces" and one "ModelNotFound"-style reason in plain words */ }
 #[test] fn where_reports_the_install_or_what_was_tried() {}
