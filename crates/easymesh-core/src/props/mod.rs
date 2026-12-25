@@ -1,10 +1,40 @@
 //! The props of a map: models that stand in it.
 
 mod lump;
+mod mdl;
+mod phy;
 
 use glam::Vec3;
 
 pub(crate) use lump::{read_static_props, unreadable_static_props};
+#[cfg(any(test, feature = "test-support"))]
+pub use mdl::write_mdl;
+pub use mdl::{read_model_header, ModelHeader};
+#[cfg(any(test, feature = "test-support"))]
+pub use phy::write_phy;
+pub use phy::{read_collision, Collision, ConvexPiece};
+
+/// Why a model or its collision shape could not be read.
+#[derive(Debug, thiserror::Error, Clone, PartialEq)]
+pub enum PropError {
+    #[error("not a model file")]
+    NotAModel,
+    #[error("unsupported model version {0}")]
+    UnsupportedModelVersion(i32),
+    /// A corner of one of the model's boxes is not a finite number.
+    #[error("the model's bounds are not finite")]
+    BadBounds,
+    #[error("the file is cut short or refers past its end")]
+    Truncated,
+    #[error("not a collision file")]
+    NotCollision,
+    /// Holds what is wrong with it.
+    #[error("unsupported collision data: {0}")]
+    UnsupportedCollision(&'static str),
+    /// Holds what there is too much of.
+    #[error("more {0} than any model needs")]
+    TooMany(&'static str),
+}
 
 /// How a prop collides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
