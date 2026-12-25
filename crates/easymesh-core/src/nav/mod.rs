@@ -190,10 +190,17 @@ pub enum NavError {
     DanglingLadder { area: u32, ladder: u32 },
     #[error("area or ladder has id 0")]
     ZeroId,
+    #[error("area {0} has a coordinate that is not finite")]
+    NonFiniteArea(u32),
+    #[error("area {0} has no width or length")]
+    EmptyArea(u32),
+    #[error("ladder {0} has a measurement that is not finite")]
+    NonFiniteLadder(u32),
 }
 
 impl NavMesh {
-    /// Checks that every id is usable and every reference resolves.
+    /// Checks that every id is usable, every reference resolves, and every area
+    /// and ladder is somewhere and has a size.
     pub fn validate(&self) -> Result<(), NavError> {
         let mut area_ids = HashSet::new();
         for area in &self.areas {
@@ -203,6 +210,14 @@ impl NavMesh {
             if !area_ids.insert(area.id) {
                 return Err(NavError::DuplicateAreaId(area.id));
             }
+            let heights = [area.ne_z, area.sw_z];
+            let is_finite = area.nw.is_finite() && area.se.is_finite();
+            if !(is_finite && heights.iter().all(|z| z.is_finite())) {
+                return Err(NavError::NonFiniteArea(area.id));
+            }
+            if area.se.x <= area.nw.x || area.se.y <= area.nw.y {
+                return Err(NavError::EmptyArea(area.id));
+            }
         }
         let mut ladder_ids = HashSet::new();
         for ladder in &self.ladders {
@@ -211,6 +226,10 @@ impl NavMesh {
             }
             if !ladder_ids.insert(ladder.id) {
                 return Err(NavError::DuplicateLadderId(ladder.id));
+            }
+            let is_finite = ladder.top.is_finite() && ladder.bottom.is_finite();
+            if !(is_finite && ladder.width.is_finite() && ladder.length.is_finite()) {
+                return Err(NavError::NonFiniteLadder(ladder.id));
             }
         }
 

@@ -593,6 +593,60 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_numbers_that_make_no_sense() {
+        let of_area = |change: fn(&mut NavArea, f32), value| {
+            let mut mesh = full();
+            change(&mut mesh.areas[0], value);
+            mesh.validate()
+        };
+        let of_ladder = |change: fn(&mut NavLadder, f32), value| {
+            let mut mesh = full();
+            change(&mut mesh.ladders[0], value);
+            mesh.validate()
+        };
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let changes: [fn(&mut NavArea, f32); 8] = [
+                |a, v| a.nw.x = v,
+                |a, v| a.nw.y = v,
+                |a, v| a.nw.z = v,
+                |a, v| a.se.x = v,
+                |a, v| a.se.y = v,
+                |a, v| a.se.z = v,
+                |a, v| a.ne_z = v,
+                |a, v| a.sw_z = v,
+            ];
+            for (i, change) in changes.into_iter().enumerate() {
+                let found = of_area(change, value);
+                assert_eq!(found, Err(NavError::NonFiniteArea(1)), "{i} {value}");
+            }
+            let changes: [fn(&mut NavLadder, f32); 8] = [
+                |l, v| l.top.x = v,
+                |l, v| l.top.y = v,
+                |l, v| l.top.z = v,
+                |l, v| l.bottom.x = v,
+                |l, v| l.bottom.y = v,
+                |l, v| l.bottom.z = v,
+                |l, v| l.width = v,
+                |l, v| l.length = v,
+            ];
+            for (i, change) in changes.into_iter().enumerate() {
+                let found = of_ladder(change, value);
+                assert_eq!(found, Err(NavError::NonFiniteLadder(3)), "{i} {value}");
+            }
+        }
+        // The area is from (-10, -20) to (40, 30).
+        for (corner, valid) in [(-9.9, true), (-10.0, false), (-11.0, false)] {
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err(NavError::EmptyArea(1))
+            };
+            assert_eq!(of_area(|a, v| a.se.x = v, corner), expected);
+            assert_eq!(of_area(|a, v| a.se.y = v - 10.0, corner), expected);
+        }
+    }
+
+    #[test]
     fn directions_turn_like_a_compass() {
         use Dir::*;
         assert_eq!(Dir::ALL, [North, East, South, West]);

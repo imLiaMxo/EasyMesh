@@ -141,8 +141,16 @@ pub struct World {
     world_brushes: usize,
     meshes: Vec<DispMesh>,
     triangles: Vec<DispTriangle>,
+    /// The box around everything; zero if there is nothing.
+    bounds: (Vec3, Vec3),
     index: Index,
 }
+
+/// How much larger the boxes in the index are than what they hold. The bounds
+/// of a brush come from its corners, which on a shallow slope can be rounded to
+/// a place a little inside its planes. Traces go by the planes, so without this
+/// they would never get to try a brush that they just touch.
+const INDEX_PADDING: f32 = 0.0625;
 
 /// Brush models name brushes, and brushes name sides, so a small file can
 /// repeat the same sides without end. This many may be repeated, which is as
@@ -184,11 +192,18 @@ impl World {
                 boxes.push((a.min(b).min(c), a.max(b).max(c)));
             }
         }
+        let around = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
+        let bounds = boxes.iter().copied().reduce(around).unwrap_or_default();
+        for (mins, maxs) in &mut boxes {
+            *mins -= INDEX_PADDING;
+            *maxs += INDEX_PADDING;
+        }
         World {
             brushes,
             world_brushes,
             meshes,
             triangles,
+            bounds,
             index: Index::new(&boxes),
         }
     }
@@ -267,7 +282,7 @@ impl World {
 
     /// The box around everything solid; zero if there is nothing.
     pub fn bounds(&self) -> (Vec3, Vec3) {
-        self.index.bounds().unwrap_or_default()
+        self.bounds
     }
 
     /// Whether a trace with this mask and filter takes notice of `id`.
@@ -483,6 +498,47 @@ mod tests {
             let t = hull(&w, Vec3::ZERO, vec3(200., 0., 0.), TraceFilter::None);
             assert!((t.endpos.x - (50.0 - 0.45 - DIST_EPSILON)).abs() < 1e-3);
         }
+    }
+
+    /// The low end of a ramp whose corner there, worked out from its planes, is
+    /// 0.05 short of where they end. Something that only touches that part has
+    /// to be stopped too.
+    #[test]
+    fn a_ramp_is_hit_where_its_bounds_fall_short() {
+        const EDGE: f32 = -6401.0;
+        const BOTTOM: f32 = -2719.0;
+        let slope = vec3(0.002_270_859_4, 0., 0.999_997_44);
+        let planes = [
+            (slope, -2733.5288, false),
+            (Vec3::NEG_Z, -BOTTOM, false),
+            (Vec3::Y, 64., false),
+            (Vec3::NEG_Y, 64., false),
+            (Vec3::NEG_X, 256. - EDGE, false),
+            // As the map compiler adds it.
+            (Vec3::X, EDGE, true),
+        ];
+        let mut bsp = bsp(MapBuilder::new());
+        for (i, &(normal, dist, bevel)) in planes.iter().enumerate() {
+            bsp.planes.push(BspPlane { normal, dist });
+            bsp.brush_sides.push(BspBrushSide {
+                plane: i as u32,
+                surface_flags: 0,
+                bevel,
+            });
+        }
+        bsp.brushes.push(BspBrush {
+            sides: 0..planes.len(),
+            contents: CONTENTS_SOLID,
+        });
+        bsp.models[0].brushes.push(0);
+        let w = World::from_bsp(&bsp, &SolidOptions::default());
+
+        let x = EDGE - 0.0025;
+        assert!(x - DIST_EPSILON > w.bounds().1.x, "{:?}", w.bounds());
+        let (start, end) = (vec3(x, 0., BOTTOM + 10.), vec3(x, 0., BOTTOM - 10.));
+        let t = w.trace_line(start, end, MASK_NPCSOLID, TraceFilter::None);
+        assert_eq!(t.normal, slope);
+        assert!((t.endpos.z - (BOTTOM + DIST_EPSILON)).abs() < 1e-3, "{t:?}");
     }
 
     #[test]

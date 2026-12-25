@@ -81,11 +81,6 @@ impl Index {
         index
     }
 
-    /// The box around all boxes, or `None` if there are none.
-    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        self.nodes.first().map(|root| (root.mins, root.maxs))
-    }
-
     /// The wanted boxes that touch the box `mins..maxs`. They are sorted, so
     /// the shape of the tree does not show.
     pub fn candidates(&self, mins: Vec3, maxs: Vec3, wanted: impl Fn(u32) -> bool) -> Candidates {
@@ -252,6 +247,5 @@ mod tests {
     fn empty_index_finds_nothing() {
         let index = Index::new(&[]);
         assert!(found(&index, Vec3::MIN, Vec3::MAX).is_empty());
-        assert_eq!(index.bounds(), None);
     }
 }
