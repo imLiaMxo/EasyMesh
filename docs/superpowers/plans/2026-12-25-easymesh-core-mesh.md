@@ -982,3 +982,40 @@ Added during execution. Timing in Task 15 showed `merge_generated_areas` taking 
 - No prop collision and no game-content lookup: maps with props generate, but the mesh runs through the props.
 - `analyzed` is written as 0 and there are no hiding spots, so GMod prints its "needs nav_analyze" console note on load. The mesh itself is usable.
 - No "seed all walkable ground", no window, no Windows build.
+
+## Carried forward from execution and review
+
+Found while building and reviewing this plan; none blocks using the core, each belongs to the plan named.
+
+**First task of the next plan (map content and props)**
+- Cap the total grid vertices of all displacements. A crafted 11 KB file with 131,072 displacement records sharing one vertex block makes the collision world use about 7 GB. Suggested cap: 2.4 million vertices (about 0.5 GB peak).
+- Cap the nodes visited by all models together at the node count (a crafted 904 KB file took 51 s to parse).
+- Speed up `build_areas` with identical results (about 11 s at 103,000 nodes on flat maps; needs its own design and a differential test, as the merge speed-up had).
+- Say in `save.rs` and the README what the fallback path can leave behind.
+
+**Map content and props (step 2)**
+- Entity rules: movers that are non-solid by spawnflag, `func_vehicleclip`, `func_brush` StartDisabled, `func_simpleladder` solidity (keep its bounds if it becomes non-solid), index order on exact ties (world, displacements, then entities).
+- Report brushes dropped by the shared-side budget; take index boxes from axial bevels so feather-edged ramps are never missed.
+- Left 4 Dead 2 format maps should fail with "unsupported game format".
+
+**The app (step 3)**
+- `NoSeed` covers three different cases; give each its own message. Consider trying later spawns in fallback mode.
+- Cap `climb_up_height` in the interface; hide or explain hull numbers that generation does not read (`jump_height`, `cliff_height`); derive `half_height` from `height`.
+- Limit `area_max_size` in the interface to the library's 1 to 200.
+
+**Windows build (step 4)**
+- Run the save path on Windows: rename over a read-only or open `.nav`, hard links on NTFS and the fallback on exFAT, a directory at the temporary name.
+- Path quirks in the overwrite check (trailing dot or space); a test that the backup stamp uses local time.
+- The pinned output digests in `tests/generate.rs` will show whether Windows produces identical bytes.
+
+**Analysis (step 6)**
+- Place names over 255 bytes; encounter and spot validation; hiding spots silently cut at 255 can leave encounter spot ids dangling.
+
+**Needs one nav generated in GMod on the same map**
+- Whether GMod's `nav_generate` creates ladders (the published SDK does not outside Left 4 Dead).
+- Stair test arithmetic (`abs` on floats) and the 36-unit duck height.
+- Displacement edge cases: a box starting behind a sloped triangle; edge-axis orientation on nearly flat triangles.
+- Jump-crouch height 64, death drop 400, climb-up height 200.
+
+**Test gaps worth closing when the code is next touched**
+- Non-default hull values through area building; exact-18 stair step; fix-up pass order; `rise.start_solid`; ladder search-behind limit; CLI flag wiring for `--no-brush-entities`, `--no-fence-tops`, `--slope-limit`.
