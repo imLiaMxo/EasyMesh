@@ -97,7 +97,7 @@ impl Geometry {
             })
         })?;
         let models = read_models(lumps, brushes.len())?;
-        let displacements = read_displacements(lumps, &texinfo_flags)?;
+        let displacements = read_displacements(lumps, &texinfo_flags, MAX_DISP_GRID_VERTS)?;
         Ok(Geometry {
             planes,
             brush_sides,
@@ -114,10 +114,22 @@ fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspEr
         0 => LEAF_SIZE_WITH_AMBIENT,
         _ => LEAF_SIZE,
     };
+    let nodes = read_lump(lumps, LUMP_NODES, NODE_SIZE, MAX_NODES, |r| {
+        Ok([r.i32(4), r.i32(8)])
+    })?;
+    // Models without their brushes, and the root of each one's tree.
+    let models = read_lump(lumps, LUMP_MODELS, MODEL_SIZE, MAX_MODELS, |r| {
+        let model = BspModel {
+            mins: r.vec3(0),
+            maxs: r.vec3(12),
+            origin: r.vec3(24),
+            brushes: Vec::new(),
+        };
+        Ok((model, r.i32(36)))
+    })?;
     let mut tree = BrushTree {
-        nodes: read_lump(lumps, LUMP_NODES, NODE_SIZE, MAX_NODES, |r| {
-            Ok([r.i32(4), r.i32(8)])
-        })?,
+        visits_left: nodes.len() + models.len(),
+        nodes,
         leaves: read_lump(lumps, LUMP_LEAFS, leaf_size, MAX_LEAFS, |r| {
             Ok((r.u16(24).into(), r.u16(26).into()))
         })?,
@@ -137,18 +149,14 @@ fn read_models(lumps: &Lumps, brush_count: usize) -> Result<Vec<BspModel>, BspEr
         visited: Vec::new(),
     };
     let mut brushes_left = MAX_MODEL_BRUSHES;
-    read_lump(lumps, LUMP_MODELS, MODEL_SIZE, MAX_MODELS, |r| {
-        let brushes = tree.brushes_under(r.i32(36))?;
+    let with_brushes = |(mut model, head): (BspModel, i32)| {
+        model.brushes = tree.brushes_under(head)?;
         brushes_left = brushes_left
-            .checked_sub(brushes.len())
+            .checked_sub(model.brushes.len())
             .ok_or(BspError::TooMany { lump: LUMP_MODELS })?;
-        Ok(BspModel {
-            mins: r.vec3(0),
-            maxs: r.vec3(12),
-            origin: r.vec3(24),
-            brushes,
-        })
-    })
+        Ok(model)
+    };
+    models.into_iter().map(with_brushes).collect()
 }
 
 /// The node tree that sorts a map's brushes into leaves.
@@ -161,6 +169,12 @@ struct BrushTree {
     /// Nodes reached in the current walk. No two parents share a node, so
     /// reaching one twice means the tree is corrupt.
     visited: Vec<bool>,
+    /// How many more nodes the walks for all models together may reach. In a
+    /// compiled map every node belongs to one model, but a crafted one could
+    /// have thousands of models that share a large tree. This keeps the number
+    /// of leaves reached down too, as a tree has one more leaf than nodes.
+    /// Leaves themselves may be shared, so their number is no limit.
+    visits_left: usize,
 }
 
 impl BrushTree {
@@ -178,6 +192,10 @@ impl BrushTree {
                 if std::mem::replace(&mut self.visited[node], true) {
                     return Err(bad_index(named_by));
                 }
+                self.visits_left = self
+                    .visits_left
+                    .checked_sub(1)
+                    .ok_or(BspError::TooMany { lump: LUMP_MODELS })?;
                 pending.extend(children.map(|c| (c, LUMP_NODES)));
             } else {
                 // `!c` is `-(c + 1)` without the overflow.
@@ -217,9 +235,11 @@ struct Face {
     texinfo: i16,
 }
 
+/// Fails if the grids have more than `max_grid_verts` vertices together.
 fn read_displacements(
     lumps: &Lumps,
     texinfo_flags: &[u32],
+    max_grid_verts: usize,
 ) -> Result<Vec<BspDisplacement>, BspError> {
     let vertexes = read_lump(lumps, LUMP_VERTEXES, VERTEX_SIZE, MAX_VERTEXES, |r| {
         Ok(r.vec3(0))
@@ -257,14 +277,21 @@ fn read_displacements(
             .ok_or(bad_index(LUMP_EDGES))
     };
 
+    let mut grid_verts_left = max_grid_verts;
     read_lump(lumps, LUMP_DISPINFO, DISPINFO_SIZE, MAX_DISPINFOS, |r| {
         let power = r.u32(20);
         if !DISP_POWERS.contains(&power) {
             return Err(bad_index(LUMP_DISPINFO));
         }
         let per_side = (1 << power) + 1;
-        let offsets =
-            &offsets[range(r.u32(12), per_side * per_side, offsets.len(), LUMP_DISPINFO)?];
+        let vert_count = per_side * per_side;
+        grid_verts_left =
+            grid_verts_left
+                .checked_sub(vert_count as usize)
+                .ok_or(BspError::TooMany {
+                    lump: LUMP_DISPINFO,
+                })?;
+        let offsets = &offsets[range(r.u32(12), vert_count, offsets.len(), LUMP_DISPINFO)?];
 
         let face = faces
             .get(usize::from(r.u16(36)))
@@ -889,5 +916,119 @@ mod tests {
                 lump: LUMP_DISPINFO
             })
         ));
+    }
+
+    /// `count` copies of a displacement of this power, all using the same
+    /// entries in the vertex lump.
+    fn shared_grids(power: u32, count: usize) -> Vec<u8> {
+        let verts = ((1 << power) + 1_usize).pow(2);
+        let mut b = MapBuilder::new()
+            .displacement(QUAD, power, &vec![0.0; verts])
+            .build();
+        let start = lump_start(&b, LUMP_DISPINFO);
+        let info = b[start..start + DISPINFO_SIZE].to_vec();
+        replace(&mut b, LUMP_DISPINFO, 0, &info.repeat(count));
+        b
+    }
+
+    /// The limits on displacements and their vertices would allow far more.
+    #[test]
+    fn grids_of_all_displacements_together_are_capped() {
+        assert_eq!(MAX_DISP_GRID_VERTS, 4_194_304);
+        // 289 vertices each, so 47 below the limit and then 242 above it.
+        let bsp = Bsp::parse(&shared_grids(4, 14_513)).unwrap();
+        assert_eq!(bsp.displacements.len(), 14_513);
+        for count in [14_514, 131_072] {
+            assert!(matches!(
+                Bsp::parse(&shared_grids(4, count)),
+                Err(BspError::TooMany {
+                    lump: LUMP_DISPINFO
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn displacements_are_read_until_their_grids_pass_the_limit() {
+        let mut b = shared_grids(2, 4);
+        let read = |b: &[u8], max| {
+            let displacements = read_displacements(&Lumps::new(b).unwrap(), &[0], max);
+            displacements.map(|d| d.len())
+        };
+        assert_eq!(read(&b, 100).unwrap(), 4);
+        // The third no longer fits. Its vertices do not exist, which would be
+        // reported if it were read any further.
+        patch(&mut b, LUMP_DISPINFO, 2 * DISPINFO_SIZE + 12, &[0xff; 4]);
+        assert!(matches!(
+            read(&b, 74),
+            Err(BspError::TooMany {
+                lump: LUMP_DISPINFO
+            })
+        ));
+        assert!(matches!(
+            read(&b, 75),
+            Err(BspError::BadIndex {
+                lump: LUMP_DISPINFO
+            })
+        ));
+    }
+
+    /// `count` models that all have the tree of `tree_map(children)`.
+    fn shared_tree(children: &[[i32; 2]], count: usize) -> Vec<u8> {
+        let mut b = tree_map(children);
+        let start = lump_start(&b, LUMP_MODELS);
+        let model = b[start..start + MODEL_SIZE].to_vec();
+        replace(&mut b, LUMP_MODELS, 0, &model.repeat(count));
+        b
+    }
+
+    #[test]
+    fn nodes_visited_by_all_models_together_are_capped() {
+        // One visit more than there are nodes is allowed for every model.
+        for (nodes, models, allowed) in [
+            (2, 2, true),
+            (3, 2, false),
+            (1, 4096, true),
+            (2, 3, false),
+            (20_000, 1, true),
+            (20_000, 4096, false),
+        ] {
+            let result = Bsp::parse(&shared_tree(&chain(nodes, |_| -2), models));
+            match result {
+                Ok(bsp) => {
+                    assert!(allowed, "{nodes} nodes, {models} models");
+                    assert!(bsp.models.iter().all(|m| m.brushes == [1, 2]));
+                }
+                Err(BspError::TooMany { lump: LUMP_MODELS }) => {
+                    assert!(!allowed, "{nodes} nodes, {models} models");
+                }
+                Err(error) => panic!("{nodes} nodes, {models} models: {error}"),
+            }
+        }
+    }
+
+    /// As the map compiler writes them.
+    #[test]
+    fn models_with_trees_of_their_own_are_read_in_full() {
+        let mut b = shared_tree(&[[1, -1], [-1, -2], [3, -3], [-1, -1], [-2, -3]], 3);
+        for (model, head) in [0_i32, 2, 4].into_iter().enumerate() {
+            let at = model * MODEL_SIZE + 36;
+            patch(&mut b, LUMP_MODELS, at, &head.to_le_bytes());
+        }
+        let models = Bsp::parse(&b).unwrap().models;
+        let brushes: Vec<_> = models.iter().map(|m| m.brushes.as_slice()).collect();
+        assert_eq!(brushes, [&[1, 2][..], &[0, 1], &[0, 1, 2]]);
+    }
+
+    #[test]
+    fn maps_with_many_brush_entities_are_read_in_full() {
+        let mut map = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE);
+        for _ in 0..50 {
+            let cube = (Vec3::ZERO, Vec3::ONE, CONTENTS_SOLID);
+            map = map.brush_entity(&[("classname", "func_wall")], &[cube, cube]);
+        }
+        let models = Bsp::parse(&map.build()).unwrap().models;
+        assert_eq!(models.len(), 51);
+        assert_eq!(models[50].brushes, [99, 100]);
     }
 }

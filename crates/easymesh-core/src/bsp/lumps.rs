@@ -65,6 +65,11 @@ pub(crate) const MAX_BRUSHSIDES: usize = 655_360 * HEADROOM;
 pub(crate) const MAX_DISPINFOS: usize = 32_768 * HEADROOM;
 /// As many as if every displacement had the highest power.
 pub(crate) const MAX_DISP_VERTS: usize = 32_768 * 17 * 17 * HEADROOM;
+/// Of the grids of all displacements together, about 14,500 of the highest power;
+/// real maps have far fewer. Displacements can share their entries in the vertex
+/// lump, so its limit does not keep this down, and every grid costs memory for
+/// its triangles and their index too.
+pub(crate) const MAX_DISP_GRID_VERTS: usize = 4_194_304;
 /// Of all models together. Models can list the same brushes, so the limits on
 /// both do not keep this down.
 pub(crate) const MAX_MODEL_BRUSHES: usize = 1_048_576;
