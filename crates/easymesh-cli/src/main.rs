@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use clap::{Args, Parser, Subcommand};
 use easymesh_core::{
     generate,
     nav::{NAV_SUBVERSION, NAV_VERSION},
-    read_nav, write_nav, Bsp, GenControl, GenOptions, NavMesh, Phase, Progress, SolidOptions,
-    World,
+    read_nav, write_nav, Bsp, GenControl, GenError, GenOptions, NavMesh, Phase, Progress,
+    SolidOptions, World,
 };
 use time::OffsetDateTime;
 
@@ -99,18 +99,21 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     };
 
     let map = &args.map;
-    let bytes = fs::read(map).with_context(|| format!("cannot read {}", map.display()))?;
-    let bsp = Bsp::parse(&bytes).with_context(|| map.display().to_string())?;
-    let world = World::from_bsp(&bsp, &solid);
-    let out = generate(&bsp, &world, &opts, &mut Reporter::default())?;
-
-    // All of it is made before the disk is touched.
-    let mut nav = Vec::new();
-    write_nav(&out.mesh, &mut nav).context("cannot encode the mesh")?;
     let path = args
         .output
         .clone()
         .unwrap_or_else(|| map.with_extension("nav"));
+    if would_overwrite(&path, map) {
+        bail!("the output would overwrite the map itself");
+    }
+    let bytes = fs::read(map).with_context(|| format!("cannot read {}", map.display()))?;
+    let bsp = Bsp::parse(&bytes).with_context(|| map.display().to_string())?;
+    let world = World::from_bsp(&bsp, &solid);
+    let out = generate(&bsp, &world, &opts, &mut Reporter::default()).map_err(name_flags)?;
+
+    // All of it is made before the disk is touched.
+    let mut nav = Vec::new();
+    write_nav(&out.mesh, &mut nav).context("cannot encode the mesh")?;
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     save::save(&path, &nav, now)?;
 
@@ -128,6 +131,45 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
         summary += &format!("started from {} (no info_player_start)\n", stats.seed_class);
     }
     print(&summary)
+}
+
+/// Whether writing to `output` would replace `map`, or some other map.
+fn would_overwrite(output: &Path, map: &Path) -> bool {
+    let is_bsp = output
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bsp"));
+    is_bsp || {
+        // The output may not exist yet, so only its directory is resolved.
+        let directory = match output.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        match (
+            fs::canonicalize(map),
+            fs::canonicalize(directory),
+            output.file_name(),
+        ) {
+            (Ok(map), Ok(directory), Some(name)) => directory.join(name) == map,
+            // Reading the map or writing the output will say what is wrong.
+            _ => false,
+        }
+    }
+}
+
+/// Makes a complaint about an option name the flag that sets it.
+fn name_flags(error: GenError) -> GenError {
+    let GenError::InvalidOptions(why) = error else {
+        return error;
+    };
+    let flags = [
+        ("area_max_size ", "--max-area-size "),
+        ("slope_limit ", "--slope-limit "),
+    ];
+    let renamed = flags.iter().find_map(|(field, flag)| {
+        let rest = why.strip_prefix(field)?;
+        Some(format!("{flag}{rest}"))
+    });
+    GenError::InvalidOptions(renamed.unwrap_or(why))
 }
 
 fn run_info(file: &Path) -> anyhow::Result<()> {

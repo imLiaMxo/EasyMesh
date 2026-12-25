@@ -224,11 +224,17 @@ fn an_invalid_option_value_changes_nothing() {
     let dir = dir_with(flat_room());
     fs::write(dir.path().join("room.nav"), b"old").unwrap();
     for (args, name) in [
-        (["--max-area-size", "0"], "area_max_size"),
-        (["--slope-limit", "-0.5"], "slope_limit"),
+        (
+            ["--max-area-size", "0"],
+            "--max-area-size must be 1 to 200, not 0",
+        ),
+        (
+            ["--slope-limit", "-0.5"],
+            "--slope-limit must be above 0 and at most 1, not -0.5",
+        ),
     ] {
         let error = fail(&dir, &["generate", "room.bsp", args[0], args[1]]);
-        assert!(error.contains(name), "{error}");
+        assert_eq!(error, format!("error: invalid options: {name}"));
     }
     assert_eq!(fs::read(dir.path().join("room.nav")).unwrap(), b"old");
     assert_eq!(files(dir.path()), ["room.bsp", "room.nav"]);
@@ -302,6 +308,47 @@ fn a_fallback_spawn_is_reported() {
     );
     let error = fail(&dir, &["generate", "room.bsp", "--no-spawn-fallback"]);
     assert!(error.contains("no usable spawn point"), "{error}");
+}
+
+/// Runs `generate` in a way that would replace the map, and checks that it is
+/// refused and that the directory and the map are as they were.
+fn assert_refused(dir: &TempDir, map: &str, args: &[&str]) {
+    let before = fs::read(dir.path().join(map)).unwrap();
+    let names = files(dir.path());
+    let error = fail(dir, &[&["generate", map], args].concat());
+    assert_eq!(error, "error: the output would overwrite the map itself");
+    assert_eq!(fs::read(dir.path().join(map)).unwrap(), before);
+    assert_eq!(files(dir.path()), names);
+}
+
+#[test]
+fn the_map_is_not_overwritten_by_its_own_nav() {
+    // Not named .bsp, so that only the comparison of paths can tell.
+    let dir = dir_with(flat_room());
+    fs::rename(dir.path().join("room.bsp"), dir.path().join("room.map")).unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let absolute = dir.path().join("room.map");
+    let absolute = absolute.to_str().unwrap();
+    assert_refused(&dir, "room.map", &["-o", "room.map"]);
+    assert_refused(&dir, "room.map", &["-o", "./sub/../room.map"]);
+    assert_refused(&dir, "room.map", &["-o", absolute]);
+
+    // The default output of a map named .nav is the map.
+    fs::rename(absolute, dir.path().join("room.nav")).unwrap();
+    assert_refused(&dir, "room.nav", &[]);
+}
+
+#[test]
+fn no_nav_is_written_over_any_bsp() {
+    let dir = dir_with(flat_room());
+    fs::write(dir.path().join("other.BSP"), b"another map").unwrap();
+    assert_refused(&dir, "room.bsp", &["-o", "room.bsp"]);
+    assert_refused(&dir, "room.bsp", &["-o", "other.BSP"]);
+    assert_refused(&dir, "room.bsp", &["-o", "new.Bsp"]);
+    assert_eq!(
+        fs::read(dir.path().join("other.BSP")).unwrap(),
+        b"another map"
+    );
 }
 
 #[test]
