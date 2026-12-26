@@ -9,7 +9,7 @@ use crate::props::{LoadReport, Placement, PropKind, PropSolid, StaticProp};
 
 use brush::{Brush, BrushSide};
 use disp::DispMesh;
-use entities::{classify, classify_prop, EntitySolidity, PropRole};
+use entities::{classify, classify_prop, is_see_through, EntitySolidity, PropRole};
 use index::{Candidates, Index, Sweep};
 use props::{Limits, PropLoader};
 
@@ -133,6 +133,8 @@ struct Owner {
     walk_thru: u8,
     /// Is a `func_breakable`.
     breakable: bool,
+    /// Is not drawn as solid. Only traces that stop at windows stop at it.
+    see_through: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -523,6 +525,9 @@ impl World {
     }
 
     /// Whether a trace with this mask and filter takes notice of `id`.
+    ///
+    /// Whatever the filter, the engine skips entities that are see-through if the
+    /// mask has no windows in it. The world and static props are no entities.
     fn blocks(&self, id: usize, mask: u32, filter: TraceFilter) -> bool {
         match self.primitive(id) {
             Primitive::Brush(SolidBrush { brush, owner }) => {
@@ -531,7 +536,9 @@ impl World {
                     (TraceFilter::Ground, Some(owner)) => owner.breakable || owner.walk_thru != 0,
                     _ => false,
                 };
-                brush.contents & mask != 0 && !passes
+                let sees_through =
+                    mask & CONTENTS_WINDOW == 0 && owner.is_some_and(|owner| owner.see_through);
+                brush.contents & mask != 0 && !passes && !sees_through
             }
             Primitive::Triangle(DispTriangle { mesh, .. }) => {
                 self.meshes[mesh as usize].contents & mask != 0
@@ -689,6 +696,7 @@ impl BrushLoader<'_> {
                 entity: index,
                 walk_thru,
                 breakable: entity.classname().eq_ignore_ascii_case("func_breakable"),
+                see_through: is_see_through(entity),
             };
             let origin = entity.vec3("origin").unwrap_or_default();
             self.add_model(model, origin, Some(owner));
@@ -719,6 +727,7 @@ impl BrushLoader<'_> {
                 PropRole::Fixed | PropRole::Loose => 0,
             },
             breakable: false,
+            see_through: is_see_through(entity),
         };
         let model = entity.get("model").unwrap_or("");
         let at = prop_placement(entity, solid);
@@ -992,6 +1001,41 @@ mod tests {
         assert_eq!(cross(&w, 1., doors).fraction, 1.0);
         let others = TraceFilter::WalkThru(WALK_THRU_EVERYTHING & !WALK_THRU_FUNC_DOORS);
         assert!(cross(&w, 1., others).fraction < 1.0);
+    }
+
+    #[test]
+    fn a_see_through_entity_stops_only_traces_that_stop_at_windows() {
+        let wall = (vec3(-8., -64., 0.), vec3(8., 64., 128.));
+        let hits = |map: MapBuilder, mask| {
+            let bsp = Bsp::parse(&map.build()).unwrap();
+            let world = World::from_bsp(&bsp, &SolidOptions::default());
+            let (start, end) = (vec3(-50., 0., 50.), vec3(50., 0., 50.));
+            let hits = world.line_hits(start, end, mask, TraceFilter::None);
+            let trace = world.trace_line(start, end, mask, TraceFilter::None);
+            assert_eq!(trace.fraction < 1.0, hits);
+            let brush = world.find_brush_along(start, end, mask, TraceFilter::None, |_| true);
+            assert_eq!(brush.is_some(), hits);
+            hits
+        };
+        for class in ["func_brush", "func_wall", "func_door"] {
+            for (render_mode, sees_through) in
+                [("0", false), ("", false), ("10", true), ("1", true)]
+            {
+                let map = || {
+                    let pairs = [("classname", class), ("RenderMode", render_mode)];
+                    MapBuilder::new().brush_entity(&pairs, &[(wall.0, wall.1, CONTENTS_SOLID)])
+                };
+                let blind = CONTENTS_SOLID | CONTENTS_MOVEABLE;
+                assert_eq!(hits(map(), blind), !sees_through, "{class} {render_mode}");
+                assert!(hits(map(), blind | CONTENTS_WINDOW));
+                assert!(hits(map(), MASK_NPCSOLID_BRUSHONLY));
+            }
+        }
+        // The world has no such thing.
+        assert!(hits(
+            MapBuilder::new().solid_box(wall.0, wall.1),
+            CONTENTS_SOLID
+        ));
     }
 
     #[test]

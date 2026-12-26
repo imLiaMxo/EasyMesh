@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use easymesh_core::bsp::MapBuilder;
+use easymesh_core::collision::CONTENTS_SOLID;
 use easymesh_core::{
     generate, read_nav, write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions,
     GenOutput, NoControl, Phase, Progress, SolidOptions, World,
@@ -163,6 +164,42 @@ fn snipers_on_a_ledge() {
     };
     let plain = found(&analyze(ledge(2200.0), hiding));
     assert!(plain.iter().all(|&(.., flags)| flags == IN_COVER));
+}
+
+/// Two walls that the generator walks through cut off each corner of an open
+/// floor. The engine does not test see-through ones when it looks for what a
+/// sniper could shoot, whose mask has no windows in it.
+#[test]
+fn snipers_see_past_brush_entities_that_are_see_through() {
+    let run = |render_mode: &str| {
+        let floor = vec3(1900.0, 1900.0, 0.0);
+        let map = MapBuilder::new()
+            .solid_box(-floor - vec3(0.0, 0.0, 16.0), floor)
+            .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")]);
+        let brush = [("classname", "func_brush"), ("rendermode", render_mode)];
+        let corners = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let map = corners.into_iter().fold(map, |map, (x, y)| {
+            let wall = |from: (f32, f32), to: (f32, f32)| {
+                let (a, b) = (
+                    vec3(from.0 * x, from.1 * y, 0.0),
+                    vec3(to.0 * x, to.1 * y, 100.0),
+                );
+                (a.min(b), a.max(b), CONTENTS_SOLID)
+            };
+            let walls = [
+                wall((1700.0, 1700.0), (1708.0, 1900.0)),
+                wall((1700.0, 1700.0), (1900.0, 1708.0)),
+            ];
+            map.brush_entity(&brush, &walls)
+        });
+        analyze(map, spots())
+    };
+    let flags = |out: &GenOutput| -> Vec<u8> { found(out).iter().map(|s| s.3).collect() };
+    let (solid, see_through) = (run("0"), run("10"));
+    assert_eq!(flags(&solid), [EXPOSED; 4]);
+    assert_eq!(flags(&see_through), [EXPOSED | IDEAL_SNIPER_SPOT; 4]);
+    // The engine keeps a byte of the number.
+    assert_eq!(flags(&run("256")), [EXPOSED; 4]);
 }
 
 #[test]

@@ -773,7 +773,7 @@ mod tests {
     }
 
     /// Glass, grates and clip brushes let looks through; a brush that is there to
-    /// block them does not, nor does a closed door.
+    /// block them does not, nor does a closed door unless it is see-through.
     #[test]
     fn contents_decide_what_blocks_a_look() {
         use crate::collision::{CONTENTS_GRATE, CONTENTS_PLAYERCLIP, CONTENTS_WINDOW};
@@ -793,9 +793,12 @@ mod tests {
             let map = MapBuilder::new().box_with(wall.0, wall.1, contents, 0);
             assert_eq!(sees(map), is_open, "{contents:#x}");
         }
-        let door = [("classname", "func_door")];
         let solid = [(wall.0, wall.1, CONTENTS_SOLID)];
-        assert!(!sees(MapBuilder::new().brush_entity(&door, &solid)));
+        for (render_mode, is_open) in [("0", false), ("10", true)] {
+            let door = [("classname", "func_door"), ("rendermode", render_mode)];
+            let map = MapBuilder::new().brush_entity(&door, &solid);
+            assert_eq!(sees(map), is_open, "{render_mode}");
+        }
     }
 
     /// An area narrower than a sampling step has no place to look for clusters

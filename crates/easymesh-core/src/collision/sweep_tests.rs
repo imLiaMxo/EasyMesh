@@ -68,12 +68,14 @@ const HULLS: [(Vec3, Vec3); 7] = [
 ];
 
 /// The ones that generation and analysis use, and all there is.
-const MASKS: [u32; 6] = [
+const MASKS: [u32; 7] = [
     MASK_NPCSOLID_BRUSHONLY,
     MASK_NPCSOLID,
     MASK_PLAYERSOLID_BRUSHONLY,
     MASK_PLAYERSOLID,
     CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_PLAYERCLIP,
+    // What visibility goes by; 0x40 blocks sight.
+    CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_MONSTER | 0x40,
     u32::MAX,
 ];
 
@@ -339,7 +341,10 @@ fn mixed_world() -> World {
     ];
     for (i, (mins, maxs)) in random.boxes(50, 900.0).into_iter().enumerate() {
         let class = classes[i % classes.len()];
-        map = map.brush_entity(&[("classname", class)], &[(mins, maxs, CONTENTS_SOLID)]);
+        // Every third is see-through.
+        let render_mode = if i % 3 == 0 { "2" } else { "0" };
+        let pairs = [("classname", class), ("rendermode", render_mode)];
+        map = map.brush_entity(&pairs, &[(mins, maxs, CONTENTS_SOLID)]);
     }
 
     let mut bsp = Bsp::parse(&map.build()).unwrap();

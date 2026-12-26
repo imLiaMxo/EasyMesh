@@ -127,6 +127,12 @@ pub(crate) fn classify(entity: &Entity) -> EntitySolidity {
     }
 }
 
+/// Whether `entity` is drawn in any way but the normal one, as glass, holograms
+/// and hidden walls are. The engine keeps one byte of the number.
+pub(crate) fn is_see_through(entity: &Entity) -> bool {
+    leading_int(entity.get("rendermode").unwrap_or("")) & 0xff != 0
+}
+
 /// What part a prop entity plays in the map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PropRole {
