@@ -528,6 +528,18 @@ impl World {
     ///
     /// Whatever the filter, the engine skips entities that are see-through if the
     /// mask has no windows in it. The world and static props are no entities.
+    ///
+    /// It also skips props that are entities if the mask has no
+    /// [`CONTENTS_MONSTER`], and that is left out here on purpose. Hardly any trace
+    /// of the generator has it in its mask, so with it `dynamic_props` and
+    /// `loose_props` would have next to no effect, although whoever turns them on
+    /// wants those props to be solid. That goes for the line of a sniper's shot too:
+    /// it stops at them, as walking and looking do, where the engine's does not.
+    ///
+    /// Without these two options, which is the default, the reverse is left: the
+    /// engine's looks for visibility have `CONTENTS_MONSTER` in their mask and stop
+    /// at entity props, which are not loaded here. On maps with such props more areas
+    /// can come out as visible than in the game.
     fn blocks(&self, id: usize, mask: u32, filter: TraceFilter) -> bool {
         match self.primitive(id) {
             Primitive::Brush(SolidBrush { brush, owner }) => {

@@ -298,7 +298,7 @@ bounds -4600 1350 -6.9163733 -2450 6975 256.03125
 
 - Light intensity, which the game stores for each area, is not computed. Every area is written as fully lit.
 - Ladders are not looked for unless **Find ladders** or `--ladders` is on, because Valve's source only does that for Left 4 Dead.
-- Props that are entities (`prop_dynamic`, `prop_physics` and prop doors) are not solid unless switched on, because Valve's generator ignores them in nearly all of its checks.
+- Props that are entities (`prop_dynamic`, `prop_physics` and prop doors) are not solid unless switched on, because Valve's generator ignores them in nearly all of its checks. The exception is visibility: there Valve's generator does not see through them, so on maps with large props of this kind EasyMesh can list more areas as visible.
 - If the lists of what can be seen would take more than 512 MB of memory, generating stops with a message. A smaller view distance, or no visibility, gets around it. This takes a very large open map.
 - Maps compiled without visibility data take longer. A made-up map with 38,062 areas in many rooms took 17 minutes on one thread.
 - Old workshop downloads that are compressed `.bin` files are not opened.

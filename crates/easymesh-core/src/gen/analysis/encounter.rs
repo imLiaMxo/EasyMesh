@@ -29,7 +29,7 @@ struct Door {
     area: usize,
 }
 
-/// A hiding spot in cover. Others are out in the open and seen anyway.
+/// A hiding spot in cover, the only kind that an encounter lists.
 #[derive(Clone, Copy)]
 struct Spot {
     id: u32,
