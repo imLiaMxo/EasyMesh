@@ -102,6 +102,7 @@ jobs:
           cp src-tauri/target/release/bundle/nsis/*-setup.exe out/EasyMesh-setup.exe
           cp src-tauri/target/release/easymesh.exe out/EasyMesh-portable.exe
           cp target/release/easymesh-cli.exe out/easymesh-cli.exe
+          cp THIRD-PARTY-NOTICES.txt out/THIRD-PARTY-NOTICES.txt
           ls -l out
 
       - name: Check the version in the files
@@ -129,7 +130,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: easymesh-portable
-          path: out/EasyMesh-portable.exe
+          # The licences go with the app wherever it is handed on.
+          path: |
+            out/EasyMesh-portable.exe
+            out/THIRD-PARTY-NOTICES.txt
           if-no-files-found: error
 
       - name: Upload the command-line tool
@@ -247,4 +251,5 @@ jobs:
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" files/EasyMesh-setup.exe files/EasyMesh-portable.exe files/easymesh-cli.exe \
+            files/THIRD-PARTY-NOTICES.txt \
             --repo "$GITHUB_REPOSITORY" --title "EasyMesh ${TAG#v}" --generate-notes "${flags[@]}"
