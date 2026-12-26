@@ -284,3 +284,49 @@ Task 1 is done in two parts so that work can run side by side: **1a** (the `GenO
 - Wire the app's presets to the finished analysis (nothing to change if Tasks 2 and 7 to 9 kept to the interfaces; verify with one end-to-end app-library test per preset).
 - Whole-plan review, one fix wave, re-review.
 - The release workflow is proven by a manual run that builds the release files without publishing. Publishing (pushing a tag `v0.1.0`) is the owner's call: the design says the first tag comes after a nav has been loaded in the game.
+
+---
+
+## Carried forward from execution and review
+
+**Changed during the build (the design document is updated)**
+- The presets are "Same as GMod" (default: hiding spots and visibility, marked as analysed), "Mesh only" and "Full" (adds sniper and encounter spots). The published source always computes hiding spots and visibility, and `nav_quicksave`, 1 by default there, skips only the other two; this plan had taken "Mesh only" for what GMod does. The command line has the same presets (`gmod`, `mesh`, `full`). `GenOptions::default()` in the library stays without analysis.
+- Earliest occupy times are always 0.0, as the reference writes outside Counter-Strike, and have no switch. The first plan's 120.0 was a mistake; correcting it changed every pinned digest once. On the real map only those numbers differ between the old and new files.
+- Light intensity is not computed: it needs the engine's lighting. Areas keep 1.0.
+- Hiding spot ids start at 1, since 0 means "no spot" in the file.
+- Starting from all walkable ground leaves out candidates in solid leaves (the outside of a sealed map) and in the map area of a `sky_camera` that has no spawn (the 3D skybox).
+- Analysis needed faster long traces: the trace index now skips boxes that a line misses, with results identical to before. The core is optimised in test builds too.
+- Visibility fails with a message above 512,000,000 bytes of lists, and does not use a map's visibility data that is damaged so that looking things up in it takes too long.
+- The settings, a running job and its result survive the page being loaded again, and closing the window cancels a job and saves the settings first.
+- The real app is driven end to end on Linux and, in every build, on Windows.
+- The installer, the portable app and the command-line tool are attached to every build. No version was published: the first `v*` tag waits for the owner's check in the game.
+
+**Needs the owner's real install or the game**
+- Load a generated nav in the game (`sv_cheats 1`, `nav_edit 1`): no warning, NPCs path across it. Compare area count and coverage with one from `nav_generate` on the same map.
+- `easymesh-cli where` finds the game, and `easymesh-cli props <map>` shows models as `ok`. The VPK, workshop addon and model collision readers have still only seen files built here, plus the collision data inside one real map.
+- The console says what `nav_quicksave` is by default in GMod (the default preset assumes 1), and `path` gives the real order of the content.
+- Which nav GMod loads if an addon has one and there is another in `garrysmod/maps/`. The summary only says that there are two.
+- Whether GMod's `nav_generate` makes ladders. If it does, finding them should be on by default.
+- The installer on a real Windows 10 or 11 desktop: installing, the start menu, uninstalling, fetching WebView2 where it is missing. Then the app as an ordinary user, with display scaling other than 100 %, with folders whose names are not ASCII, and with a Steam that is found through the registry. CI covers none of these.
+- A map with a 3D skybox and "Also start from all walkable ground": the rule has only been tested on maps built here, as the real test map has no `sky_camera`.
+
+**Before the first version**
+- The app, its installer and the crates have version 0.1.0 (`Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `ui/package.json`). The repository already has a tag `0.2.0`, on a commit from before the app. It has no `v`, so it published nothing. Choose the first version with that in mind, and set it in those files.
+- The workflow's publishing job has never run, since only a `v*` tag starts it.
+
+**Known limits**
+- The engine's side of the visibility data (PVS) is not in the published source. How EasyMesh reads it is the most defensible reading, not a verified one.
+- Large open maps with very many small areas can go over the visibility limit: a made-up floor with 20,164 areas does, one with 19,961 does not.
+- Maps without visibility data take longer: 38,062 areas in rooms took 17 minutes on one thread.
+- Reading a map, parsing it, building the trace index and the first look for Steam cannot be interrupted. Cancel takes effect right after them.
+- In a map that leaks, starting from all walkable ground covers the outside too. A closed-off place narrower than about 130 units can be missed.
+- "Has nav" in the list is as of the last time the maps were read.
+- The previous plan's limits on content still hold: compressed `.bin` workshop downloads, links that lead outside a folder, static prop lumps with 80-byte records, models with more than one solid.
+
+**Follow-ups not done**
+- "Open folder" on Windows opens the right folder, but the first click may not select the file. Seen on the CI machine; the known workaround could open two windows.
+- Boxed collision pieces are not mentioned in the app's result, only by `easymesh-cli props`.
+- The app's result does not give the size of the file or warn that it is large.
+- Whether a page being reloaded is stopped by the keys in WebView2 itself was only tested with simulated key presses. If one got through, the page recovers.
+- The limits of options are written twice, in the core and in `ui/src/lib/options.ts`. The core has the last word, but the two have to be changed together.
+- `main.rs` of the command-line tool is still one file.
