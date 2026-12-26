@@ -825,6 +825,30 @@ mod tests {
     #[test]
     fn a_linear_mover_that_is_not_solid_never_blocks() {
         assert_turned_off_by("func_movelinear", &[("spawnflags", "8")]);
+        // The same thing under an old name.
+        assert_turned_off_by("momentary_door", &[("spawnflags", "8")]);
+    }
+
+    #[test]
+    fn a_conveyor_that_is_not_solid_never_blocks() {
+        assert_turned_off_by("func_conveyor", &[("spawnflags", "2")]);
+    }
+
+    #[test]
+    fn a_wall_that_starts_off_never_blocks() {
+        assert_turned_off_by("func_wall_toggle", &[("spawnflags", "1")]);
+    }
+
+    /// Unlike other doors, which stop a trace that does not walk through them.
+    #[test]
+    fn a_passable_door_never_blocks() {
+        for class in ["func_door", "func_door_rotating"] {
+            let door = |flags| room_with(&[("classname", class), ("spawnflags", flags)]);
+            assert!(cross(&door("0"), 1., TraceFilter::None).fraction < 1.0);
+            for filter in [TraceFilter::None, WALK] {
+                assert_eq!(cross(&door("8"), 1., filter).fraction, 1.0, "{class}");
+            }
+        }
     }
 
     #[test]

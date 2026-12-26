@@ -74,6 +74,10 @@ const BREAKS_ON_TRIGGER_ONLY: i32 = 0x1;
 const ROTATING_NOT_SOLID: i32 = 0x40;
 const TRAIN_PASSABLE: i32 = 0x8;
 const MOVELINEAR_NOT_SOLID: i32 = 0x8;
+const CONVEYOR_NOT_SOLID: i32 = 0x2;
+const DOOR_PASSABLE: i32 = 0x8;
+/// Not there until something turns it on.
+const WALL_STARTS_OFF: i32 = 0x1;
 
 /// How traces treat `entity`. Class names are compared without case.
 ///
@@ -88,6 +92,8 @@ pub(crate) fn classify(entity: &Entity) -> EntitySolidity {
     let has_flag = |flag| number("spawnflags") & flag != 0;
     match class.as_str() {
         name if name.starts_with("trigger_") || NOT_SOLID.contains(&name) => NotSolid,
+        // Lets everything through, open or closed.
+        name if name.starts_with("func_door") && has_flag(DOOR_PASSABLE) => NotSolid,
         name if name.starts_with("func_door") => WalkThru(WalkClass::FuncDoor),
         name if name.starts_with("prop_door") => WalkThru(WalkClass::PropDoor),
         // The generator ignores it whatever it is asked to walk through.
@@ -103,7 +109,10 @@ pub(crate) fn classify(entity: &Entity) -> EntitySolidity {
         },
         "func_rotating" if has_flag(ROTATING_NOT_SOLID) => NotSolid,
         "func_tracktrain" | "func_tanktrain" if has_flag(TRAIN_PASSABLE) => NotSolid,
-        "func_movelinear" if has_flag(MOVELINEAR_NOT_SOLID) => NotSolid,
+        // The second is an old name of the first.
+        "func_movelinear" | "momentary_door" if has_flag(MOVELINEAR_NOT_SOLID) => NotSolid,
+        "func_conveyor" if has_flag(CONVEYOR_NOT_SOLID) => NotSolid,
+        "func_wall_toggle" if has_flag(WALL_STARTS_OFF) => NotSolid,
         // Stops vehicles only.
         "func_vehicleclip" => NotSolid,
         // Climbed, not bumped into. Ladders are found by its bounds.
@@ -294,15 +303,34 @@ mod tests {
             ("func_tracktrain", 8),
             ("func_tanktrain", 8),
             ("func_movelinear", 8),
+            ("momentary_door", 8),
+            ("func_conveyor", 2),
             ("Func_MoveLinear", 8),
         ] {
             let with = |flags: i32| solidity_of(class, &[("spawnflags", &flags.to_string())]);
             assert_eq!(with(0), Solid, "{class}");
             assert_eq!(with(flag), NotSolid, "{class}");
-            assert_eq!(with(flag | 3), NotSolid, "{class}");
+            assert_eq!(with(flag | 1), NotSolid, "{class}");
             assert_eq!(with(1023 & !flag), Solid, "{class}");
         }
-        assert_eq!(solidity_of("func_wall", &[("spawnflags", "72")]), Solid);
+        assert_eq!(solidity_of("func_wall", &[("spawnflags", "75")]), Solid);
+    }
+
+    #[test]
+    fn a_wall_that_starts_off_is_not_solid() {
+        let wall = |flags| solidity_of("func_wall_toggle", &[("spawnflags", flags)]);
+        assert_eq!((wall("0"), wall("2")), (Solid, Solid));
+        assert_eq!((wall("1"), wall("3")), (NotSolid, NotSolid));
+    }
+
+    #[test]
+    fn a_passable_door_is_not_solid() {
+        let closed = WalkThru(WalkClass::FuncDoor);
+        for class in ["func_door", "Func_Door_Rotating"] {
+            let door = |flags| solidity_of(class, &[("spawnflags", flags)]);
+            assert_eq!((door("0"), door("1015")), (closed, closed), "{class}");
+            assert_eq!((door("8"), door("696")), (NotSolid, NotSolid), "{class}");
+        }
     }
 
     #[test]
