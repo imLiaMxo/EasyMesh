@@ -108,14 +108,20 @@ impl<'a> Sampler<'a> {
         self.nodes
     }
 
-    /// `None` if the next seed has a node already, even if others follow it.
+    /// `None` if the next seed has a node already, even if others follow it, as
+    /// in the engine. With seeds all over the map most have one by the time it is
+    /// their turn, so then those are passed over.
     fn start_from_seed(&mut self) -> Option<NodeId> {
-        let seed = *self.seeds.get(self.next_seed)?;
-        self.next_seed += 1;
-        if self.nodes.find(seed.pos).is_some() {
-            return None;
+        loop {
+            let seed = *self.seeds.get(self.next_seed)?;
+            self.next_seed += 1;
+            if self.nodes.find(seed.pos).is_none() {
+                return Some(self.nodes.add(seed.pos, seed.normal, None, false));
+            }
+            if !self.opts.seed_all_walkable {
+                return None;
+            }
         }
-        Some(self.nodes.add(seed.pos, seed.normal, None, false))
     }
 
     /// A new node near the first ladder end that has unknown ground around it.
@@ -770,6 +776,16 @@ mod tests {
         };
         assert!(reaches_top(vec![floor, on_top]));
         assert!(!reaches_top(vec![floor, covered, on_top]));
+
+        // With seeds everywhere this would leave out nearly all of them.
+        let opts = GenOptions {
+            seed_all_walkable: true,
+            ..GenOptions::default()
+        };
+        let seeds = vec![floor, covered, covered, on_top];
+        let mut sampler = Sampler::new(&world, &opts, seeds, Vec::new());
+        while sampler.step() {}
+        assert!(all(sampler.nodes()).iter().any(|n| n.pos.z > 200.0));
     }
 
     #[test]

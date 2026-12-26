@@ -376,6 +376,15 @@ impl World {
             .filter(move |b| b.contents & contents != 0)
     }
 
+    /// The displacements that block boxes and have any of `contents`.
+    pub(crate) fn displacements_with_contents(
+        &self,
+        contents: u32,
+    ) -> impl Iterator<Item = &DispMesh> {
+        let meshes = self.meshes.iter();
+        meshes.filter(move |mesh| mesh.contents & contents != 0)
+    }
+
     /// The box around the brushes of an entity, by its index in the map. `None`
     /// if the world has none of them, as for entities that are not solid: their
     /// brushes are never loaded. A `func_simpleladder` has a box although it

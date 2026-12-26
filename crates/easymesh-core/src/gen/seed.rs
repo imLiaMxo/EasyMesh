@@ -6,7 +6,7 @@ use super::node::snap_to_grid;
 use super::options::GenOptions;
 use super::{nav_trace_maxs, nav_trace_mins, GenError, DUCK_HEIGHT};
 use crate::bsp::Entity;
-use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, WALK_THRU_EVERYTHING};
+use crate::collision::{Trace, TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, WALK_THRU_EVERYTHING};
 
 /// The spawn GMod starts from.
 const PLAYER_START: &str = "info_player_start";
@@ -102,17 +102,22 @@ pub(crate) fn find_ground_for_node(
     opts: &GenOptions,
     pos: Vec3,
 ) -> Option<(Vec3, Vec3)> {
+    let trace = trace_ground_for_node(world, opts, pos);
+    (!trace.all_solid).then_some((trace.endpos, trace.normal))
+}
+
+/// The drop that `find_ground_for_node` makes.
+pub(super) fn trace_ground_for_node(world: &World, opts: &GenOptions, pos: Vec3) -> Trace {
     let start = vec3(pos.x, pos.y, pos.z + DUCK_HEIGHT - 0.1);
     let end = vec3(pos.x, pos.y, pos.z - opts.hull.death_drop);
-    let trace = world.trace_hull(
+    world.trace_hull(
         start,
         end,
         nav_trace_mins(),
         nav_trace_maxs(opts),
         MASK_NPCSOLID_BRUSHONLY,
         TraceFilter::WalkThru(WALK_THRU_EVERYTHING),
-    );
-    (!trace.all_solid).then_some((trace.endpos, trace.normal))
+    )
 }
 
 #[cfg(test)]
