@@ -76,8 +76,8 @@ pub struct MapBuilder {
     /// Name and contents of each packed file.
     packed: Vec<(String, Vec<u8>)>,
     static_props: Vec<StaticProp>,
-    /// What is not outside, if the map is sealed.
-    inside: Option<(Vec3, Vec3)>,
+    /// The boxes that are not outside. Empty if the map is not sealed.
+    inside: Vec<(Vec3, Vec3)>,
     compress: bool,
 }
 
@@ -168,9 +168,11 @@ impl MapBuilder {
     }
 
     /// Makes everything outside a box one solid leaf, as in a map without leaks,
-    /// and the box an empty one. Other maps have no nodes at all.
+    /// and the box an empty one. Called again, it adds another such box, which must
+    /// not overlap the others and is an area of its own: they count from 1. Maps
+    /// without any have no nodes at all.
     pub fn sealed(mut self, mins: Vec3, maxs: Vec3) -> Self {
-        self.inside = Some((mins, maxs));
+        self.inside.push((mins, maxs));
         self
     }
 
@@ -245,38 +247,66 @@ impl MapBuilder {
             // The leaf as head node, then no faces.
             put(&mut lumps[LUMP_MODELS], &[-(leaf as i32 + 1), 0, 0]);
         }
-        if let Some((mins, maxs)) = self.inside {
-            self.write_nodes(mins, maxs, plane_count, lumps);
+        if !self.inside.is_empty() {
+            self.write_nodes(plane_count, lumps);
         }
     }
 
-    /// Divides the world with a node for each side of the box. `first_plane` is
+    /// Divides the world with a node for each side of the boxes. `first_plane` is
     /// the number of planes so far.
-    fn write_nodes(&self, mins: Vec3, maxs: Vec3, first_plane: u16, lumps: &mut [Vec<u8>]) {
+    fn write_nodes(&self, first_plane: u16, lumps: &mut [Vec<u8>]) {
+        const CONTENTS_AT: usize = 0;
+        const AREA_AT: usize = 6;
         const HEAD_NODE_AT: usize = 36;
 
-        // The world's leaf is number 0, and the outside comes after those of the
-        // models.
-        set(&mut lumps[LUMP_LEAFS], 0, 0_u32);
+        // The world's leaf, number 0, is the first box. The outside and the other
+        // boxes come after the leaves of the models.
+        set(&mut lumps[LUMP_LEAFS], CONTENTS_AT, 0_u32);
+        set(&mut lumps[LUMP_LEAFS], AREA_AT, 1_u16);
         let mut outside = [0; LEAF_SIZE];
-        set(&mut outside, 0, CONTENTS_SOLID);
+        set(&mut outside, CONTENTS_AT, CONTENTS_SOLID);
         lumps[LUMP_LEAFS].extend(outside);
-        let outside = -(self.models.len() as i32 + 2);
-
-        for (i, side) in Brush::cuboid(mins, maxs, 0, 0).planes.iter().enumerate() {
-            put(&mut lumps[LUMP_PLANES], &side.0.to_array());
-            put(&mut lumps[LUMP_PLANES], &[side.1]);
-            put(&mut lumps[LUMP_PLANES], &[0_u32]);
-
-            let i = i as i32;
-            let inside = if i == 5 { -1 } else { i + 1 };
-            let mut node = [0; NODE_SIZE];
-            set(&mut node, 0, i32::from(first_plane) + i);
-            set(&mut node, 4, outside);
-            set(&mut node, 8, inside);
-            lumps[LUMP_NODES].extend(node);
+        for area in 2..=self.inside.len() as u16 {
+            let mut leaf = [0; LEAF_SIZE];
+            set(&mut leaf, AREA_AT, area);
+            lumps[LUMP_LEAFS].extend(leaf);
         }
+        for &(mins, maxs) in &self.inside {
+            for side in &Brush::cuboid(mins, maxs, 0, 0).planes {
+                put(&mut lumps[LUMP_PLANES], &side.0.to_array());
+                put(&mut lumps[LUMP_PLANES], &[side.1]);
+                put(&mut lumps[LUMP_PLANES], &[0_u32]);
+            }
+        }
+        self.write_nodes_of(0, first_plane.into(), &mut lumps[LUMP_NODES]);
         set(&mut lumps[LUMP_MODELS], HEAD_NODE_AT, 0_i32);
+    }
+
+    /// Adds the nodes that tell box `number` and those after it from the outside.
+    /// Returns the child that stands for them. Nodes cannot be shared, so each side
+    /// of a box has a copy of all that comes after it.
+    fn write_nodes_of(&self, number: usize, first_plane: i32, nodes: &mut Vec<u8>) -> i32 {
+        const SIDES: i32 = 6;
+
+        let outside = -(self.models.len() as i32 + 2);
+        if number == self.inside.len() {
+            return outside;
+        }
+        let inside = match number {
+            0 => -1,
+            _ => outside - number as i32,
+        };
+        let first = nodes.len() / NODE_SIZE;
+        nodes.resize(nodes.len() + SIDES as usize * NODE_SIZE, 0);
+        for i in 0..SIDES {
+            let beyond = self.write_nodes_of(number + 1, first_plane, nodes);
+            let at = first as i32 + i;
+            let node = &mut nodes[at as usize * NODE_SIZE..];
+            set(node, 0, first_plane + number as i32 * SIDES + i);
+            set(node, 4, beyond);
+            set(node, 8, if i == SIDES - 1 { inside } else { at + 1 });
+        }
+        first as i32
     }
 
     /// Every displacement gets a face with four vertices and edges of its own.

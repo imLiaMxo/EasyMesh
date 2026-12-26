@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use common::*;
@@ -9,7 +10,7 @@ use easymesh_core::bsp::MapBuilder;
 use easymesh_core::collision::{CONTENTS_LADDER, CONTENTS_SOLID, SURF_SKY};
 use easymesh_core::{
     generate, write_nav, Bsp, GenControl, GenError, GenOptions, GenOutput, NavArea, NoControl,
-    SolidOptions, World,
+    Progress, SolidOptions, World,
 };
 use glam::vec3;
 
@@ -136,16 +137,30 @@ fn the_outside_of_a_sealed_map_is_not_walked_on() {
 
 #[test]
 fn seeding_can_be_cancelled() {
-    struct Cancelled;
+    #[derive(Default)]
+    struct Cancelled {
+        asked: Cell<u32>,
+        reports: u32,
+    }
     impl GenControl for Cancelled {
+        fn progress(&mut self, _: Progress) {
+            self.reports += 1;
+        }
+
         fn cancelled(&self) -> bool {
+            self.asked.set(self.asked.get() + 1);
             true
         }
     }
     let bsp = Bsp::parse(&flat_room().build()).unwrap();
     let world = World::from_bsp(&bsp, &SolidOptions::default());
-    let result = generate(&bsp, &world, &seed_all(), &mut Cancelled);
-    assert!(matches!(result, Err(GenError::Cancelled)));
+    // Seeding does not report, and exploring begins with a report.
+    for (opts, reports) in [(seed_all(), 0), (GenOptions::default(), 1)] {
+        let mut ctl = Cancelled::default();
+        let result = generate(&bsp, &world, &opts, &mut ctl);
+        assert!(matches!(result, Err(GenError::Cancelled)));
+        assert_eq!((ctl.asked.get(), ctl.reports), (1, reports));
+    }
 }
 
 /// The post's top is an island: it can be fallen off only by those who are on it,

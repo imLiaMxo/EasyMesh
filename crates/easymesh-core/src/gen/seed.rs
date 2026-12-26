@@ -29,6 +29,12 @@ const FALLBACK_SPAWNS: [&str; 14] = [
     "info_player_coop",
 ];
 
+/// Whether players can start at this entity, in any game that maps are made for.
+pub(super) fn is_spawn(entity: &Entity) -> bool {
+    let mut classes = std::iter::once(PLAYER_START).chain(FALLBACK_SPAWNS);
+    classes.any(|class| entity.classname().eq_ignore_ascii_case(class))
+}
+
 /// A position to start exploring from: on the grid, with the ground's normal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Seed {

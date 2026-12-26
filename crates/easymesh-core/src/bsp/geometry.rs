@@ -66,19 +66,19 @@ pub(super) struct LeafTree {
 
 /// A part of the world that one side of each plane on the way to it leaves.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Leaf {
+pub(crate) struct Leaf {
     pub contents: u32,
     /// The part of the map's visibility data that it belongs to. `None` for a leaf
     /// in a wall or outside.
     pub cluster: Option<u16>,
-    /// The part of the map between area portals that it belongs to.
-    #[allow(dead_code)] // Kept with the rest, but nothing asks for it yet.
+    /// The part of the map between area portals that it belongs to. 0 for a leaf
+    /// in a wall or outside.
     pub area: u16,
 }
 
 impl LeafTree {
-    /// See `Bsp::leaf_contents_at`.
-    pub fn contents_at(&self, planes: &[BspPlane], point: Vec3) -> Option<u32> {
+    /// See `Bsp::leaf_at`.
+    pub fn leaf_at(&self, planes: &[BspPlane], point: Vec3) -> Option<&Leaf> {
         let mut child = self.head;
         // No way down passes a node twice, unless the tree is corrupt.
         for _ in 0..self.nodes.len() {
@@ -88,7 +88,7 @@ impl LeafTree {
             child = children[usize::from(is_behind)];
             if child < 0 {
                 // `!c` is `-(c + 1)` without the overflow.
-                return self.leaves.get(!child as usize).map(|leaf| leaf.contents);
+                return self.leaves.get(!child as usize);
             }
         }
         None
@@ -862,6 +862,34 @@ mod tests {
         assert_eq!(bsp.models[0].brushes, [0, 1]);
     }
 
+    fn contents_at(bsp: &Bsp, point: Vec3) -> Option<u32> {
+        bsp.leaf_at(point).map(|leaf| leaf.contents)
+    }
+
+    #[test]
+    fn rooms_of_a_sealed_map_are_areas_of_their_own() {
+        let door = [(Vec3::ZERO, Vec3::ONE, CONTENTS_SOLID)];
+        let rooms = [0.0, 100.0, -200.0].map(|x| (vec3(x, 0., 0.), vec3(x + 50., 50., 50.)));
+        let map = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE);
+        let map = map.brush_entity(&[("classname", "func_door")], &door);
+        let map = rooms
+            .iter()
+            .fold(map, |map, room| map.sealed(room.0, room.1));
+        let bsp = Bsp::parse(&map.build()).unwrap();
+        assert_eq!(bsp.models[0].brushes, [0]);
+        let leaf = |x| {
+            let leaf = bsp.leaf_at(vec3(x, 25., 25.)).unwrap();
+            (leaf.contents, leaf.area)
+        };
+        assert_eq!(
+            [leaf(25.), leaf(125.), leaf(-175.)],
+            [(0, 1), (0, 2), (0, 3)]
+        );
+        for x in [-300., -100., 75., 200.] {
+            assert_eq!(leaf(x), (CONTENTS_SOLID, 0));
+        }
+    }
+
     #[test]
     fn a_point_is_in_the_leaf_that_the_planes_lead_to() {
         let (mins, maxs) = (vec3(-10., -20., -30.), vec3(10., 20., 30.));
@@ -874,11 +902,11 @@ mod tests {
         assert_eq!(bsp.models[0].brushes, [0]);
         assert_eq!(bsp.models[1].brushes, [1]);
         for point in [Vec3::ZERO, mins + 1.0, maxs - 1.0] {
-            assert_eq!(bsp.leaf_contents_at(point), Some(0), "{point}");
+            assert_eq!(contents_at(&bsp, point), Some(0), "{point}");
         }
         for axis in Vec3::AXES {
             for point in [axis * 31.0, axis * -31.0] {
-                assert_eq!(bsp.leaf_contents_at(point), Some(CONTENTS_SOLID), "{point}");
+                assert_eq!(contents_at(&bsp, point), Some(CONTENTS_SOLID), "{point}");
             }
         }
     }
@@ -886,10 +914,7 @@ mod tests {
     #[test]
     fn a_damaged_or_missing_tree_has_no_leaf_for_a_point() {
         let plain = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE).build();
-        assert_eq!(
-            Bsp::parse(&plain).unwrap().leaf_contents_at(Vec3::ZERO),
-            None
-        );
+        assert_eq!(contents_at(&Bsp::parse(&plain).unwrap(), Vec3::ZERO), None);
 
         let planes = [BspPlane {
             normal: Vec3::X,
@@ -906,7 +931,7 @@ mod tests {
                 nodes: nodes.to_vec(),
                 leaves: vec![leaf(7), leaf(8)],
             };
-            tree.contents_at(&planes, point)
+            tree.leaf_at(&planes, point).map(|leaf| leaf.contents)
         };
         // Leaf 0 in front, and leaf 1 behind node 1.
         let good = [(0, [-1, 1]), (0, [-1, -2])];

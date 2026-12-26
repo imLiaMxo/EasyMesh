@@ -22,7 +22,7 @@ pub(crate) use pvs::{ClusterSet, Costs, Place, PlaceLimits, Pvs};
 use glam::Vec3;
 
 use crate::props::{read_static_props, unreadable_static_props, StaticProps};
-use geometry::{Geometry, LeafTree};
+use geometry::{Geometry, Leaf, LeafTree};
 use pvs::StoredRows;
 
 /// Why a `.bsp` could not be read.
@@ -92,11 +92,11 @@ impl Bsp {
         })
     }
 
-    /// The contents of the leaf of the world that `point` is in. The map
-    /// compiler makes everything outside a sealed map solid. `None` if the world
-    /// is not divided into leaves, or if the way to the leaf is damaged.
-    pub(crate) fn leaf_contents_at(&self, point: Vec3) -> Option<u32> {
-        self.leaf_tree.contents_at(&self.planes, point)
+    /// The leaf of the world that `point` is in. The map compiler makes everything
+    /// outside a sealed map solid. `None` if the world is not divided into leaves,
+    /// or if the way to the leaf is damaged.
+    pub(crate) fn leaf_at(&self, point: Vec3) -> Option<&Leaf> {
+        self.leaf_tree.leaf_at(&self.planes, point)
     }
 
     /// Which parts of the map may see each other. Reads the data anew each time.
@@ -216,6 +216,29 @@ mod tests {
         // Cut short, so that most lumps are missing.
         let result = Bsp::parse(&good[..lumps::HEADER_SIZE]);
         assert!(matches!(result, Err(BspError::Truncated { .. })));
+    }
+
+    #[test]
+    fn spawns_of_a_real_map_are_inside_it() {
+        let Some(bytes) = crate::testmaps::real_map() else {
+            return;
+        };
+        let bsp = Bsp::parse(&bytes).unwrap();
+        let is_solid = |leaf: &Leaf| leaf.contents & crate::collision::CONTENTS_SOLID != 0;
+        let spawns = bsp.entities.iter();
+        let spawns = spawns.filter(|e| e.classname().starts_with("info_player_"));
+        let mut count = 0;
+        for spawn in spawns {
+            let above = spawn.vec3("origin").unwrap() + Vec3::Z * 35.5;
+            let leaf = bsp.leaf_at(above).unwrap();
+            assert!(!is_solid(leaf) && leaf.area > 0, "{above}: {leaf:?}");
+            count += 1;
+        }
+        assert!(count > 5, "{count}");
+        for far in [Vec3::splat(16_000.0), Vec3::splat(-16_000.0)] {
+            let leaf = bsp.leaf_at(far).unwrap();
+            assert!(is_solid(leaf) && leaf.area == 0, "{leaf:?}");
+        }
     }
 
     #[test]

@@ -78,7 +78,7 @@ Most of the size of a file can be visibility, above all on large open maps. `--n
 
 The game has nothing like these two, so they are off unless asked for:
 
-- `--seed-all` covers places that cannot be reached on foot from a spawn, and maps that have no spawn at all. It can also cover roofs that players cannot get to.
+- `--seed-all` covers places that cannot be reached on foot from a spawn, and maps that have no spawn at all. It leaves out the 3D skybox, as long as the map is sealed. It can also cover roofs that players cannot get to.
 - `--clean-tiny-areas` removes groups of areas that together cover less than 10,000 square units (100 by 100) and that no connection or ladder joins to the rest. The largest group is always kept.
 
 #### Game content and props

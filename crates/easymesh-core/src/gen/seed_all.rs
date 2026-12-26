@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use glam::{vec2, vec3, Vec2, Vec3};
 
 use super::node::snap_to_grid;
-use super::seed::{trace_ground_for_node, Seed};
+use super::seed::{is_spawn, trace_ground_for_node, Seed};
 use super::{is_in_map, GenOptions, Stopped, MAX_COORD};
-use crate::bsp::Bsp;
+use crate::bsp::{Bsp, Entity};
 use crate::collision::brush::Brush;
 use crate::collision::disp::DispMesh;
 use crate::collision::{
@@ -46,6 +46,12 @@ const TRIES_PER_CHECK: usize = 256;
 /// solid. In a map that leaks it does not, so everything outside is seeded too,
 /// as it is in a map without a tree.
 ///
+/// So is the 3D skybox, the small model of the surroundings that players see
+/// around the map but are never in. It is a sealed room of its own with a
+/// `sky_camera`, so everything in the same part of the map as one of those is left
+/// out. Parts are told apart by the area numbers of the tree's leaves. A part that
+/// also has a spawn in it is not left out, whatever else is there.
+///
 /// The seeds are ordered by Z, then Y, then X, whatever the order of the brushes.
 pub(crate) fn seed_all_walkable(
     bsp: &Bsp,
@@ -66,6 +72,7 @@ fn seed_within(
     existing: &[Seed],
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Seed>, Stopped> {
+    let skyboxes = skybox_areas(bsp, opts);
     let mut seeds = Vec::new();
     for (i, &surface) in find_candidates(max_candidates, world, opts, stop)?
         .iter()
@@ -75,7 +82,7 @@ fn seed_within(
             return Err(Stopped);
         }
         let seed = find_seed(world, opts, surface);
-        seeds.extend(seed.filter(|seed| !is_outside(bsp, opts, seed.pos)));
+        seeds.extend(seed.filter(|seed| is_for_players(bsp, opts, &skyboxes, seed.pos)));
     }
     seeds.sort_by(|a, b| by_place(&a.pos, &b.pos));
 
@@ -117,12 +124,34 @@ fn find_seed(world: &World, opts: &GenOptions, surface: Vec3) -> Option<Seed> {
     is_seed.then_some(Seed { pos, normal })
 }
 
-/// Whether ground is outside a sealed map. The point that is looked up is well
-/// above it, so that rounding cannot put it below the surface.
-fn is_outside(bsp: &Bsp, opts: &GenOptions, ground: Vec3) -> bool {
-    let middle = ground + Vec3::Z * opts.hull.half_height;
-    let contents = bsp.leaf_contents_at(middle);
-    contents.is_some_and(|contents| contents & CONTENTS_SOLID != 0)
+/// The point that is looked up in the map's tree for a place on the ground. It is
+/// well above it, so that rounding cannot put it below the surface.
+fn above_ground(opts: &GenOptions, ground: Vec3) -> Vec3 {
+    ground + Vec3::Z * opts.hull.half_height
+}
+
+/// Whether ground is neither outside a sealed map nor in one of `skyboxes`.
+fn is_for_players(bsp: &Bsp, opts: &GenOptions, skyboxes: &[u16], ground: Vec3) -> bool {
+    bsp.leaf_at(above_ground(opts, ground))
+        .is_none_or(|leaf| leaf.contents & CONTENTS_SOLID == 0 && !skyboxes.contains(&leaf.area))
+}
+
+/// The areas that have a `sky_camera` in them but no spawn.
+fn skybox_areas(bsp: &Bsp, opts: &GenOptions) -> Vec<u16> {
+    // The map compiler numbers areas from 1.
+    let area_at = |point: Vec3| bsp.leaf_at(point).map(|leaf| leaf.area).filter(|&a| a != 0);
+    let origins = |is_wanted: fn(&Entity) -> bool| {
+        let entities = bsp.entities.iter().filter(move |&e| is_wanted(e));
+        entities.map(|e| e.vec3("origin").unwrap_or_default())
+    };
+    let played_in: Vec<u16> = origins(is_spawn)
+        .filter_map(|spawn| area_at(above_ground(opts, spawn)))
+        .collect();
+    let cameras = origins(|e| e.classname().eq_ignore_ascii_case("sky_camera"));
+    cameras
+        .filter_map(area_at)
+        .filter(|area| !played_in.contains(area))
+        .collect()
 }
 
 /// Whether a crouching player fits on the ground at `pos`, which one that stands
@@ -177,6 +206,9 @@ fn find_candidates(
     let mut spacing = SPACING;
     // From the width of the map on, each surface has one position at most.
     while count(spacing) > max && spacing < 2.0 * MAX_COORD {
+        if stop() {
+            return Err(Stopped);
+        }
         spacing *= 2.0;
     }
 
@@ -186,11 +218,12 @@ fn find_candidates(
             return Err(Stopped);
         }
         let grid = Grid::over(brush.mins, brush.maxs, spacing);
-        let tops = grid.positions().filter_map(|at| {
-            let z = walkable_top(brush, at, opts)?;
-            Some(at.extend(z))
-        });
-        found.extend(tops);
+        for (i, at) in grid.positions().enumerate() {
+            if i % TRIES_PER_CHECK == TRIES_PER_CHECK - 1 && stop() {
+                return Err(Stopped);
+            }
+            found.extend(walkable_top(brush, at, opts).map(|z| at.extend(z)));
+        }
     }
     for mesh in meshes {
         if stop() {
@@ -546,6 +579,72 @@ mod tests {
             assert_eq!(result, Err(Stopped));
             assert_eq!(asked, allowed + 1);
         }
+    }
+
+    #[test]
+    fn building_the_positions_can_be_stopped_anywhere() {
+        let (_, world) = load(slab(5000.0, 0.0));
+        let opts = GenOptions::default();
+        let run = |max, allowed| {
+            let mut asked = 0;
+            let mut stop = || {
+                asked += 1;
+                asked > allowed
+            };
+            let found = find_candidates(max, &world, &opts, &mut stop);
+            (found.map(|found| found.len()), asked)
+        };
+        // 100 by 100 positions on one brush: once for it, and after every 256.
+        assert_eq!(run(10_000, usize::MAX), (Ok(10_000), 1 + 39));
+        // 50, 25, 13, 7, 4, 2 and 1 along each side.
+        assert_eq!(run(1, usize::MAX), (Ok(1), 7 + 1));
+        for (max, allowed) in [(10_000, 1), (10_000, 20), (1, 0), (1, 6)] {
+            assert_eq!(run(max, allowed), (Err(Stopped), allowed + 1));
+        }
+    }
+
+    /// A sealed room, and a sealed one next to it with walls of its own that holds
+    /// these entities.
+    fn with_second_room(entities: &[(&str, &str)]) -> Vec<Seed> {
+        let (mins, maxs) = (vec3(600.0, -100.0, 0.0), vec3(800.0, 100.0, 200.0));
+        let map = empty_room()
+            .entity(&[("classname", "info_player_start"), ("origin", "0 0 0")])
+            .solid_box(vec3(584.0, -116.0, -16.0), vec3(816.0, 116.0, 0.0))
+            .sealed(vec3(-200.0, -200.0, 0.0), vec3(200.0, 200.0, 256.0))
+            .sealed(mins, maxs);
+        let map = entities.iter().fold(map, |map, (class, origin)| {
+            map.entity(&[("classname", class), ("origin", origin)])
+        });
+        seeds(map)
+    }
+
+    #[test]
+    fn the_3d_skybox_is_not_seeded() {
+        let rooms = |entities: &[(&str, &str)]| {
+            let found = with_second_room(entities);
+            let first = found.iter().filter(|s| s.pos.x < 400.0).count();
+            (first, found.len() - first)
+        };
+        let (first, second) = rooms(&[]);
+        assert!(first >= 9 && second >= 4, "{first} {second}");
+        let camera = ("sky_camera", "700 0 50");
+        assert_eq!(rooms(&[camera]), (first, 0));
+        // Any of several, one of them in a wall.
+        let in_wall = ("sky_camera", "400 0 50");
+        assert_eq!(rooms(&[in_wall, ("Sky_Camera", "700 0 50")]), (first, 0));
+        assert_eq!(rooms(&[in_wall]), (first, second));
+        // Someone starts there, or the camera is where they do.
+        let spawn = ("info_player_deathmatch", "650 0 0");
+        assert_eq!(rooms(&[camera, spawn]), (first, second));
+        assert_eq!(rooms(&[("sky_camera", "50 0 50")]), (first, second));
+    }
+
+    /// There are no areas to tell the skybox by.
+    #[test]
+    fn a_sky_camera_changes_nothing_in_a_map_without_a_tree() {
+        let camera = [("classname", "sky_camera"), ("origin", "0 0 50")];
+        let found = seeds(slab(150.0, 0.0).entity(&camera));
+        assert_eq!(found, seeds(slab(150.0, 0.0)));
     }
 
     #[test]
