@@ -1,20 +1,137 @@
 # EasyMesh
 
-EasyMesh is a Rust library and command-line tool that turns Source engine `.bsp` maps into Garry's Mod `.nav` files without running the game. It is in early development. The generation method follows Valve's published navigation mesh generator from the Source SDK 2013; no SDK code is included in this repository (`scripts/fetch-reference.sh` downloads a local, git-ignored copy for development reference).
+EasyMesh makes navigation meshes (`.nav` files) for Garry's Mod maps without starting the game. It is a Windows app, with a command-line tool that does the same. It reads a map (`.bsp`), works out where a player can walk, and writes a `.nav` file for the game to load. It follows the method of `nav_generate`, going by the source code that Valve has published in the Source SDK 2013. None of that code is included here.
 
-## Getting the Windows build
+No file made by EasyMesh has been loaded in Garry's Mod yet. See [Status and limits](#status-and-limits) for what has been checked and what has not.
 
-Every push to `main` is tested and built on Windows by GitHub. To download the command-line tool, open the repository's **Actions** tab, pick the latest successful **Build** run, and download `easymesh-cli-windows` under **Artifacts** (you need to be signed in to GitHub; artifacts are kept for 90 days). Unzip it and run `easymesh-cli.exe` from a terminal:
+- [Download](#download)
+- [Using the app](#using-the-app)
+- [Command-line tool](#command-line-tool)
+- [Status and limits](#status-and-limits)
+- [Building from source](#building-from-source)
+- [Licence](#licence)
+
+## Download
+
+EasyMesh runs on Windows 10 and 11, 64-bit.
+
+Versions are published on the repository's [Releases](../../releases) page. **None has been published yet.** Until then, and for the latest build at any time:
+
+1. Sign in to GitHub. Without that, the files below cannot be downloaded.
+2. Open the repository's [Actions](../../actions/workflows/build.yml) tab and choose the latest **Build** run with a green tick.
+3. Under **Artifacts** at the bottom of the page, download one of these. Each is a `.zip` with one file in it.
+
+| Artifact | What it is |
+|---|---|
+| `easymesh-setup` | The installer. Installs the app for the current user |
+| `easymesh-portable` | The app as a single `.exe`, which runs without installing |
+| `easymesh-cli-windows` | The [command-line tool](#command-line-tool) |
+
+GitHub deletes the artifacts of a run after a while (90 days unless the repository says otherwise).
+
+The app needs Microsoft's WebView2 runtime. Windows 11 includes it. The installer downloads it if it is missing. The portable `.exe` does not, so there it has to be present already.
+
+**Windows will warn about these files**, because they are not signed with a certificate that says who made them. A blue window with the title "Windows protected your PC" says that an unrecognised app was kept from starting. To go on, choose **More info** and then **Run anyway**. The warning appears for any unsigned program that few people have downloaded. It does not mean that something was found in the file, and it does not mean that the file was found to be safe. Only go on if you downloaded it from this repository.
+
+## Using the app
+
+### First start
+
+EasyMesh looks for Garry's Mod through Steam and shows its folder at the top of the window. It then reads the game's files, addons and workshop downloads, which can take a while if there are many. **Cancel** stops that, and **Refresh** starts it again.
+
+- If the game is not found, choose the `GarrysMod` folder inside your Steam library.
+- **Change**, beside the folder, picks another one.
+- **Browse…** opens a map file from anywhere, also if the game was not found. Props are then only solid if their models are packed into the map.
+
+The button at the top right switches between the system's theme, light and dark. Your choices are remembered, in `%APPDATA%\io.github.imliamxo.easymesh`. The installed app and the portable one share them.
+
+### Choosing a map
+
+The list on the left has every map that was found, in groups: Garry's Mod, each addon, each workshop item, and other installed Source games such as Counter-Strike: Source. Type in the box above it to search by name.
+
+**has nav** beside a map means that there is a `.nav` file for it already. **has nav (in addon)** means that its addon comes with one. This is as it was when the maps were last read, so a mesh that you have just made shows after **Refresh**.
+
+### Presets
+
+| Preset | What it writes |
+|---|---|
+| **Same as GMod** (default) | The areas and their connections, hiding spots, and which areas can be seen from each other (visibility) |
+| **Mesh only** | The areas and their connections, and nothing else. The quickest. The game should say that the mesh needs `nav_analyze`, and use it all the same |
+| **Full** | The same as the first, and also sniper spots and encounter spots. The slowest |
+
+The first is the default because it is what `nav_generate` does if no setting is changed, going by Valve's published source. **Full** is what it does with `nav_quicksave 0`.
+
+On the map used for testing (`dm_lockdown`, 379 areas) the three took 0.7, 0.4 and 1.2 seconds on a computer with 4 cores, without props. Large maps take longer.
+
+### Advanced
+
+**Advanced** has the individual settings, in these groups: Start from, GMod settings, Player size, Solids, Analysis, Fixes, and Performance. The defaults are Valve's values. A changed setting shows its default beside it, the preset becomes **Custom**, and **Reset to defaults** undoes all changes. Most people need none of it. Two settings do something that Valve's generator cannot:
+
+- **Also start from all walkable ground** (under Start from). Normally the mesh covers what can be reached from one spawn point. This also starts from the tops of the map's brushes and from its terrain, wherever a player has room. It adds places that cannot be reached on foot from the spawn, and makes maps without any spawn possible. It leaves out the outside of sealed maps and the 3D skybox (the small model of the surroundings). In a map that leaks, the outside is covered too. It can add roofs that players cannot get to.
+- **Remove tiny areas that connect to nothing** (under Fixes). Removes groups of areas that together cover less than 10,000 square units (100 by 100) and that no connection or ladder joins to the rest. The largest group always stays.
+
+### Saving
+
+The file goes to `garrysmod/maps`, with the name of the map. **Save to** can change that to the folder of the map or to a folder of your choice.
+
+A `.nav` file that is already there is never lost. It is kept beside the new one with the date and time in its name, such as `gm_construct.nav.2026-12-26_1430.bak`. To go back to it, delete the new file and remove everything after `.nav` from the name of the old one.
+
+### Generating
+
+Choose **Generate**. The line at the bottom shows what is being done and for how long. **Cancel** stops it, and then nothing is written and an existing file is not touched. Once the file is being saved it is too late to cancel.
+
+If the map has no spawn point, or no ground under it, the window says so and offers to generate from all walkable ground instead.
+
+### The result
+
+The result shows the time, the number of areas, connections, ladders and hiding spots, where the file was saved (**Open folder** goes there) and the name under which the previous file was kept.
+
+Below is the mesh from above. The colour shows the height; stairs and areas to crouch in have colours of their own.
+
+| To | Do this |
+|---|---|
+| Move | Drag, or use the arrow keys |
+| Zoom | Turn the mouse wheel, or press `+` and `-` |
+| See the whole mesh again | Double-click, or press `0` |
+| See the size and height of an area | Point at it |
+
+### Messages about props
+
+Props (models such as crates and pillars) block the way with the collision shape in their model's files. EasyMesh has to find and read those.
+
+- **Solid props: 812 static** is how many were used. By default only static props count, as in Valve's generator. The others can be switched on under Advanced, in Solids.
+- **12 props skipped: model not found** means that these were treated as if they were not there, so the mesh can run through them. The line opens to show the model, the reason and the number of each.
+
+| Reason | What it means |
+|---|---|
+| model not found | The model is neither in the map nor in the game, your addons or the other Source games that you have installed. Often it belongs to a game or addon that you do not have |
+| collision file not found | The model is there, but not the file with its collision shape |
+| model unreadable, collision file unreadable, could not be read | The file is damaged, or of a kind that EasyMesh does not know |
+| model and collision do not match | The two files are from different versions of the model |
+| no usable collision pieces | The collision file has no shape that can be used |
+| position, angles or scale not usable | The map places the prop in a way that makes no sense |
+
+Check places with skipped props in the game, and correct the mesh there if it matters.
+
+Other messages say that a map comes with a nav mesh of its own (then it is not known which of the two the game uses), or that it has no usable visibility data (then visibility takes longer and may list more areas).
+
+### Trying it in the game
+
+1. Start the map in single player. If it was running already when the file was made, start it again, since the game reads the file when a map starts.
+2. Open the console and enter `sv_cheats 1`, then `nav_edit 1`. The mesh around you is drawn on the ground.
+3. `nav_edit 0` hides it.
+
+These commands are from Valve's source and have not been tried in Garry's Mod with a file from EasyMesh.
+
+## Command-line tool
+
+Unzip `easymesh-cli-windows` and run `easymesh-cli.exe` in a terminal:
 
 ```
 easymesh-cli.exe generate "C:\Program Files (x86)\Steam\steamapps\common\GarrysMod\garrysmod\maps\gm_construct.bsp"
 ```
 
-Windows may warn that the file is from an unknown publisher, because the build is not code-signed.
-
-## Command line
-
-From a checkout, run the tool with `cargo run --release -p easymesh-cli --` followed by a command. With the Windows build, use `easymesh-cli.exe` instead.
+It opens maps that are files of their own, not those inside a workshop addon. The app can open both. `easymesh-cli.exe generate --help` lists every option.
 
 ### generate
 
@@ -32,7 +149,7 @@ props: 0 static, 0 dynamic, 0 loose
 skipped: 229 props across 46 models (run "easymesh-cli props" for the list)
 ```
 
-This is a run without the game's content (`--no-game`), so all props are skipped. The `props` line counts the props that are collided with. The `skipped` line, `damaged: <N> models lost part of their collision` and `left out: <N> props (limits reached; see warnings)`, appear only when there is something to say. So do `hiding spots`, `visibility` and `removed: <N> tiny areas`. If the map's own visibility data is missing or damaged, a line says so: visibility then takes longer and may list more areas. A second line says where the mesh was started from if that is not simply `info_player_start`: another kind of spawn, or all walkable ground with `--seed-all`.
+This is a run without the game's content (`--no-game`), so all props are skipped. The `props` line counts the props that are collided with. The `skipped` line, `damaged: <N> models lost part of their collision` and `left out: <N> props (limits reached; see warnings)` appear only when there is something to say. So do `hiding spots`, `visibility` and `removed: <N> tiny areas`. If the map's own visibility data is missing or damaged, a line says so: visibility then takes longer and may list more areas. Another line says where the mesh was started from if that is not simply `info_player_start`: another kind of spawn, or all walkable ground with `--seed-all`.
 
 | Flag | Effect |
 |---|---|
@@ -68,17 +185,17 @@ Once the areas are made, they can be analysed. A preset chooses how much of that
 | `mesh` | no | no | no | no | no |
 | `full` | yes | yes | yes | yes | yes |
 
-`gmod` is the default because it is what `nav_generate` does in the game if no setting is changed: it always finds hiding spots and visibility, and skips the other two because `nav_quicksave` is 1. `full` is what it does with `nav_quicksave 0`. `mesh` is the quickest; GMod prints a "needs nav_analyze" note when it loads such a file, and the mesh is usable.
+`gmod` is the default because it is what `nav_generate` does in the game if no setting is changed, going by Valve's published source: it always finds hiding spots and visibility, and skips the other two because `nav_quicksave` is 1. Whether Garry's Mod itself has `nav_quicksave` at 1 has not been checked. `full` is what it does with `nav_quicksave 0`. `mesh` is the quickest; by the same source, the game prints a note that the mesh needs `nav_analyze` when it loads such a file, and uses it all the same.
 
 The switches in the table above change the preset in either direction, for example `--preset full --no-encounter-spots` or `--preset mesh --hiding-spots`. A file is marked as analysed if it has both hiding spots and visibility.
 
-Most of the size of a file can be visibility, above all on large open maps. `--no-visibility` or a smaller `--max-view-distance` makes it smaller.
+Most of the size of a file can be visibility, above all on large open maps. `--no-visibility` or a smaller `--max-view-distance` makes it smaller. If visibility would take more than 512 MB of memory, `generate` stops with a message that says to use one of the two, and nothing is written.
 
 #### EasyMesh's own fixes
 
-The game has nothing like these two, so they are off unless asked for:
+Valve's generator has nothing like these two, so they are off unless asked for:
 
-- `--seed-all` covers places that cannot be reached on foot from a spawn, and maps that have no spawn at all. It leaves out the 3D skybox, as long as the map is sealed. It can also cover roofs that players cannot get to.
+- `--seed-all` also starts from the tops of the map's brushes and from its terrain, wherever there is room to stand. That covers places that cannot be reached on foot from a spawn, and maps that have no spawn at all. It leaves out the outside of a sealed map, and the 3D skybox (the part of the map that has a `sky_camera` and no spawn). In a map that leaks, it covers the outside too. It can also cover roofs that players cannot get to, and can miss closed-off places narrower than about 130 units.
 - `--clean-tiny-areas` removes groups of areas that together cover less than 10,000 square units (100 by 100) and that no connection or ladder joins to the rest. The largest group is always kept.
 
 #### Game content and props
@@ -128,7 +245,7 @@ Shows the Garry's Mod folder that is used, the Steam libraries, the other Source
 
 ### Checking props on a real install
 
-The readers for VPK archives, workshop addons and model collision files have not yet met a real install, so this check is useful:
+The readers for VPK archives, workshop addons and model collision files have not been tried on a real install, so this check is useful:
 
 1. Run `easymesh-cli.exe where`. Check the folder, libraries and games, and read any warnings.
 2. Run `easymesh-cli.exe props <MAP.bsp> > props.txt 2>&1` (in Command Prompt) on a map you know.
@@ -161,10 +278,87 @@ bounds -4600 1350 -6.9163733 -2450 6975 256.03125
 
 `bsp_size` is the size of the map the file was made for, and `analyzed` is 1 if the file is marked as analysed. `sniper_spots` counts the hiding spots that suit a sniper, and `encounters` the ways through areas that spots were looked for on. `visibility_areas` is the number of areas that say what can be seen, `visibility_entries` the total length of their lists, and `visibility_inherited` the number of areas that only store how they differ from a neighbour. `bounds` are the lowest X, Y and Z and then the highest.
 
-## Status
+## Status and limits
 
-Static props are collided with when their models are found, and dynamic and loose props on request. Analysis is computed too: hiding spots and visibility by default, sniper and encounter spots on request.
+### What has been checked
 
-No file has been compared with one that the game itself wrote, so how closely they match is not known. Visibility also relies on the engine's own check of which parts of a map can be seen from which (PVS). The source of that check is not published, so EasyMesh reproduces it from the visibility data in the map, and its details may differ.
+- The steps of the generator were written and reviewed against Valve's source, with tests on small maps built for the purpose and on one real Valve map, `dm_lockdown`. The same map and settings give the same file with any number of threads.
+- Visibility was compared with a second implementation written separately from Valve's source. On three meshes the two gave the same result for every area.
+- The real app is driven from start to end by a script, on Linux and on GitHub's Windows Server 2025 machine: choosing maps, generating, cancelling, dialogs, closing. The Windows run is part of every build.
 
-The readers for VPK archives, workshop addons and model collision files are built from documented layouts. They have been checked on synthetic files and on the collision data inside one real map, not yet on a real install. The test suite runs on Linux and on Windows; the tool has not yet been tried on real Garry's Mod maps.
+### What has not been checked
+
+- **Nothing made by EasyMesh has been loaded in Garry's Mod, or compared with a file that the game wrote.** How close the two are is not known.
+- There was no real install to test with. The readers for game archives, workshop addons and model collision files have only read files that were built for tests, and the collision data inside that one map. [Checking props on a real install](#checking-props-on-a-real-install) says how to help.
+- The app has not been run on a Windows 10 or 11 desktop, and the installer has been built but not run.
+- That Garry's Mod has `nav_quicksave` at 1, which decides what **Same as GMod** writes, is assumed from Valve's source.
+- Visibility uses the map's own data about which parts can be seen from which (PVS). The engine's code for that is not published, so details may differ.
+
+### Known limits
+
+- Light intensity, which the game stores for each area, is not computed. Every area is written as fully lit.
+- Ladders are not looked for unless **Find ladders** or `--ladders` is on, because Valve's source only does that for Left 4 Dead.
+- Props that are entities (`prop_dynamic`, `prop_physics` and prop doors) are not solid unless switched on, because Valve's generator ignores them in nearly all of its checks.
+- If the lists of what can be seen would take more than 512 MB of memory, generating stops with a message. A smaller view distance, or no visibility, gets around it. This takes a very large open map.
+- Maps compiled without visibility data take longer. A made-up map with 38,062 areas in many rooms took 17 minutes on one thread.
+- Old workshop downloads that are compressed `.bin` files are not opened.
+- Links that lead out of a game or addon folder are not followed, so what is behind them is reported as not found.
+
+## Building from source
+
+You need [Rust](https://rustup.rs) 1.97 or later. The app also needs [Node.js](https://nodejs.org) (version 22 is used here) and [what Tauri needs](https://v2.tauri.app/start/prerequisites/). Only Windows builds are published. On Linux everything builds and runs too, which the tests use. All commands are for the root of the repository.
+
+The core library, the app's library and the command-line tool:
+
+```
+cargo test --workspace
+cargo run --release -p easymesh-cli -- generate path/to/map.bsp
+```
+
+The interface, which is needed before the app can be built:
+
+```
+npm --prefix ui ci
+npm --prefix ui run build
+```
+
+| Command | What it does |
+|---|---|
+| `npm --prefix ui run dev` | Serves the interface at `http://localhost:5173`. In a browser it works with made-up maps and results, so no game is needed |
+| `npm --prefix ui run check` | Checks the types |
+| `npm --prefix ui test` | Runs the unit tests |
+| `npm --prefix ui run test:e2e` | Builds the interface and uses it in a browser. Needs `npx playwright install chromium` once, in `ui/` |
+
+The app:
+
+```
+cargo test --manifest-path src-tauri/Cargo.toml
+npx @tauri-apps/cli@2 build
+```
+
+This makes `src-tauri/target/release/easymesh.exe`, which is the portable app, and on Windows the installer in `src-tauri/target/release/bundle/nsis/`. Elsewhere, add `--no-bundle` to leave out the installer.
+
+To work on the app, keep `npm --prefix ui run dev` running and start `npx @tauri-apps/cli@2 dev` in a second terminal. An app made with plain `cargo build` looks for that server too, so use the build command above for one that works on its own.
+
+[e2e/README.md](e2e/README.md) tells how to run the test that uses the app in its real window.
+
+### Reference material
+
+`scripts/fetch-reference.sh` downloads the parts of Valve's Source SDK 2013 that the generator follows, and the map `dm_lockdown`, into `.reference/`. On Windows, run it in Git Bash. Tests that use the map are skipped without it, unless the environment variable `EASYMESH_REQUIRE_REAL_MAP` is set. The folder is ignored by Git and must never be committed.
+
+### Where things are
+
+| Folder | What is in it |
+|---|---|
+| `crates/easymesh-core` | Reading maps and game content, collision, generating, analysis, writing `.nav` files |
+| `crates/easymesh-app` | What the app does, without a window: settings, the list of maps, jobs, results |
+| `crates/easymesh-cli` | The command-line tool |
+| `src-tauri` | The window: a thin layer over `easymesh-app`, and the installer's settings |
+| `ui` | The interface, in Svelte |
+| `e2e` | The test that uses the app in its real window |
+| `scripts` | Fetching the reference material, drawing the icon |
+| `docs` | The design and the plans it was built by |
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
