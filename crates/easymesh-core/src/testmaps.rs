@@ -2,7 +2,7 @@
 //! it.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 
 use glam::{vec3, Vec3};
@@ -23,17 +23,32 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
 ///
 /// # Panics
 ///
-/// If the file is there but cannot be read.
+/// If the file is there but cannot be read, or if it is missing although the
+/// environment variable `EASYMESH_REQUIRE_REAL_MAP` is set, as it is in CI.
 pub fn real_map() -> Option<Vec<u8>> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("this crate is two levels below the workspace root");
-    let path = workspace.join(".reference/maps/dm_lockdown.bsp");
-    match fs::read(&path) {
+    let is_required = std::env::var_os("EASYMESH_REQUIRE_REAL_MAP").is_some();
+    read_reference(
+        &workspace.join(".reference/maps/dm_lockdown.bsp"),
+        is_required,
+    )
+}
+
+fn read_reference(path: &Path, is_required: bool) -> Option<Vec<u8>> {
+    match fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            eprintln!("skipped: run scripts/fetch-reference.sh");
+            assert!(
+                !is_required,
+                "{} is missing but EASYMESH_REQUIRE_REAL_MAP is set: run \
+                 scripts/fetch-reference.sh",
+                path.display()
+            );
+            // Unlike `eprintln`, this shows even if the test passes.
+            let _ = writeln!(io::stderr(), "skipped: run scripts/fetch-reference.sh");
             None
         }
         Err(error) => panic!("{}: {error}", path.display()),
@@ -155,5 +170,23 @@ pub fn box_piece(min: Vec3, max: Vec3) -> ConvexPiece {
             [1, 3, 5],
             [3, 7, 5],
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_reference_is_skipped_unless_it_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bsp");
+        assert_eq!(read_reference(&missing, false), None);
+        let required = std::panic::catch_unwind(|| read_reference(&missing, true));
+        let message = *required.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("fetch-reference.sh"), "{message}");
+
+        fs::write(&missing, b"map").unwrap();
+        assert_eq!(read_reference(&missing, true).unwrap(), b"map");
     }
 }

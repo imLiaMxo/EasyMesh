@@ -30,6 +30,9 @@ jobs:
         run: scripts/fetch-reference.sh
 
       - name: Test
+        env:
+          # Without the reference map its tests must fail, not be skipped.
+          EASYMESH_REQUIRE_REAL_MAP: "1"
         run: cargo test --workspace
 
       - name: Build the command-line tool
