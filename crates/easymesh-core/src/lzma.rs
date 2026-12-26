@@ -5,8 +5,8 @@ use std::io::Read;
 /// The bytes that hold a stream's coding parameters and dictionary size.
 pub(crate) const PROPERTIES_SIZE: usize = 5;
 
-/// Unpacks a bare LZMA `stream`. `None` if it is damaged or does not unpack to
-/// exactly `size` bytes. Memory use is limited by `size`, so callers that read
+/// Unpacks `size` bytes from a bare LZMA `stream`. `None` if it is damaged or
+/// holds less. One that holds more is either cut off there or refused. Memory use is limited by `size`, so callers that read
 /// it from a file must check it first.
 pub(crate) fn decompress(
     properties: &[u8; PROPERTIES_SIZE],

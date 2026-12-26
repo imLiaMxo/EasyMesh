@@ -75,7 +75,7 @@ pub(crate) const MAX_DISP_VERTS: usize = 32_768 * 17 * 17 * HEADROOM;
 pub(crate) const MAX_DISP_GRID_VERTS: usize = 4_194_304;
 /// Leaf brush entries read for all models together. Models can share leaves,
 /// so the limits on models and leaf brushes do not keep this down.
-pub(crate) const MAX_MODEL_BRUSHES: usize = 1_048_576;
+pub(crate) const MAX_MODEL_LEAFBRUSHES: usize = 1_048_576;
 /// Of text. The engine has no such limit, but no real map comes close.
 pub(crate) const MAX_ENTITIES_SIZE: usize = 32 << 20;
 

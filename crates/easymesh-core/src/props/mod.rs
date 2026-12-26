@@ -8,6 +8,7 @@ mod phy;
 use glam::Vec3;
 
 pub use hull::{angle_matrix, box_to_brush, piece_to_brush, Hull, Placement};
+pub(crate) use hull::{MAX_EDGES, MAX_SIDES};
 pub(crate) use lump::{read_static_props, unreadable_static_props};
 #[cfg(any(test, feature = "test-support"))]
 pub use mdl::write_mdl;

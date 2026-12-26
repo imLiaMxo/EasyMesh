@@ -96,7 +96,7 @@ impl Geometry {
                 contents: r.u32(8),
             })
         })?;
-        let models = read_models(lumps, brushes.len(), MAX_MODEL_BRUSHES)?;
+        let models = read_models(lumps, brushes.len(), MAX_MODEL_LEAFBRUSHES)?;
         let displacements = read_displacements(lumps, &texinfo_flags, MAX_DISP_GRID_VERTS)?;
         Ok(Geometry {
             planes,

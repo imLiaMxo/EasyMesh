@@ -239,14 +239,14 @@ fn without_content_or_with_static_props_off_nothing_blocks() {
 }
 
 #[test]
-fn a_bounding_box_prop_uses_the_model_hull_oriented_by_its_angles() {
+fn a_bounding_box_prop_uses_the_model_hull_and_is_not_turned() {
     let at = |yaw| {
         let map = pillar_room().static_prop(PILLAR, Vec3::ZERO, vec3(0., yaw, 0.), 2);
         load(map).0
     };
-    assert_wall(&at(0.), 30., -4.);
-    assert_wall(&at(90.), 0., -40.);
-    assert_eq!(wall_at(&at(90.), 30.), None);
+    for yaw in [0., 45., 90.] {
+        assert_wall(&at(yaw), 30., -4.);
+    }
 }
 
 /// The engine does not turn the bounding box of an entity.
@@ -681,6 +681,62 @@ fn models_that_lost_part_of_their_shape_are_counted_once() {
         report.warnings,
         ["parts of the collision shapes of 2 models are missing or damaged"]
     );
+}
+
+/// All its points are different, so this shows only when the brush is made.
+#[test]
+fn a_piece_that_is_no_solid_shape_makes_its_model_damaged() {
+    let sheet = ConvexPiece {
+        points: vec![
+            Vec3::ZERO,
+            vec3(8., 0., 0.),
+            vec3(8., 8., 0.),
+            vec3(0., 8., 0.),
+        ],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+    };
+    let place = |pieces| {
+        let map = model(flat_room(), PILLAR, pieces);
+        load(
+            map.static_prop(PILLAR, Vec3::ZERO, Vec3::ZERO, 6)
+                .static_prop(PILLAR, Vec3::ONE, Vec3::ZERO, 6),
+        )
+        .1
+    };
+    let report = place([pillar(), vec![sheet.clone()]].concat());
+    assert_eq!((report.static_props, report.damaged_models), (2, 1));
+    let damaged = ModelResult::Loaded {
+        pieces: 1,
+        boxed: 0,
+        damaged: true,
+        bounding_box: false,
+    };
+    assert_eq!(report.models[0].result, damaged);
+    assert_eq!(report.warnings.len(), 1);
+
+    // Nothing is left of this one, so it is skipped instead.
+    let report = place(vec![sheet]);
+    assert_eq!((report.static_props, report.damaged_models), (0, 0));
+    assert_eq!(report.skipped[0].1, SkipReason::NoUsablePieces);
+}
+
+/// They can be as long as the map likes.
+#[test]
+fn long_model_names_are_cut_short_in_the_report() {
+    let name = format!("models/{}", "\u{e9}".repeat(400));
+    let (_, report) = load_dynamic(flat_room().entity(&prop_entity_of(&name)));
+    // The letters take two bytes each, so 512 bytes would end inside one.
+    let cut = format!("models/{}", "\u{e9}".repeat(252));
+    assert_eq!(report.models[0].model, cut);
+    assert_eq!(report.skipped, [(cut, SkipReason::ModelNotFound, 1)]);
+}
+
+fn prop_entity_of(model: &str) -> [(&str, &str); 3] {
+    [
+        ("classname", "prop_dynamic"),
+        ("solid", "6"),
+        ("model", model),
+    ]
 }
 
 fn gen(bsp: &Bsp, world: &World) -> GenOutput {

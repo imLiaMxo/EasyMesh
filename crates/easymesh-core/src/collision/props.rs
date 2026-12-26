@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use crate::content::{ContentError, ContentPath, SearchPath};
 use crate::props::{
     box_to_brush, piece_to_brush, read_collision, read_model_header, ConvexPiece, Hull,
-    ModelHeader, ModelOutcome, ModelResult, Placement, PropKind, PropSolid, SkipReason,
+    ModelHeader, ModelOutcome, ModelResult, Placement, PropKind, PropSolid, SkipReason, MAX_EDGES,
+    MAX_SIDES,
 };
 
 use super::brush::Brush;
@@ -66,6 +67,10 @@ const MAX_MODEL_FILE: u64 = 16 << 20;
 /// that are in order never fail, and one that does must not keep the others from
 /// being asked.
 const MAX_SOURCE_FAILURES: usize = 8;
+
+/// Longest model name in the report, in bytes. Names from entities have no limit;
+/// one that is longer than this is not a content path anyway.
+const MAX_REPORTED_NAME: usize = 512;
 
 /// Takes `amount` from `left`. If that is too little, the props stop there.
 fn take<T: Copy + PartialOrd + std::ops::SubAssign>(
@@ -203,7 +208,7 @@ impl<'a> PropLoader<'a> {
         let name = match &path {
             Some(path) => path.as_str(),
             None if model.is_empty() => "(no model given)",
-            None => model,
+            None => &model[..model.floor_char_boundary(MAX_REPORTED_NAME)],
         };
         if let Some((_, left_out)) = &mut self.stopped {
             *left_out += 1;
@@ -384,18 +389,30 @@ impl<'a> PropLoader<'a> {
             Some(Err(reason)) => return Err(reason.clone().into()),
             None => return Ok(0),
         };
-        let mut boxed = 0;
+        let (mut boxed, mut added, mut rejected) = (0, 0, 0);
         for piece in pieces {
             take(&mut self.limits.work, conversion_work(piece), "work")?;
             let Some(hull) = piece_to_brush(piece, at, CONTENTS_SOLID) else {
+                rejected += 1;
                 continue;
             };
             boxed += usize::from(matches!(hull, Hull::Boxed(_)));
             let brush = hull.into_brush();
             take_brush(&mut self.limits, &brush)?;
             add(brush);
+            added += 1;
+        }
+        if rejected > 0 && added > 0 {
+            self.mark_damaged(model);
         }
         Ok(boxed)
+    }
+
+    /// Notes that a model is used although parts of its shape are missing.
+    fn mark_damaged(&mut self, model: usize) {
+        let damaged = &mut self.models[model].damaged;
+        self.damaged_models += usize::from(!*damaged);
+        *damaged = true;
     }
 
     /// The position of a model in `models`, whether or not it could be read.
@@ -459,8 +476,9 @@ impl<'a> PropLoader<'a> {
         let size = |p: &ConvexPiece| size_of_val(&p.points[..]) + size_of_val(&p.triangles[..]);
         let size = pieces.iter().map(size).sum();
         take(&mut self.limits.shape_bytes, size, "memory")?;
-        self.damaged_models += usize::from(is_damaged);
-        self.models[model].damaged = is_damaged;
+        if is_damaged {
+            self.mark_damaged(model);
+        }
         Ok(pieces)
     }
 
@@ -524,9 +542,9 @@ fn take_brush(limits: &mut Limits, brush: &Brush) -> Result<(), Refusal> {
 fn conversion_work(piece: &ConvexPiece) -> u64 {
     let points = piece.points.len() as u64;
     let triangles = piece.triangles.len() as u64;
-    let faces = triangles.min(512);
-    let edges = (3 * triangles).min(2_000);
-    let sides = (7 * triangles).min(512);
+    let faces = triangles.min(MAX_SIDES as u64);
+    let edges = (3 * triangles).min(MAX_EDGES as u64);
+    let sides = (7 * triangles).min(MAX_SIDES as u64);
     // To place the points, to find the faces among the triangles, to check that
     // those enclose the piece, and for the bevels of the edges.
     20 * points

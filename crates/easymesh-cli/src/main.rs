@@ -220,7 +220,10 @@ fn load_world(
     install: Option<&GmodInstall>,
     options: &SolidOptions,
 ) -> (World, LoadReport) {
+    // Opening every archive of the game takes a while.
+    let needs_models = options.static_props || options.dynamic_props || options.loose_props;
     let (game, game_warnings) = match install {
+        _ if !needs_models => (SearchPath::default(), Vec::new()),
         Some(install) => install.search_path(),
         None => {
             note("game content: not found (props without packed models are ignored)");

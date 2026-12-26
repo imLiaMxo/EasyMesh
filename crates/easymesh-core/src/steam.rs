@@ -159,7 +159,12 @@ fn libraries_of(steam_roots: &[PathBuf], tried: &mut Vec<String>) -> Vec<PathBuf
             libraries.push(library.to_path_buf());
         }
     };
+    let mut seen_roots = HashSet::new();
     for root in steam_roots {
+        // Often the registry gives the usual place, if spelled differently.
+        if !seen_roots.insert(identity(root)) {
+            continue;
+        }
         add(root);
         let mut folders = steamapps_folders(root);
         folders.push(root.join("config"));
@@ -331,7 +336,10 @@ impl GmodInstall {
             }
         }
         if packed > 0 {
-            warnings.push(format!("{packed} legacy compressed addons were skipped"));
+            warnings.push(match packed {
+                1 => "1 addon in the old compressed format was skipped".to_owned(),
+                n => format!("{n} addons in the old compressed format were skipped"),
+            });
         }
         // A folder can be looked at for more than one kind of content.
         let mut seen = HashSet::new();
@@ -352,10 +360,14 @@ impl GmodInstall {
             let name = folder.file_name().unwrap_or_default().to_string_lossy();
             all.add_loose(&folder, format!("garrysmod/addons/{name}"));
         }
-        all.add_addons(&addons, &[".gma"]);
+        all.add_addons(&addons, &[".gma"], "addon ");
         // Where the game keeps unpacked copies of legacy workshop downloads.
         // Not verified against a real install.
-        all.add_addons(&garrysmod.join("cache").join("workshop"), &[".gma"]);
+        all.add_addons(
+            &garrysmod.join("cache").join("workshop"),
+            &[".gma"],
+            "addon ",
+        );
         self.add_workshop(&mut all);
 
         let sourceengine = self.root.join("sourceengine");
@@ -383,7 +395,9 @@ impl GmodInstall {
         }
         items.sort_by_key(|item| item.file_name().and_then(workshop_id));
         for item in items {
-            all.add_addons(&item, &[".gma", ".bin"]);
+            // Most downloads have the same few file names.
+            let id = item.file_name().unwrap_or_default().to_string_lossy();
+            all.add_addons(&item, &[".gma", ".bin"], &format!("workshop {id}/"));
         }
     }
 }
@@ -417,7 +431,8 @@ enum Kind {
     /// A loose folder, and what to call it.
     Loose(String),
     Vpk,
-    Addon,
+    /// What to call it.
+    Addon(String),
 }
 
 impl Candidate {
@@ -427,8 +442,10 @@ impl Candidate {
         Ok(Some(match &self.kind {
             Kind::Loose(name) => Box::new(DirSource::new(self.path.clone(), name.clone())),
             Kind::Vpk => Box::new(VpkSource::open(&self.path)?),
-            Kind::Addon if is_plain_addon(&self.path)? => Box::new(GmaSource::open(&self.path)?),
-            Kind::Addon => return Ok(None),
+            Kind::Addon(name) if is_plain_addon(&self.path)? => {
+                Box::new(GmaSource::open_as(&self.path, name.clone())?)
+            }
+            Kind::Addon(_) => return Ok(None),
         }))
     }
 }
@@ -470,22 +487,26 @@ impl Candidates {
 
     /// Adds every VPK directory file in a folder.
     fn add_vpks(&mut self, folder: &Path) {
-        self.add_files(folder, &["_dir.vpk"], || Kind::Vpk);
+        self.add_files(folder, &["_dir.vpk"], |_| Kind::Vpk);
     }
 
     /// Adds every file in a folder with one of these (lower-case) extensions.
-    fn add_addons(&mut self, folder: &Path, extensions: &[&str]) {
-        self.add_files(folder, extensions, || Kind::Addon);
+    /// `prefix` goes before the file's name in that of the source.
+    fn add_addons(&mut self, folder: &Path, extensions: &[&str], prefix: &str) {
+        self.add_files(folder, extensions, |file| {
+            Kind::Addon(format!("{prefix}{file}"))
+        });
     }
 
-    fn add_files(&mut self, folder: &Path, endings: &[&str], kind: impl Fn() -> Kind) {
+    fn add_files(&mut self, folder: &Path, endings: &[&str], kind: impl Fn(&str) -> Kind) {
         let is_wanted = |name: &OsStr| {
             let name = name.to_ascii_lowercase();
             let name = name.as_encoded_bytes();
             endings.iter().any(|end| name.ends_with(end.as_bytes()))
         };
         for path in self.entries(folder, Entry::File, is_wanted) {
-            self.found.push(Candidate { path, kind: kind() });
+            let kind = kind(&path.file_name().unwrap_or_default().to_string_lossy());
+            self.found.push(Candidate { path, kind });
         }
     }
 
@@ -714,6 +735,18 @@ mod tests {
     }
 
     #[test]
+    fn a_steam_folder_given_twice_is_looked_in_once() {
+        let tree = Tree::new();
+        fs::create_dir_all(tree.path("steam")).unwrap();
+        for folder in ["steam", "not there"] {
+            let once = detect_from(&[tree.path(folder)]);
+            assert_eq!(once.tried.len(), 3, "{:?}", once.tried);
+            let twice = detect_from(&[tree.path(folder), tree.path(folder)]);
+            assert_eq!(twice.tried, once.tried);
+        }
+    }
+
+    #[test]
     fn a_manifest_pointing_at_a_missing_folder_is_not_an_install() {
         let tree = Tree::new();
         tree.manifest("steam", 4000, "GarrysMod");
@@ -813,7 +846,7 @@ mod tests {
         let gmod = tree.detect("steam").gmod.unwrap();
         assert_eq!(gmod.root, tree.path("games/SteamApps/common/GarrysMod"));
         let (search, warnings) = gmod.search_path();
-        assert_eq!(source_names(&search)[2..], ["addon a.gma"]);
+        assert_eq!(source_names(&search)[2..], ["workshop 5/a.gma"]);
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -924,9 +957,17 @@ mod tests {
                 "addon 1.gma",
             ),
             // By number, whichever library it is in.
-            (Gma, format!("games/{workshop}/9/z.gma"), "addon z.gma"),
-            (Gma, format!("steam/{workshop}/10/c.bin"), "addon c.bin"),
-            (Gma, format!("steam/{workshop}/10/D.gma"), "addon D.gma"),
+            (Gma, format!("games/{workshop}/9/z.gma"), "workshop 9/z.gma"),
+            (
+                Gma,
+                format!("steam/{workshop}/10/c.bin"),
+                "workshop 10/c.bin",
+            ),
+            (
+                Gma,
+                format!("steam/{workshop}/10/D.gma"),
+                "workshop 10/D.gma",
+            ),
             (Loose, format!("{root}/sourceengine"), "sourceengine"),
             (Vpk, format!("{root}/sourceengine/hl2"), "hl2_dir.vpk"),
             (Vpk, format!("{root}/platform/p"), "p_dir.vpk"),
@@ -1007,9 +1048,20 @@ mod tests {
         // A .bin that is not compressed is used.
         tree.gma("steam/steamapps/workshop/content/4000/6/plain.bin", "plain");
 
-        let (search, warnings) = GmodInstall::from_root(root).unwrap().search_path();
-        assert_eq!(warnings, ["2 legacy compressed addons were skipped"]);
-        assert_eq!(source_names(&search)[2..], ["addon plain.bin"]);
+        let gmod = GmodInstall::from_root(root).unwrap();
+        let (search, warnings) = gmod.search_path();
+        assert_eq!(
+            warnings,
+            ["2 addons in the old compressed format were skipped"]
+        );
+        assert_eq!(source_names(&search)[2..], ["workshop 6/plain.bin"]);
+
+        remove(&gmod.root.join("garrysmod/addons/b.gma"));
+        let (_, warnings) = gmod.search_path();
+        assert_eq!(
+            warnings,
+            ["1 addon in the old compressed format was skipped"]
+        );
     }
 
     /// Uses links that lead only to themselves, which not even root can read.

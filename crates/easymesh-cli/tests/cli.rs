@@ -691,6 +691,21 @@ fn damaged_archives_are_warnings() {
     }
 }
 
+/// The damaged archive would be warned about if it were opened.
+#[test]
+fn game_content_is_not_opened_if_no_props_are_wanted() {
+    let dir = dir_with(static_prop(flat_room(), PILLAR));
+    let game = install(&dir.path().join(GAME), &[]);
+    fs::write(game.join("garrysmod/bad_dir.vpk"), "not a vpk").unwrap();
+    for args in [&["--game", GAME][..], &[]] {
+        let (_, stderr) = generate(&dir, &[&["--no-static-props"], args].concat());
+        assert!(stderr.is_empty(), "{stderr:?}");
+    }
+    let all = ["--game", GAME, "--no-static-props", "--loose-props"];
+    let (_, stderr) = generate(&dir, &all);
+    assert!(stderr[0].contains("bad_dir.vpk was skipped"), "{stderr:?}");
+}
+
 #[test]
 fn props_lists_models_with_reasons() {
     let map = static_prop(static_prop(flat_room(), PILLAR), MISSING)

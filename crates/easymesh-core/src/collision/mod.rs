@@ -416,7 +416,7 @@ impl BrushLoader<'_> {
         for prop in found.props.iter().filter(|p| p.solid != PropSolid::None) {
             let at = Placement {
                 origin: prop.origin,
-                angles: prop.angles,
+                angles: solid_angles(prop.solid, prop.angles),
                 scale: prop.scale,
             };
             let kind = PropKind::Static;
@@ -535,6 +535,16 @@ impl BrushLoader<'_> {
     }
 }
 
+/// The angles at which a prop collides. The engine never turns a solid that is a
+/// bounding box. For static props that is not confirmed, as their part of the
+/// engine is not in the published SDK.
+fn solid_angles(solid: PropSolid, angles: Vec3) -> Vec3 {
+    match solid {
+        PropSolid::BoundingBox => Vec3::ZERO,
+        _ => angles,
+    }
+}
+
 /// Where a prop entity stands. Numbers that are there but cannot be read are NaN,
 /// so that the prop is reported rather than put in a wrong place.
 fn prop_placement(entity: &Entity, solid: PropSolid) -> Placement {
@@ -544,11 +554,7 @@ fn prop_placement(entity: &Entity, solid: PropSolid) -> Placement {
     };
     Placement {
         origin: vector("origin"),
-        // The engine never turns the bounding box of an entity.
-        angles: match solid {
-            PropSolid::BoundingBox => Vec3::ZERO,
-            _ => vector("angles"),
-        },
+        angles: solid_angles(solid, vector("angles")),
         scale: match entity.get("modelscale") {
             Some(text) => text.trim().parse().unwrap_or(f32::NAN),
             None => 1.0,

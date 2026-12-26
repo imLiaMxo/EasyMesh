@@ -225,7 +225,9 @@ impl SearchPath {
         self.read_limited(path, MAX_CONTENT_FILE)
     }
 
-    /// The name of the first source that contains the file.
+    /// The name of the first source that contains the file, going by
+    /// [`Source::contains`]. Nothing is read, so the file may turn out to be
+    /// damaged there, and [`SearchPath::read`] then goes on to a later source.
     pub fn find(&self, path: &ContentPath) -> Option<&str> {
         self.sources
             .iter()

@@ -115,12 +115,16 @@ impl GmaSource {
     /// Files whose names are not content paths are left out. If a name appears
     /// twice, the first file is used.
     pub fn open(file: &Path) -> Result<GmaSource, ContentError> {
-        GmaSource::open_with(file, &LIMITS)
+        let file_name = file.file_name().unwrap_or_default();
+        GmaSource::open_as(file, format!("addon {}", file_name.to_string_lossy()))
     }
 
-    fn open_with(file: &Path, limits: &Limits) -> Result<GmaSource, ContentError> {
-        let file_name = file.file_name().unwrap_or_default();
-        let name = format!("addon {}", file_name.to_string_lossy());
+    /// [`GmaSource::open`], with a name for the source to go by.
+    pub(crate) fn open_as(file: &Path, name: String) -> Result<GmaSource, ContentError> {
+        GmaSource::open_with(file, name, &LIMITS)
+    }
+
+    fn open_with(file: &Path, name: String, limits: &Limits) -> Result<GmaSource, ContentError> {
         match load(file, limits) {
             Ok((data, Index { title, entries })) => Ok(GmaSource {
                 name,
@@ -503,7 +507,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.gma");
         fs::write(&file, bytes).unwrap();
-        let source = GmaSource::open_with(&file, limits)?;
+        let source = GmaSource::open_with(&file, "test".to_owned(), limits)?;
         Ok(Opened { source, _dir: dir })
     }
 

@@ -75,11 +75,11 @@ const OUTSIDE: f32 = 0.05;
 /// Every trace that comes near a brush goes through all of its sides, so a piece
 /// that needs more becomes a box. Triangles that are rejected as faces count too,
 /// repeated ones every time, as each takes a look at all points.
-const MAX_SIDES: usize = 512;
+pub(crate) const MAX_SIDES: usize = 512;
 /// A convex solid with `MAX_SIDES` faces has at most 1,530 edges and 1,020
 /// corners. These leave room for repeated points and points inside faces, and
 /// limit how long a damaged file can keep the edge bevels busy.
-const MAX_EDGES: usize = 2_000;
+pub(crate) const MAX_EDGES: usize = 2_000;
 const MAX_POINTS: usize = 4_096;
 
 /// The corners of a box, numbered with one bit per axis, form these triangles.
