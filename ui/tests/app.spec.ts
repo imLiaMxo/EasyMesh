@@ -89,12 +89,18 @@ test('a map with no spawn points', async ({ page }) => {
   await shoot(page, 'error-nospawn');
   await page.getByRole('button', { name: 'Generate from all walkable ground' }).click();
   await expect(page.getByText(/^Done in/)).toBeVisible({ timeout: 15_000 });
+  const everywhere = page.getByText('Started from all walkable ground. This stays on under Advanced, Start from.');
+  await expect(everywhere).toBeVisible();
+  await shoot(page, 'all-ground');
 
   await page.getByRole('button', { name: 'Back to options' }).click();
   await page.getByText('Advanced', { exact: true }).click();
+  await expect(page.getByLabel('Also start from all walkable ground')).toBeChecked();
+  await page.getByLabel('Find ladders').check();
   await page.getByLabel('Remove tiny areas that connect to nothing').check();
   await generate(page).click();
   await expect(page.getByText('37 tiny areas removed')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/^Done in .* · 14 ladders · /)).toBeVisible();
 });
 
 test('five thousand maps', async ({ page }) => {
@@ -123,9 +129,10 @@ test('running, and cancelled', async ({ page }) => {
 
 test('done', async ({ page }) => {
   await open(page, '?state=done');
-  await expect(page.getByText(/^Done in 0:38 · [\d,]+ areas · [\d,]+ connections · 0 ladders · 1,286 hiding spots · visibility computed$/)).toBeVisible();
+  await expect(page.getByText(/^Done in 0:38 · [\d,]+ areas · [\d,]+ connections · 1,286 hiding spots · visibility computed$/)).toBeVisible();
   await expect(page.getByText('Previous file kept as rp_downtown_v4c_v2.nav.2026-12-25_1430.bak')).toBeVisible();
   await expect(page.getByText('Started from info_player_terrorist (the map has no info_player_start)')).toBeVisible();
+  await expect(page.getByText('all walkable ground')).toHaveCount(0);
   await expect.poll(() => coloursInPreview(page)).toBeGreaterThan(10);
   await shoot(page, 'done');
 
@@ -232,7 +239,7 @@ test('the presets', async ({ page }) => {
   // The result names only what was computed.
   await page.getByRole('radio', { name: 'Mesh only' }).check();
   await generate(page).click();
-  await expect(page.getByText(/^Done in .* · 0 ladders$/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/^Done in [\d:]+ · [\d,]+ areas · [\d,]+ connections$/)).toBeVisible({ timeout: 15_000 });
 });
 
 test('where to save', async ({ page }) => {

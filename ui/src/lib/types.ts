@@ -145,6 +145,8 @@ export interface Summary {
   backup: string | null;
   /** The entity class, when it was not `info_player_start`. */
   startedFrom: string | null;
+  /** Whether all walkable ground was used to start from as well. */
+  seedAll: boolean;
   /** Static, fixed dynamic and loose props that were made solid. */
   props: [number, number, number];
   skipped: SkippedModel[];

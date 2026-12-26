@@ -49,6 +49,8 @@ pub struct Summary {
     pub backup: Option<String>,
     /// The class of the spawn that was used, if it was not `info_player_start`.
     pub started_from: Option<String>,
+    /// Whether all walkable ground was used to start from as well.
+    pub seed_all: bool,
     /// How many static, fixed dynamic and loose props are solid.
     pub props: [usize; 3],
     /// Most frequent first. No model has the same reason twice.
@@ -61,9 +63,9 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Of a mesh that is about to be saved at `saved_to`: `seconds`, `backup` and
-    /// `visibility` are for the caller to fill in. `more_warnings` go before those in
-    /// `report`, and `content` is what the props were loaded from.
+    /// Of a mesh that is about to be saved at `saved_to`: `seconds`, `backup`,
+    /// `visibility` and `seed_all` are for the caller to fill in. `more_warnings` go
+    /// before those in `report`, and `content` is what the props were loaded from.
     pub(crate) fn new(
         mesh: &NavMesh,
         stats: Stats,
@@ -106,6 +108,7 @@ impl Summary {
             saved_to: saved_to.display().to_string(),
             backup: None,
             started_from: stats.seed_fallback.then_some(stats.seed_class),
+            seed_all: false,
             props: [
                 report.static_props,
                 report.dynamic_props,
@@ -327,6 +330,7 @@ mod tests {
             saved_to: "D:\\maps\\a.nav".to_owned(),
             backup: None,
             started_from: Some("info_player_terrorist".to_owned()),
+            seed_all: true,
             props: [6, 7, 8],
             skipped: vec![SkippedModel {
                 model: "models/a.mdl".to_owned(),
@@ -348,7 +352,7 @@ mod tests {
             serde_json::to_string(&summary).unwrap(),
             "{\"areas\":1,\"connections\":2,\"ladders\":3,\"nodes\":225,\"hidingSpots\":4,\
              \"visibility\":true,\"removedAreas\":5,\"seconds\":1.5,\"savedTo\":\"D:\\\\maps\\\\a.nav\",\
-             \"backup\":null,\"startedFrom\":\"info_player_terrorist\",\"props\":[6,7,8],\
+             \"backup\":null,\"startedFrom\":\"info_player_terrorist\",\"seedAll\":true,\"props\":[6,7,8],\
              \"skipped\":[{\"model\":\"models/a.mdl\",\"reason\":\"model not found\",\
              \"count\":9}],\"warnings\":[\"Something.\"],\"preview\":[{\"x0\":-1.0,\"y0\":-2.5,\
              \"x1\":3.0,\"y1\":4.0,\"z\":0.5,\"flags\":2}],\"bounds\":[-1.0,-2.5,3.0,4.0]}"

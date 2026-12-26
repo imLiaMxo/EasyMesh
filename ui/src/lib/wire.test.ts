@@ -31,7 +31,7 @@ it('matches the library’s other shapes', () => {
   const progress = { stage: 'loadingProps', current: 3, total: 9, seconds: 0.5 } satisfies Progress;
   const summary = {
     areas: 1, connections: 2, ladders: 3, nodes: 225, hidingSpots: 4, visibility: true, removedAreas: 5, seconds: 1.5, savedTo: 'D:\\maps\\a.nav',
-    backup: null, startedFrom: 'info_player_terrorist', props: [6, 7, 8],
+    backup: null, startedFrom: 'info_player_terrorist', seedAll: true, props: [6, 7, 8],
     skipped: [{ model: 'models/a.mdl', reason: 'model not found', count: 9 }], warnings: ['Something.'],
     preview: [{ x0: -1.0, y0: -2.5, x1: 3.0, y1: 4.0, z: 0.5, flags: 2 }], bounds: [-1.0, -2.5, 3.0, 4.0],
   } satisfies Summary;

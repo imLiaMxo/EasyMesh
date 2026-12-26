@@ -9,7 +9,7 @@ const session = (over: Partial<SessionView> = {}): SessionView => ({
   gameFolder: 'D:\\GarrysMod', lookedIn: [], maps: [map(1, 'gm_construct'), map(2, 'gm_flatgrass')], warnings: [], otherGames: [], ...over,
 });
 const summary: Summary = {
-  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, visibility: false, removedAreas: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null,
+  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, visibility: false, removedAreas: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null, seedAll: false,
   props: [0, 0, 0], skipped: [], warnings: [], preview: [], bounds: [0, 0, 1, 1],
 };
 

@@ -80,7 +80,7 @@ A `.nav` file that is already there is never lost. It is kept beside the new one
 
 Choose **Generate**. The line at the bottom shows what is being done and for how long. **Cancel** stops it, and then nothing is written and an existing file is not touched. Once the file is being saved it is too late to cancel.
 
-If the map has no spawn point, or no ground under it, the window says so and offers to generate from all walkable ground instead.
+If the map has no spawn point, or no ground under it, the window says so and offers to generate from all walkable ground instead. That turns on the setting of the same name under Advanced, which then stays on for other maps too. The result says so.
 
 ### The result
 

@@ -12,7 +12,8 @@
   const canUseAllGround = $derived(app.error?.kind === 'noSpawn' || app.error?.kind === 'spawnWithoutGround');
 
   function counts(summary: Summary) {
-    const parts = [`Done in ${duration(summary.seconds)}`, count(summary.areas, 'area'), count(summary.connections, 'connection'), count(summary.ladders, 'ladder')];
+    const parts = [`Done in ${duration(summary.seconds)}`, count(summary.areas, 'area'), count(summary.connections, 'connection')];
+    if (summary.ladders > 0) parts.push(count(summary.ladders, 'ladder'));
     if (summary.hidingSpots > 0) parts.push(count(summary.hidingSpots, 'hiding spot'));
     if (summary.visibility) parts.push('visibility computed');
     return parts;
@@ -50,6 +51,7 @@
     <div class="rest">
       {#if summary.backup}<p>Previous file kept as {fileNameOf(summary.backup)}</p>{/if}
       {#if summary.startedFrom}<p>Started from {summary.startedFrom} (the map has no info_player_start)</p>{/if}
+      {#if summary.seedAll}<p>Started from all walkable ground. This stays on under Advanced, Start from.</p>{/if}
       {#if summary.removedAreas > 0}<p>{count(summary.removedAreas, 'tiny area')} removed</p>{/if}
       <p>{solidProps(summary.props)}</p>
       {#if summary.skipped.length > 0}

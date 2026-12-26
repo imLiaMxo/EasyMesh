@@ -172,6 +172,7 @@ fn run(
     watch.enter(Stage::Saving)?;
     let mut summary = Summary::new(&out.mesh, out.stats, report, warnings, &content, &path);
     summary.visibility = options.visibility;
+    summary.seed_all = options.seed_all_walkable;
     // The last chance: from here on the disk changes.
     watch.check()?;
     // Not put together in memory first, as visibility can make it large.
@@ -463,6 +464,7 @@ mod tests {
             saved_to: path.display().to_string(),
             backup: None,
             started_from: None,
+            seed_all: false,
             props: [0; 3],
             skipped: vec![],
             warnings: vec![],
@@ -542,6 +544,22 @@ mod tests {
         let summary = run(&none).0.unwrap();
         assert_eq!((summary.props, summary.skipped), ([0; 3], vec![]));
         assert_eq!(summary.areas, 1);
+    }
+
+    #[test]
+    fn a_summary_says_whether_all_walkable_ground_was_used() {
+        let fake = fake_with(flat_room());
+        let session = fake.open();
+        for seed_all in [false, true] {
+            let options = Options {
+                seed_all_walkable: seed_all,
+                ..Options::for_preset(Preset::MeshOnly)
+            };
+            let summary = run_first(&session, &options, &SaveTo::GameMaps).0.unwrap();
+            assert_eq!(summary.seed_all, seed_all);
+            // The spawn is there either way.
+            assert_eq!(summary.started_from, None);
+        }
     }
 
     #[test]

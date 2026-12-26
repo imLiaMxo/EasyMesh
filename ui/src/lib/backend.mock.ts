@@ -29,7 +29,7 @@ const STEPS: [Stage, number, number | null, number][] = [
   ['loadingProps', 846, 846, 6],
   ['sampling', 58_214, null, 24],
   ['creatingAreas', 9, 9, 9],
-  ['analyzing', 3_412, 3_412, 12],
+  ['analyzing', 10_236, 10_236, 12],
   ['saving', 0, null, 2],
 ];
 const TICK = 60;
@@ -216,7 +216,8 @@ function summarise(savedTo: string, options: Options, preview: AreaRect[], secon
     seconds,
     savedTo,
     backup: `${savedTo}.2026-12-25_1430.bak`,
-    startedFrom: 'info_player_terrorist',
+    startedFrom: options.seedAllWalkable ? null : 'info_player_terrorist',
+    seedAll: options.seedAllWalkable,
     props: [812, options.dynamicProps ? 22 : 0, options.looseProps ? 64 : 0],
     skipped: [
       { model: 'models/props_downtown/awning_corner01.mdl', reason: 'model not found', count: 6 },
