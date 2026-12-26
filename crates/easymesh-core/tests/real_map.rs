@@ -7,9 +7,13 @@ use easymesh_core::{
     SearchPath, SkipReason, SolidOptions, World,
 };
 
-/// Of the file written with the default options. See
+/// Of the file written with the default options, so of the mesh alone. See
 /// `output_matches_the_pinned_digests` in `generate.rs` for when it may change.
-const LOCKDOWN_DIGEST: u64 = 0x97cb_17e2_b2c5_3a99;
+const LOCKDOWN_DIGEST: u64 = 0xa5a2_4a51_f486_a219;
+
+/// Of the file written with `GenOptions::gmod()`, as the app and the command-line
+/// tool do unless told otherwise.
+const LOCKDOWN_GMOD_DIGEST: u64 = 0x23b6_f669_01cf_20b1;
 
 fn generate_map(bytes: &[u8], opts: &GenOptions) -> GenOutput {
     let bsp = Bsp::parse(bytes).unwrap();
@@ -33,6 +37,40 @@ fn lockdown_parses_and_generates() {
     assert_eq!(
         found, LOCKDOWN_DIGEST,
         "default output for dm_lockdown changed: {found:#018x}"
+    );
+}
+
+#[test]
+fn lockdown_as_gmod_does_it() {
+    let Some(bytes) = real_map() else { return };
+    let out = generate_map(&bytes, &GenOptions::gmod());
+    let (mesh, stats) = (&out.mesh, &out.stats);
+    assert!(mesh.analyzed);
+    assert_eq!(
+        (stats.areas, stats.connections, stats.nodes),
+        (379, 1334, 10281)
+    );
+    assert_eq!(stats.hiding_spots, 215);
+    let visible: usize = mesh.areas.iter().map(|a| a.visible.len()).sum();
+    let sources = mesh.areas.iter().map(|a| a.inherit_visibility_from);
+    let inheriting = sources.filter(|&from| from != 0).count();
+    assert_eq!((visible, inheriting), (12972, 233));
+    for area in &mesh.areas {
+        assert_eq!(area.earliest_occupy, [0.0; 2]);
+        // GMod leaves these out.
+        assert!(area.encounters.is_empty());
+        // In cover or exposed, and nothing about snipers.
+        assert!(area
+            .hiding_spots
+            .iter()
+            .all(|s| s.flags == 1 || s.flags == 8));
+    }
+    let mut nav = Vec::new();
+    write_nav(mesh, &mut nav).unwrap();
+    let found = fnv1a(&nav);
+    assert_eq!(
+        found, LOCKDOWN_GMOD_DIGEST,
+        "gmod() output for dm_lockdown changed: {found:#018x}"
     );
 }
 

@@ -1,5 +1,4 @@
-//! Which hiding spots come into view on the way through an area, and how soon a
-//! team can be there.
+//! Which hiding spots come into view on the way through an area.
 
 use std::cell::OnceCell;
 
@@ -277,23 +276,6 @@ fn normalized(v: Vec3) -> Vec3 {
     v * (1.0 / (v.length() + f32::EPSILON))
 }
 
-/// Fills in `earliest_occupy` of every area.
-///
-/// The engine only works these out in Counter-Strike, from where its two teams
-/// start. In any other game this step sets them to 0.
-pub(super) fn compute_earliest_occupy_times(
-    mesh: &mut NavMesh,
-    _world: &World,
-    _bsp: &Bsp,
-    _opts: &GenOptions,
-    tick: Tick,
-) -> Result<(), GenError> {
-    for area in &mut mesh.areas {
-        area.earliest_occupy = [0.0; 2];
-    }
-    tick(mesh.areas.len())
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -498,15 +480,6 @@ mod tests {
             }
         }
         assert!(met > 100, "{met}");
-    }
-
-    #[test]
-    fn occupy_times_are_zero_outside_counter_strike() {
-        let mut m = corridor();
-        let (bsp, world) = load(ground());
-        let opts = GenOptions::default();
-        compute_earliest_occupy_times(&mut m, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
-        assert!(m.areas.iter().all(|a| a.earliest_occupy == [0.0; 2]));
     }
 
     /// Run with `--release -- --ignored --nocapture`.

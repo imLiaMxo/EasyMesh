@@ -16,7 +16,7 @@ use glam::vec3;
 
 /// Of dm_lockdown with visibility as the only analysis. See
 /// `output_matches_the_pinned_digests` in `generate.rs` for when it may change.
-const LOCKDOWN_DIGEST: u64 = 0xbbc4_03b7_9039_4e25;
+const LOCKDOWN_DIGEST: u64 = 0xcfdb_c182_a9ed_5c85;
 
 fn with_visibility() -> GenOptions {
     GenOptions {

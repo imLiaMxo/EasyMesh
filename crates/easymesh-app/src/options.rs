@@ -158,8 +158,6 @@ impl Options {
                 hiding_spots: self.hiding_spots,
                 sniper_spots: self.sniper_spots,
                 encounter_spots: self.encounter_spots,
-                // Always 0 in GMod, so there is nothing to choose.
-                occupy_times: false,
                 visibility: self.visibility,
             },
             seed_all_walkable: self.seed_all_walkable,

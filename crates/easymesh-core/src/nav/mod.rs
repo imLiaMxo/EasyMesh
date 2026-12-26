@@ -117,6 +117,8 @@ pub struct NavArea {
     pub place: u16,
     pub ladders_up: Vec<u32>,
     pub ladders_down: Vec<u32>,
+    /// How soon each team can be here. Only Counter-Strike works this out: any
+    /// other game, GMod too, writes 0.
     pub earliest_occupy: [f32; 2],
     pub light: [f32; 4],
     pub visible: Vec<(u32, u8)>,
@@ -138,7 +140,7 @@ impl NavArea {
             place: 0,
             ladders_up: Vec::new(),
             ladders_down: Vec::new(),
-            earliest_occupy: [120.0; 2],
+            earliest_occupy: [0.0; 2],
             light: [1.0; 4],
             visible: Vec::new(),
             inherit_visibility_from: 0,

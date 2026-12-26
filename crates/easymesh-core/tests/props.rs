@@ -758,7 +758,7 @@ fn is_floor_covered(out: &GenOutput, x: f32, y: f32) -> bool {
 
 /// Of the mesh for the room with the pillar. See
 /// `output_matches_the_pinned_digests` in `generate.rs` for when it may change.
-const PILLAR_DIGEST: u64 = 0xabfd_29ae_543f_2a9d;
+const PILLAR_DIGEST: u64 = 0xa7b4_9308_fccc_e9dd;
 
 #[test]
 fn generating_around_a_pillar_prop_leaves_a_hole_in_the_mesh() {

@@ -1,5 +1,5 @@
-//! Works out what the areas of a finished mesh are good for, as `nav_analyze`
-//! does.
+//! Works out what the areas of a finished mesh are good for, as `nav_generate`
+//! and `nav_analyze` do.
 
 mod encounter;
 mod hiding;
@@ -20,6 +20,9 @@ type Tick<'a> = &'a mut dyn FnMut(usize) -> Result<(), GenError>;
 type Step = fn(&mut NavMesh, &World, &Bsp, &GenOptions, Tick) -> Result<(), GenError>;
 
 /// Runs the steps that `opts` asks for, in the engine's order.
+///
+/// The engine has one more, for how soon each team can reach an area. Outside
+/// Counter-Strike it only writes 0, which is what `NavArea::new` gives.
 pub(crate) fn analyze(
     mesh: &mut NavMesh,
     world: &World,
@@ -28,15 +31,11 @@ pub(crate) fn analyze(
     ctl: &mut dyn GenControl,
 ) -> Result<(), GenError> {
     let wanted = &opts.analysis;
-    let steps: [(bool, Step); 5] = [
+    let steps: [(bool, Step); 4] = [
         (wanted.hiding_spots, hiding::compute_hiding_spots),
         (wanted.encounter_spots, encounter::compute_spot_encounters),
         (wanted.sniper_spots, hiding::compute_sniper_spots),
         (wanted.visibility, visibility::compute_visibility),
-        (
-            wanted.occupy_times,
-            encounter::compute_earliest_occupy_times,
-        ),
     ];
     let areas = mesh.areas.len();
     let total = areas * steps.iter().filter(|(is_on, _)| *is_on).count();
@@ -56,8 +55,7 @@ pub(crate) fn analyze(
 /// The engine says so after every analysis. Even its quickest one, which leaves
 /// out encounters and sniper spots, finds hiding spots and what is visible, so
 /// without either of those there is analysis left to do, and the engine is right
-/// to warn about it when it loads the mesh. Occupy times do not count: outside
-/// Counter-Strike they say nothing.
+/// to warn about it when it loads the mesh.
 fn analyzed_flag(opts: &GenOptions) -> bool {
     opts.analysis.hiding_spots && opts.analysis.visibility
 }

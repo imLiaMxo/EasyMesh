@@ -182,19 +182,19 @@ fn output_matches_the_pinned_digests() {
             "everything, with ladders",
             everything(),
             with_ladders(),
-            0x5e6c_dd8e_bc9e_44a4,
+            0x0eb6_748f_ae87_ed04,
         ),
         (
             "everything",
             everything(),
             defaults.clone(),
-            0x7bd7_5d54_5b50_7f45,
+            0x3bc1_8d0c_ce1f_4a85,
         ),
         (
             "displacement floor",
             terrain,
             defaults,
-            0x5343_81a4_18fb_f19c,
+            0x58ba_11d2_9403_1ebc,
         ),
     ] {
         let found = fnv1a(&nav_bytes(&gen_with(map, &opts, &mut NoControl).unwrap()));
@@ -450,7 +450,6 @@ fn full_analysis() -> GenOptions {
             hiding_spots: true,
             sniper_spots: true,
             encounter_spots: true,
-            occupy_times: true,
             visibility: true,
         },
         ..GenOptions::default()
@@ -471,7 +470,7 @@ fn analysis_is_reported_only_when_asked_for() {
     let (finishing, analyzing) = ctl.seen[first..].split_last().unwrap();
     assert_eq!(finishing.phase, Phase::Finishing);
     assert!(analyzing.iter().all(|p| p.phase == Phase::Analyzing));
-    let total = 5 * out.stats.areas as u64;
+    let total = 4 * out.stats.areas as u64;
     assert!(analyzing.iter().all(|p| p.total == Some(total)));
     assert!(analyzing.windows(2).all(|p| p[0].current <= p[1].current));
     assert_eq!(analyzing[0].current, 0);

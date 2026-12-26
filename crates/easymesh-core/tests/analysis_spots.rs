@@ -1,4 +1,4 @@
-//! Hiding spots, sniper spots, encounters and occupy times of whole maps.
+//! Hiding spots, sniper spots and encounters of whole maps.
 
 mod common;
 
@@ -177,14 +177,13 @@ fn spot_ids_count_from_one_and_survive_the_file() {
 /// analysis.
 #[test]
 fn a_mesh_is_analyzed_if_no_essential_step_is_missing() {
-    for bits in 1..32 {
+    for bits in 1..16 {
         let on = |bit: u32| bits & (1 << bit) != 0;
         let analysis = AnalysisOptions {
             hiding_spots: on(0),
             visibility: on(1),
             sniper_spots: on(2),
             encounter_spots: on(3),
-            occupy_times: on(4),
         };
         if analysis.hiding_spots || !(analysis.sniper_spots || analysis.encounter_spots) {
             let out = analyze(flat_room(), analysis.clone());
@@ -226,7 +225,7 @@ fn analysis_can_be_cancelled_in_every_step() {
     let map = ledge(2200.0).build();
     let plain = run(&map, AnalysisOptions::default(), 0, &mut NoControl).unwrap();
     let areas = plain.stats.areas as u64;
-    let steps = 4;
+    let steps = 3;
     for current in 1..=steps * areas {
         let mut ctl = StopAt { current, seen: 0 };
         let result = run(&map, all_steps(), 0, &mut ctl);
@@ -247,7 +246,6 @@ fn flag_counts(out: &GenOutput) -> Vec<(u8, usize)> {
 fn all_steps() -> AnalysisOptions {
     AnalysisOptions {
         encounter_spots: true,
-        occupy_times: true,
         ..spots()
     }
 }
@@ -352,14 +350,12 @@ fn lockdown_has_the_pinned_spots_and_encounters() {
         "the digest is now {digest:#018x}"
     );
 
-    // Encounters and occupy times change nothing else, so without them this is
-    // what a run with only hiding and sniper spots gives. (Such a run would take
-    // another minute in a debug build.)
+    // Encounters change nothing else, so without them this is what a run with only
+    // hiding and sniper spots gives.
     for area in &mut out.mesh.areas {
         area.encounters.clear();
-        area.earliest_occupy = [120.0; 2];
     }
     let digest = fnv1a(&nav_bytes(&out));
-    let pinned = 0x24d6_3ebf_39dc_be7e;
+    let pinned = 0xcad9_71db_4fea_6ffe;
     assert_eq!(digest, pinned, "without them it is now {digest:#018x}");
 }

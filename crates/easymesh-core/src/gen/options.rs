@@ -43,16 +43,16 @@ impl Default for HullOptions {
     }
 }
 
-/// What is worked out about the areas once they are made. GMod leaves all of it
-/// out unless it is asked to analyze.
+/// What is worked out about the areas once they are made. The default is nothing;
+/// see [`GenOptions::gmod`] for what GMod works out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnalysisOptions {
     pub hiding_spots: bool,
-    /// Needs `hiding_spots`, as it only tells which of them suit a sniper.
+    /// Needs `hiding_spots`, as it only tells which of them suit a sniper. GMod
+    /// leaves this out unless `nav_quicksave` is 0.
     pub sniper_spots: bool,
-    /// Needs `hiding_spots`.
+    /// Needs `hiding_spots`. GMod leaves this out unless `nav_quicksave` is 0.
     pub encounter_spots: bool,
-    pub occupy_times: bool,
     pub visibility: bool,
 }
 
@@ -64,10 +64,9 @@ impl AnalysisOptions {
             hiding_spots,
             sniper_spots,
             encounter_spots,
-            occupy_times,
             visibility,
         } = *self;
-        hiding_spots || sniper_spots || encounter_spots || occupy_times || visibility
+        hiding_spots || sniper_spots || encounter_spots || visibility
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -83,8 +82,13 @@ impl AnalysisOptions {
     }
 }
 
-/// How a mesh is generated. The defaults copy GMod, except that
-/// `spawn_fallback` lets maps without an `info_player_start` be generated too.
+/// How a mesh is generated. The areas that the defaults give are GMod's, except
+/// that `spawn_fallback` lets maps without an `info_player_start` be generated
+/// too.
+///
+/// The defaults include no analysis, which takes most of the time and is not
+/// needed by everyone who wants the areas. [`GenOptions::gmod`] adds the analysis
+/// that GMod does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenOptions {
     pub hull: HullOptions,
@@ -119,6 +123,8 @@ pub struct GenOptions {
 }
 
 impl Default for GenOptions {
+    /// The mesh only, without analysis. GMod would say of the file that it needs
+    /// to be analyzed.
     fn default() -> Self {
         GenOptions {
             hull: HullOptions::default(),
@@ -143,6 +149,22 @@ impl Default for GenOptions {
 }
 
 impl GenOptions {
+    /// What GMod's `nav_generate` does if none of its settings are touched: the
+    /// defaults, and then hiding spots and visibility.
+    ///
+    /// `nav_generate` always works out those two and marks the file as analyzed.
+    /// It skips sniper spots and encounters, because `nav_quicksave` is 1.
+    pub fn gmod() -> Self {
+        GenOptions {
+            analysis: AnalysisOptions {
+                hiding_spots: true,
+                visibility: true,
+                ..AnalysisOptions::default()
+            },
+            ..GenOptions::default()
+        }
+    }
+
     /// Says which option is outside the range that generation works with.
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=200).contains(&self.area_max_size) {
@@ -295,7 +317,6 @@ mod tests {
             assert_eq!(opts.validate(), Ok(()));
         }
         let mut opts = GenOptions::default();
-        opts.analysis.occupy_times = true;
         opts.analysis.visibility = true;
         assert_eq!(opts.validate(), Ok(()));
     }
@@ -344,6 +365,22 @@ mod tests {
         for (name, set) in numbers {
             check(name, |o, v| set(&mut o.hull, v), &[0.5, 16384.0], &bad);
         }
+    }
+
+    /// Names every step, so that a new one has to be decided on here.
+    #[test]
+    fn gmod_adds_hiding_spots_and_visibility_to_the_defaults() {
+        let mut gmod = GenOptions::gmod();
+        assert_eq!(gmod.validate(), Ok(()));
+        let quick_save = AnalysisOptions {
+            hiding_spots: true,
+            sniper_spots: false,
+            encounter_spots: false,
+            visibility: true,
+        };
+        assert_eq!(gmod.analysis, quick_save);
+        gmod.analysis = AnalysisOptions::default();
+        assert_eq!(gmod, GenOptions::default());
     }
 
     #[test]
