@@ -8,15 +8,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use easymesh_core::{
     generate, map_search_path,
     nav::{NAV_SUBVERSION, NAV_VERSION},
     read_nav,
     save::save_replacing,
     steam::{self, Detection, GmodInstall},
-    write_nav, Bsp, GenControl, GenError, GenOptions, LoadReport, ModelOutcome, ModelResult,
-    NavMesh, Phase, Progress, PropError, PropKind, SearchPath, SkipReason, SolidOptions, World,
+    write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions, LoadReport, ModelOutcome,
+    ModelResult, NavArea, NavMesh, Phase, Progress, PropError, PropKind, SearchPath, SkipReason,
+    SolidOptions, Stats, World,
 };
 use time::OffsetDateTime;
 
@@ -63,6 +64,107 @@ struct GameArgs {
     no_game: bool,
 }
 
+/// What is worked out about the areas.
+#[derive(Clone, Copy, ValueEnum)]
+enum Preset {
+    /// What nav_generate does in GMod: hiding spots and visibility
+    Gmod,
+    /// Areas and connections only, without analysis. The quickest
+    Mesh,
+    /// Sniper spots and encounter spots too, as GMod does with nav_quicksave 0
+    Full,
+}
+
+impl Preset {
+    fn options(self) -> GenOptions {
+        let mut opts = GenOptions::gmod();
+        match self {
+            Preset::Gmod => {}
+            Preset::Mesh => opts.analysis = AnalysisOptions::default(),
+            Preset::Full => {
+                opts.analysis.sniper_spots = true;
+                opts.analysis.encounter_spots = true;
+            }
+        }
+        opts
+    }
+}
+
+/// Which steps of analysis to do.
+#[derive(Args)]
+#[command(next_help_heading = "Analysis")]
+struct AnalysisArgs {
+    /// What to work out about the areas. The switches below change it
+    #[arg(long, value_enum, default_value_t = Preset::Gmod)]
+    preset: Preset,
+    /// Find places to hide
+    #[arg(long, conflicts_with = "no_hiding_spots")]
+    hiding_spots: bool,
+    /// Do not find places to hide
+    #[arg(long)]
+    no_hiding_spots: bool,
+    /// Tell which hiding spots suit a sniper. Needs hiding spots
+    #[arg(long, conflicts_with = "no_sniper_spots")]
+    sniper_spots: bool,
+    /// Do not look for sniper spots
+    #[arg(long)]
+    no_sniper_spots: bool,
+    /// Find the hiding spots that come into view on the way through each area.
+    /// Needs hiding spots
+    #[arg(long, conflicts_with = "no_encounter_spots")]
+    encounter_spots: bool,
+    /// Do not find encounter spots
+    #[arg(long)]
+    no_encounter_spots: bool,
+    /// Work out which areas can be seen from each area
+    #[arg(long, conflicts_with = "no_visibility")]
+    visibility: bool,
+    /// Do not work out visibility
+    #[arg(long)]
+    no_visibility: bool,
+    /// How far apart areas can be and still see each other, 100 to 100000
+    /// [default: 6000]
+    #[arg(long, value_name = "UNITS", allow_negative_numbers = true)]
+    max_view_distance: Option<f32>,
+    /// Threads for analysis, up to 256; 0 is as many as suit the machine. The
+    /// file is the same with any number
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    threads: usize,
+}
+
+impl AnalysisArgs {
+    /// The options of the preset, with the switches applied.
+    fn options(&self) -> GenOptions {
+        let mut opts = self.preset.options();
+        let steps = &mut opts.analysis;
+        for (step, on, off) in [
+            (
+                &mut steps.hiding_spots,
+                self.hiding_spots,
+                self.no_hiding_spots,
+            ),
+            (
+                &mut steps.sniper_spots,
+                self.sniper_spots,
+                self.no_sniper_spots,
+            ),
+            (
+                &mut steps.encounter_spots,
+                self.encounter_spots,
+                self.no_encounter_spots,
+            ),
+            (&mut steps.visibility, self.visibility, self.no_visibility),
+        ] {
+            *step = (*step || on) && !off;
+        }
+        if let Some(distance) = self.max_view_distance {
+            opts.max_view_distance = distance;
+        }
+        opts.threads = self.threads;
+        opts
+    }
+}
+
 // The values are checked by the library, so negative ones are let through to it.
 #[derive(Args)]
 struct GenerateArgs {
@@ -100,6 +202,14 @@ struct GenerateArgs {
     /// Also collide with loose physics props
     #[arg(long)]
     loose_props: bool,
+    #[command(flatten)]
+    analysis: AnalysisArgs,
+    /// Also start from all walkable ground inside the map, not only from a spawn
+    #[arg(long, help_heading = "EasyMesh's own fixes, which GMod does not have")]
+    seed_all: bool,
+    /// Remove tiny groups of areas that are cut off from the rest
+    #[arg(long, help_heading = "EasyMesh's own fixes, which GMod does not have")]
+    clean_tiny_areas: bool,
 }
 
 fn main() -> ExitCode {
@@ -124,7 +234,9 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
         spawn_fallback: !args.no_spawn_fallback,
         ladders: args.ladders,
         fence_tops: !args.no_fence_tops,
-        ..GenOptions::default()
+        seed_all_walkable: args.seed_all,
+        clean_tiny_areas: args.clean_tiny_areas,
+        ..args.analysis.options()
     };
     if let Some(limit) = args.slope_limit {
         opts.slope_limit = limit;
@@ -168,11 +280,42 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
         started.elapsed().as_secs_f64(),
         path.display()
     );
-    if stats.seed_fallback {
-        summary += &format!("started from {} (no info_player_start)\n", stats.seed_class);
+    summary += &describe_start(&stats, args.seed_all);
+    if stats.hiding_spots > 0 {
+        summary += &format!("hiding spots: {}\n", stats.hiding_spots);
+    }
+    let seeing = count_seeing(&out.mesh);
+    if seeing > 0 {
+        summary += &format!("visibility: computed for {seeing} areas\n");
+    }
+    if stats.removed_areas > 0 {
+        summary += &format!("removed: {} tiny areas\n", stats.removed_areas);
     }
     summary += &describe_props(&report);
     print(&summary)
+}
+
+/// The line that says where the map was explored from, if that is not simply
+/// `info_player_start`.
+fn describe_start(stats: &Stats, seed_all: bool) -> String {
+    let everywhere = "all walkable ground";
+    let why = if stats.seed_fallback {
+        " (no info_player_start)"
+    } else {
+        ""
+    };
+    match (&stats.seed_class[..], seed_all) {
+        ("", _) => format!("started from {everywhere} (no usable spawn)\n"),
+        (class, true) => format!("started from {class} and {everywhere}{why}\n"),
+        (class, false) if stats.seed_fallback => format!("started from {class}{why}\n"),
+        _ => String::new(),
+    }
+}
+
+/// How many areas say what can be seen, themselves or through another area.
+fn count_seeing(mesh: &NavMesh) -> usize {
+    let is_known = |a: &&NavArea| !a.visible.is_empty() || a.inherit_visibility_from != 0;
+    mesh.areas.iter().filter(is_known).count()
 }
 
 fn read_map(map: &Path) -> anyhow::Result<Bsp> {
@@ -467,6 +610,8 @@ fn name_flags(error: GenError) -> GenError {
     let flags = [
         ("area_max_size ", "--max-area-size "),
         ("slope_limit ", "--slope-limit "),
+        ("max_view_distance ", "--max-view-distance "),
+        ("threads ", "--threads "),
     ];
     let renamed = flags.iter().find_map(|(field, flag)| {
         let rest = why.strip_prefix(field)?;
@@ -481,6 +626,10 @@ fn run_info(file: &Path) -> anyhow::Result<()> {
     print(&describe(&mesh))
 }
 
+// Flags of a hiding spot.
+const GOOD_SNIPER_SPOT: u8 = 2;
+const IDEAL_SNIPER_SPOT: u8 = 4;
+
 /// What `info` prints.
 fn describe(mesh: &NavMesh) -> String {
     let links = mesh.areas.iter().flat_map(|area| &area.connections);
@@ -494,6 +643,30 @@ fn describe(mesh: &NavMesh) -> String {
         links.map(Vec::len).sum::<usize>(),
         mesh.ladders.len()
     );
+    let spots = mesh.areas.iter().flat_map(|area| &area.hiding_spots);
+    let sniper = |flags: u8| flags & (GOOD_SNIPER_SPOT | IDEAL_SNIPER_SPOT) != 0;
+    for (name, count) in [
+        ("hiding_spots", spots.clone().count()),
+        ("sniper_spots", spots.filter(|s| sniper(s.flags)).count()),
+        (
+            "encounters",
+            mesh.areas.iter().map(|a| a.encounters.len()).sum(),
+        ),
+        ("visibility_areas", count_seeing(mesh)),
+        (
+            "visibility_entries",
+            mesh.areas.iter().map(|a| a.visible.len()).sum(),
+        ),
+        (
+            "visibility_inherited",
+            mesh.areas
+                .iter()
+                .filter(|a| a.inherit_visibility_from != 0)
+                .count(),
+        ),
+    ] {
+        text += &format!("{name} {count}\n");
+    }
     // Two opposite corners and the heights of the other two.
     let mut points = mesh.areas.iter().flat_map(|area| {
         let (mut ne, mut sw) = (area.nw, area.se);
@@ -536,7 +709,7 @@ impl Reporter {
             match progress.phase {
                 Phase::Sampling => "sampling",
                 Phase::CreatingAreas => "creating areas",
-                Phase::Analyzing => "analyzing",
+                Phase::Analyzing => "analysing",
                 Phase::Finishing => "finishing",
             }
             .to_owned()
@@ -638,7 +811,11 @@ mod tests {
         assert_eq!(at(Phase::Sampling, 30, 1999), None);
         assert!(at(Phase::CreatingAreas, 0, 2000).is_some());
         assert_eq!(at(Phase::CreatingAreas, 1, 9000), None);
-        assert_eq!(at(Phase::Analyzing, 0, 9001).as_deref(), Some("analyzing"));
-        assert_eq!(at(Phase::Finishing, 0, 9002).as_deref(), Some("finishing"));
+        assert_eq!(at(Phase::Analyzing, 0, 9001).as_deref(), Some("analysing"));
+        assert_eq!(at(Phase::Analyzing, 256, 99_000), None);
+        assert_eq!(
+            at(Phase::Finishing, 0, 99_001).as_deref(),
+            Some("finishing")
+        );
     }
 }

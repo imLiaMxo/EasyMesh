@@ -80,6 +80,8 @@ fn assert_summary(line: &str, counts: &str, path: &str) {
 }
 
 const FLAT: &str = "1 areas, 0 connections, 0 ladders, 225 nodes in ";
+/// Without analysis, for tests that are about something else.
+const MESH: &[&str] = &["generate", "room.bsp", "--preset", "mesh"];
 const MAGIC: [u8; 4] = [0xCE, 0xFA, 0xED, 0xFE];
 const NO_PROPS: &str = "props: 0 static, 0 dynamic, 0 loose";
 const NOT_FOUND: &str = "game content: not found (props without packed models are ignored)";
@@ -87,7 +89,10 @@ const NOT_FOUND: &str = "game content: not found (props without packed models ar
 #[test]
 fn generate_writes_a_nav_next_to_the_map() {
     let dir = dir_with(flat_room());
-    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    let stdout = succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     let [line, props] = stdout.lines().collect::<Vec<_>>()[..] else {
         panic!("{stdout}");
     };
@@ -100,7 +105,10 @@ fn generate_writes_a_nav_next_to_the_map() {
 #[test]
 fn progress_goes_to_stderr_one_line_per_phase() {
     let dir = dir_with(flat_room());
-    let out = run(&dir, &["generate", "room.bsp", "--no-game"]);
+    let out = run(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     let lines: Vec<&str> = text(&out.stderr)
         .lines()
         .filter(|l| !l.starts_with("sampling: "))
@@ -121,12 +129,18 @@ fn existing_nav_is_backed_up_not_overwritten() {
         names
     };
 
-    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     let first = backups();
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(fs::read(dir.path().join(&first[0])).unwrap(), b"old");
 
-    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     assert_eq!(backups().len(), 2);
     assert_eq!(fs::read(dir.path().join(&first[0])).unwrap(), b"old");
 }
@@ -135,7 +149,10 @@ fn existing_nav_is_backed_up_not_overwritten() {
 fn no_tmp_file_is_left_behind() {
     let dir = dir_with(flat_room());
     fs::write(dir.path().join("bad.bsp"), b"nonsense").unwrap();
-    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     fail(&dir, &["generate", "bad.bsp", "--no-game"]);
     let names = files(dir.path());
     assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
@@ -146,7 +163,10 @@ fn no_tmp_file_is_left_behind() {
 fn a_tmp_file_that_is_already_there_is_left_alone() {
     let dir = dir_with(flat_room());
     fs::write(dir.path().join("room.nav.tmp"), b"mine").unwrap();
-    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     assert_eq!(fs::read(dir.path().join("room.nav.tmp")).unwrap(), b"mine");
     let nav = fs::read(dir.path().join("room.nav")).unwrap();
     assert_eq!(nav[..4], MAGIC);
@@ -166,12 +186,15 @@ fn failure_leaves_the_existing_nav_alone() {
 #[test]
 fn info_reports_counts() {
     let dir = dir_with(flat_room());
-    succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     let size = fs::metadata(dir.path().join("room.bsp")).unwrap().len();
     let stdout = succeed(&dir, &["info", "room.nav"]);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
-        lines[..7],
+        lines[..13],
         [
             "version 16",
             "subversion 0",
@@ -180,9 +203,15 @@ fn info_reports_counts() {
             "areas 1",
             "connections 0",
             "ladders 0",
+            "hiding_spots 0",
+            "sniper_spots 0",
+            "encounters 0",
+            "visibility_areas 0",
+            "visibility_entries 0",
+            "visibility_inherited 0",
         ]
     );
-    let bounds: Vec<f32> = lines[7]
+    let bounds: Vec<f32> = lines[13]
         .strip_prefix("bounds ")
         .unwrap()
         .split(' ')
@@ -194,7 +223,7 @@ fn info_reports_counts() {
     assert!(min_x < -150.0 && min_y < -150.0 && max_x > 150.0 && max_y > 150.0);
     // The floor is at 0; traces come to rest a little above it.
     assert!(min_z.abs() < 0.1 && max_z.abs() < 0.1, "{stdout}");
-    assert_eq!(lines.len(), 8);
+    assert_eq!(lines.len(), 14);
 }
 
 #[test]
@@ -212,7 +241,9 @@ fn info_leaves_out_the_bounds_of_no_areas() {
     fs::write(dir.path().join("empty.nav"), bytes).unwrap();
     assert_eq!(
         succeed(&dir, &["info", "empty.nav"]),
-        "version 16\nsubversion 0\nbsp_size 7\nanalyzed 1\nareas 0\nconnections 0\nladders 0\n"
+        "version 16\nsubversion 0\nbsp_size 7\nanalyzed 1\nareas 0\nconnections 0\nladders 0\n\
+         hiding_spots 0\nsniper_spots 0\nencounters 0\nvisibility_areas 0\n\
+         visibility_entries 0\nvisibility_inherited 0\n"
     );
 }
 
@@ -240,10 +271,23 @@ fn not_a_bsp_is_a_clean_error() {
 #[test]
 fn ladders_are_found_when_asked_for() {
     let dir = dir_with(ladder_room(128.0));
-    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game", "--ladders"]);
+    let stdout = succeed(
+        &dir,
+        &[
+            "generate",
+            "room.bsp",
+            "--no-game",
+            "--preset",
+            "mesh",
+            "--ladders",
+        ],
+    );
     assert!(stdout.contains(" 1 ladders, "), "{stdout}");
     assert!(succeed(&dir, &["info", "room.nav"]).contains("\nladders 1\n"));
-    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    let stdout = succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     assert!(stdout.contains(" 0 ladders, "), "{stdout}");
 }
 
@@ -260,6 +304,11 @@ fn an_invalid_option_value_changes_nothing() {
             ["--slope-limit", "-0.5"],
             "--slope-limit must be above 0 and at most 1, not -0.5",
         ),
+        (
+            ["--max-view-distance", "-1"],
+            "--max-view-distance must be 100 to 100000, not -1",
+        ),
+        (["--threads", "257"], "--threads must be 0 to 256, not 257"),
     ] {
         let error = fail(
             &dir,
@@ -280,6 +329,8 @@ fn the_generation_flags_are_accepted() {
             "generate",
             "room.bsp",
             "--no-game",
+            "--preset",
+            "mesh",
             "--no-brush-entities",
             "--no-spawn-fallback",
             "--no-fence-tops",
@@ -299,7 +350,18 @@ fn output_can_go_to_another_directory() {
     fs::create_dir(dir.path().join("maps")).unwrap();
     let path = Path::new("maps").join("other.nav");
     let path = path.to_str().unwrap();
-    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game", "-o", path]);
+    let stdout = succeed(
+        &dir,
+        &[
+            "generate",
+            "room.bsp",
+            "--no-game",
+            "--preset",
+            "mesh",
+            "-o",
+            path,
+        ],
+    );
     assert_summary(stdout.lines().next().unwrap(), FLAT, path);
     assert_eq!(files(&dir.path().join("maps")), ["other.nav"]);
     assert_eq!(files(dir.path()), ["maps", "room.bsp"]);
@@ -361,7 +423,10 @@ fn a_fallback_spawn_is_reported() {
         ("origin", "-100 0 1"),
     ];
     let dir = dir_with(empty_room().entity(&spawn));
-    let stdout = succeed(&dir, &["generate", "room.bsp", "--no-game"]);
+    let stdout = succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "mesh"],
+    );
     let [summary, note, props] = stdout.lines().collect::<Vec<_>>()[..] else {
         panic!("{stdout}");
     };
@@ -476,9 +541,10 @@ fn entity_prop(class: &str, model: &str) -> MapBuilder {
     flat_room().entity(&pairs)
 }
 
-/// Generates and returns the lines of stdout and of stderr without progress.
+/// Generates the mesh alone, and returns the lines of stdout and of stderr
+/// without progress.
 fn generate(dir: &TempDir, args: &[&str]) -> (Vec<String>, Vec<String>) {
-    let out = run(dir, &[&["generate", "room.bsp"], args].concat());
+    let out = run(dir, &[MESH, args].concat());
     assert!(out.status.success(), "{}", text(&out.stderr));
     let lines = |bytes| text(bytes).lines().map(str::to_owned).collect::<Vec<_>>();
     let mut errors = lines(&out.stderr);
@@ -908,4 +974,263 @@ fn game_and_no_game_cannot_both_be_given() {
         assert!(text(&out.stderr).contains("cannot be used with"));
     }
     assert_eq!(files(dir.path()), ["room.bsp"]);
+}
+
+/// A walled floor of 3600 by 400. It takes four areas in a row, so there is a
+/// way through those in the middle, and its corners are far enough apart for snipers.
+fn hall() -> MapBuilder {
+    let start = [("classname", "info_player_start"), ("origin", "-1700 0 1")];
+    MapBuilder::new()
+        .solid_box(vec3(-1816., -216., -16.), vec3(1816., 216., 0.))
+        .solid_box(vec3(-1816., -216., 0.), vec3(-1800., 216., 256.))
+        .solid_box(vec3(1800., -216., 0.), vec3(1816., 216., 256.))
+        .solid_box(vec3(-1800., -216., 0.), vec3(1800., -200., 256.))
+        .solid_box(vec3(-1800., 200., 0.), vec3(1800., 216., 256.))
+        .entity(&start)
+}
+
+/// The number that `info` prints for `key`.
+fn info(dir: &TempDir, key: &str) -> usize {
+    let stdout = succeed(dir, &["info", "room.nav"]);
+    let mut values = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix(key)?.strip_prefix(' '));
+    let value = values.next().unwrap_or_else(|| panic!("{key}: {stdout}"));
+    value.parse().unwrap()
+}
+
+/// Generates with `flags` and tells, going by what `info` says of the file,
+/// whether there are hiding spots, sniper spots, encounters and visibility, and
+/// whether the file is marked as analyzed.
+fn analysis(dir: &TempDir, flags: &[&str]) -> [bool; 5] {
+    succeed(
+        dir,
+        &[&["generate", "room.bsp", "--no-game"], flags].concat(),
+    );
+    [
+        "hiding_spots",
+        "sniper_spots",
+        "encounters",
+        "visibility_areas",
+        "analyzed",
+    ]
+    .map(|key| info(dir, key) > 0)
+}
+
+const GMOD: [bool; 5] = [true, false, false, true, true];
+const FULL: [bool; 5] = [true; 5];
+
+#[test]
+fn each_preset_runs_its_steps() {
+    let dir = dir_with(hall());
+    assert_eq!(analysis(&dir, &[]), GMOD);
+    let default = fs::read(dir.path().join("room.nav")).unwrap();
+    assert_eq!(analysis(&dir, &["--preset", "gmod"]), GMOD);
+    assert_eq!(fs::read(dir.path().join("room.nav")).unwrap(), default);
+    assert_eq!(analysis(&dir, &["--preset", "mesh"]), [false; 5]);
+    assert_eq!(analysis(&dir, &["--preset", "full"]), FULL);
+
+    let out = run(&dir, &["generate", "room.bsp", "--preset", "hiding"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn switches_adjust_the_preset_both_ways() {
+    let dir = dir_with(hall());
+    for (flags, expected) in [
+        (
+            &["--preset", "mesh", "--hiding-spots"][..],
+            [true, false, false, false, false],
+        ),
+        (
+            &["--preset", "mesh", "--visibility"],
+            [false, false, false, true, false],
+        ),
+        (&["--sniper-spots"], [true, true, false, true, true]),
+        (&["--encounter-spots"], [true, false, true, true, true]),
+        (&["--no-visibility"], [true, false, false, false, false]),
+        (&["--no-hiding-spots"], [false, false, false, true, false]),
+        (
+            &["--preset", "full", "--no-sniper-spots"],
+            [true, false, true, true, true],
+        ),
+        (
+            &["--preset", "full", "--no-encounter-spots"],
+            [true, true, false, true, true],
+        ),
+        // What the preset does already.
+        (&["--hiding-spots", "--no-sniper-spots"], GMOD),
+    ] {
+        assert_eq!(analysis(&dir, flags), expected, "{flags:?}");
+    }
+}
+
+#[test]
+fn a_switch_and_its_opposite_cannot_both_be_given() {
+    let dir = dir_with(flat_room());
+    for step in [
+        "hiding-spots",
+        "sniper-spots",
+        "encounter-spots",
+        "visibility",
+    ] {
+        let (on, off) = (format!("--{step}"), format!("--no-{step}"));
+        let out = run(&dir, &["generate", "room.bsp", &on, &off]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out.stderr).contains("cannot be used with"));
+    }
+    assert_eq!(files(dir.path()), ["room.bsp"]);
+}
+
+#[test]
+fn spots_that_need_hiding_spots_are_refused_without_them() {
+    let dir = dir_with(flat_room());
+    for (flags, name) in [
+        (&["--preset", "mesh", "--sniper-spots"][..], "sniper spots"),
+        (
+            &["--preset", "mesh", "--encounter-spots"],
+            "encounter spots",
+        ),
+        (
+            &["--preset", "full", "--no-hiding-spots"],
+            "encounter spots",
+        ),
+    ] {
+        let args = [&["generate", "room.bsp", "--no-game"], flags].concat();
+        let expected = format!("error: invalid options: {name} need hiding spots");
+        assert_eq!(fail(&dir, &args), expected);
+    }
+    assert_eq!(files(dir.path()), ["room.bsp"]);
+}
+
+#[test]
+fn analysis_is_summarised_and_reported() {
+    let dir = dir_with(hall());
+    let out = run(&dir, &["generate", "room.bsp", "--no-game"]);
+    let stdout: Vec<&str> = text(&out.stdout).lines().collect();
+    assert!(stdout[0].starts_with("4 areas, "), "{stdout:?}");
+    assert_eq!(
+        stdout[1..],
+        [
+            "hiding spots: 4",
+            "visibility: computed for 4 areas",
+            NO_PROPS
+        ]
+    );
+    let progress: Vec<&str> = text(&out.stderr)
+        .lines()
+        .filter(|l| !l.starts_with("sampling: "))
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            NOT_FOUND,
+            "sampling",
+            "creating areas",
+            "analysing",
+            "finishing"
+        ]
+    );
+}
+
+#[test]
+fn info_describes_the_analysis() {
+    let dir = dir_with(hall());
+    succeed(
+        &dir,
+        &["generate", "room.bsp", "--no-game", "--preset", "full"],
+    );
+    let nav = fs::read(dir.path().join("room.nav")).unwrap();
+    let areas = easymesh_core::read_nav(&nav).unwrap().areas;
+    let entries: usize = areas.iter().map(|a| a.visible.len()).sum();
+    let inherited = areas.iter().filter(|a| a.inherit_visibility_from != 0);
+    let expected = format!(
+        "analyzed 1\nareas 4\nconnections 6\nladders 0\nhiding_spots 4\nsniper_spots 4\n\
+         encounters 4\nvisibility_areas 4\nvisibility_entries {entries}\n\
+         visibility_inherited {}\nbounds ",
+        inherited.clone().count()
+    );
+    let stdout = succeed(&dir, &["info", "room.nav"]);
+    assert!(stdout.contains(&expected), "{stdout}");
+    assert!(entries > 0 && inherited.count() > 0, "{stdout}");
+}
+
+#[test]
+fn the_view_distance_limits_what_is_visible() {
+    let dir = dir_with(hall());
+    let entries = |distance: &[&str]| {
+        analysis(&dir, distance);
+        let nav = fs::read(dir.path().join("room.nav")).unwrap();
+        let areas = easymesh_core::read_nav(&nav).unwrap().areas;
+        areas.iter().map(|a| a.visible.len()).sum::<usize>()
+    };
+    let near = entries(&["--max-view-distance", "100"]);
+    let default = entries(&[]);
+    assert!(near < default, "{near} {default}");
+    let far = fs::read(dir.path().join("room.nav")).unwrap();
+    entries(&["--max-view-distance", "6000"]);
+    assert_eq!(fs::read(dir.path().join("room.nav")).unwrap(), far);
+}
+
+#[test]
+fn threads_do_not_change_the_file() {
+    let dir = dir_with(hall());
+    let written = |threads| {
+        analysis(&dir, &["--preset", "full", "--threads", threads]);
+        fs::read(dir.path().join("room.nav")).unwrap()
+    };
+    let one = written("1");
+    assert!(one == written("4"));
+    assert!(one == written("0"));
+}
+
+#[test]
+fn seeding_everywhere_needs_no_spawn() {
+    let dir = dir_with(empty_room());
+    let args = ["generate", "room.bsp", "--no-game", "--preset", "mesh"];
+    assert_eq!(fail(&dir, &args), NO_SPAWN);
+    let stdout = succeed(&dir, &[&args[..], &["--seed-all"]].concat());
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[1..],
+        [
+            "started from all walkable ground (no usable spawn)",
+            NO_PROPS
+        ]
+    );
+}
+
+#[test]
+fn seeding_everywhere_says_which_spawn_was_used_too() {
+    for (class, line) in [
+        (
+            "info_player_start",
+            "started from info_player_start and all walkable ground",
+        ),
+        (
+            "info_player_terrorist",
+            "started from info_player_terrorist and all walkable ground (no info_player_start)",
+        ),
+    ] {
+        let spawn = [("classname", class), ("origin", "-100 0 1")];
+        let dir = dir_with(empty_room().entity(&spawn));
+        let (stdout, _) = generate(&dir, &["--no-game", "--seed-all"]);
+        assert_eq!(stdout[1], line);
+    }
+}
+
+#[test]
+fn an_island_is_removed_when_asked_for() {
+    // A post too high to climb or to jump down from, with a small top.
+    let dir = dir_with(flat_room().solid_box(vec3(40., 40., 0.), vec3(100., 100., 500.)));
+    let kept = generate(&dir, &["--no-game", "--seed-all"]).0;
+    let cleaned = generate(&dir, &["--no-game", "--seed-all", "--clean-tiny-areas"]).0;
+    assert!(!kept.iter().any(|l| l.starts_with("removed")), "{kept:?}");
+    let removed = areas(&kept) - areas(&cleaned);
+    assert!(removed > 0);
+    assert_eq!(cleaned[2], format!("removed: {removed} tiny areas"));
+
+    // Nothing to remove, so nothing is said.
+    let (stdout, _) = generate(&dir, &["--no-game", "--clean-tiny-areas"]);
+    assert_eq!(stdout[1..], [NO_PROPS]);
 }
