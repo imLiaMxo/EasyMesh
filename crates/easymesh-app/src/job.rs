@@ -1,13 +1,14 @@
 //! Generating the mesh of one map.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use easymesh_core::content::{ContentPath, Source};
 use easymesh_core::maps::{content_for_map, read_map, MapEntry, MapOrigin, MapReadError};
-use easymesh_core::save::save_replacing;
+use easymesh_core::save::save_replacing_with;
 use easymesh_core::steam::SourceKind;
 use easymesh_core::{
     generate, write_nav, Bsp, Cancelled, GenControl, GenError, LoadControl, LoadStep, Phase, World,
@@ -169,14 +170,13 @@ fn run(
         .map_err(|error| explain(error, options.seed_all_walkable))?;
 
     watch.enter(Stage::Saving)?;
-    let mut nav = Vec::new();
-    write_nav(&out.mesh, &mut nav)
-        .map_err(|e| failed(sentence(&format!("The mesh could not be written: {e}"))))?;
     let mut summary = Summary::new(&out.mesh, out.stats, report, warnings, &content, &path);
     summary.visibility = options.visibility;
     // The last chance: from here on the disk changes.
     watch.check()?;
-    let saved = save_replacing(&path, &nav, stamp)
+    // Not put together in memory first, as visibility can make it large.
+    let nav = |mut file: &mut dyn Write| write_nav(&out.mesh, &mut file);
+    let saved = save_replacing_with(&path, &nav, stamp)
         .map_err(|e| failed(sentence(&format!("The mesh could not be saved: {e}"))))?;
     summary.backup = saved.backup.map(|backup| backup.display().to_string());
     summary.seconds = watch.seconds();
@@ -733,7 +733,7 @@ mod tests {
             let (summary, _) = run_first(&session, options, &SaveTo::GameMaps);
             summary.unwrap().warnings
         };
-        let found = warnings(&Options::default());
+        let found = warnings(&Options::for_preset(Preset::MeshOnly));
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].contains(&broken.display().to_string()));
         assert!(found[0].ends_with('.'));
@@ -744,9 +744,28 @@ mod tests {
         // Then content does not matter.
         let no_props = Options {
             static_props: false,
-            ..Options::default()
+            ..Options::for_preset(Preset::MeshOnly)
         };
         assert_eq!(warnings(&no_props), [""; 0]);
+    }
+
+    #[test]
+    fn a_map_without_visibility_data_is_a_warning_if_that_was_wanted() {
+        let fake = fake_with(flat_room());
+        let session = fake.open();
+        let warnings = |preset| {
+            let options = Options::for_preset(preset);
+            let (summary, _) = run_first(&session, &options, &SaveTo::GameMaps);
+            summary.unwrap().warnings
+        };
+        assert_eq!(
+            warnings(Preset::Gmod),
+            [
+                "The map has no usable visibility data, so visibility took longer and may list \
+                 more areas."
+            ]
+        );
+        assert_eq!(warnings(Preset::MeshOnly), [""; 0]);
     }
 
     #[test]
@@ -765,7 +784,7 @@ mod tests {
         let session = fake.open();
         let warnings = |map, save_to| {
             let never = AtomicBool::new(false);
-            let options = Options::default();
+            let options = Options::for_preset(Preset::MeshOnly);
             let mut ignore = |_| {};
             run_job(
                 &session,

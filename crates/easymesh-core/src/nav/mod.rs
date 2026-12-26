@@ -85,6 +85,18 @@ pub struct HidingSpot {
     pub flags: u8,
 }
 
+impl HidingSpot {
+    /// Flag of a spot with at least one long line of sight.
+    pub(crate) const GOOD_SNIPER_SPOT: u8 = 0x02;
+    /// Flag of a spot that looks out over a long distance or a large area.
+    pub(crate) const IDEAL_SNIPER_SPOT: u8 = 0x04;
+
+    /// Whether the spot was found to suit a sniper.
+    pub fn suits_sniper(&self) -> bool {
+        self.flags & (Self::GOOD_SNIPER_SPOT | Self::IDEAL_SNIPER_SPOT) != 0
+    }
+}
+
 /// A hiding spot seen along an encounter path, at parametric distance `t / 255`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpotOrder {

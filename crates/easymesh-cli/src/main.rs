@@ -259,6 +259,9 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     if would_overwrite(&path, map) {
         bail!("the output would overwrite the map itself");
     }
+    // Before the game's archives are opened and the map is read, which take a while.
+    opts.validate()
+        .map_err(|why| name_flags(GenError::InvalidOptions(why)))?;
     let install = find_install(&args.game)?;
     let bsp = read_map(map)?;
     let (world, report) = load_world(&bsp, install.as_ref(), &solid);
@@ -286,9 +289,8 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     if seeing > 0 {
         summary += &format!("visibility: computed for {seeing} areas\n");
     }
-    if stats.vis_data.is_some_and(|data| data != VisData::Used) {
-        summary += "the map has no usable visibility data, so visibility took longer and may \
-                    list more areas\n";
+    if let Some(problem) = stats.vis_data.and_then(VisData::problem) {
+        summary += &format!("{problem}\n");
     }
     if stats.removed_areas > 0 {
         summary += &format!("removed: {} tiny areas\n", stats.removed_areas);
@@ -628,10 +630,6 @@ fn run_info(file: &Path) -> anyhow::Result<()> {
     print(&describe(&mesh))
 }
 
-// Flags of a hiding spot.
-const GOOD_SNIPER_SPOT: u8 = 2;
-const IDEAL_SNIPER_SPOT: u8 = 4;
-
 /// What `info` prints.
 fn describe(mesh: &NavMesh) -> String {
     let links = mesh.areas.iter().flat_map(|area| &area.connections);
@@ -646,10 +644,9 @@ fn describe(mesh: &NavMesh) -> String {
         mesh.ladders.len()
     );
     let spots = mesh.areas.iter().flat_map(|area| &area.hiding_spots);
-    let sniper = |flags: u8| flags & (GOOD_SNIPER_SPOT | IDEAL_SNIPER_SPOT) != 0;
     for (name, count) in [
         ("hiding_spots", spots.clone().count()),
-        ("sniper_spots", spots.filter(|s| sniper(s.flags)).count()),
+        ("sniper_spots", spots.filter(|s| s.suits_sniper()).count()),
         (
             "encounters",
             mesh.areas.iter().map(|a| a.encounters.len()).sum(),
@@ -741,6 +738,18 @@ impl GenControl for Reporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_help_gives_the_default_view_distance_of_the_library() {
+        let command = Cli::command();
+        let generate = command.find_subcommand("generate").unwrap();
+        let mut args = generate.get_arguments();
+        let arg = args.find(|a| a.get_id() == "max_view_distance").unwrap();
+        let help = arg.get_help().unwrap().to_string();
+        let default = GenOptions::default().max_view_distance;
+        assert!(help.ends_with(&format!("[default: {default}]")), "{help}");
+    }
 
     #[test]
     fn backups_are_stamped_with_date_and_minute() {

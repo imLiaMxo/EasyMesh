@@ -14,8 +14,8 @@ use crate::nav::{Corner, Dir, HidingSpot, NavArea, NavAttr, NavMesh};
 
 /// Flags of a hiding spot.
 pub(super) const IN_COVER: u8 = 0x01;
-const GOOD_SNIPER_SPOT: u8 = 0x02;
-const IDEAL_SNIPER_SPOT: u8 = 0x04;
+const GOOD_SNIPER_SPOT: u8 = HidingSpot::GOOD_SNIPER_SPOT;
+const IDEAL_SNIPER_SPOT: u8 = HidingSpot::IDEAL_SNIPER_SPOT;
 const EXPOSED: u8 = 0x08;
 
 /// How many areas are searched for hiding spots between reports.

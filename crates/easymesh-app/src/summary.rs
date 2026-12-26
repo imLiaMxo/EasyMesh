@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use easymesh_core::{LoadReport, NavArea, NavMesh, PropError, SearchPath, SkipReason, Stats};
+use easymesh_core::{
+    LoadReport, NavArea, NavMesh, PropError, SearchPath, SkipReason, Stats, VisData,
+};
 use serde::Serialize;
 
 /// An area from above, in map units.
@@ -60,8 +62,8 @@ pub struct Summary {
 
 impl Summary {
     /// Of a mesh that is about to be saved at `saved_to`: `seconds`, `backup` and
-    /// `visibility` are for the caller to fill in. `more_warnings` go before those in `report`, and `content` is
-    /// what the props were loaded from.
+    /// `visibility` are for the caller to fill in. `more_warnings` go before those in
+    /// `report`, and `content` is what the props were loaded from.
     pub(crate) fn new(
         mesh: &NavMesh,
         stats: Stats,
@@ -86,6 +88,8 @@ impl Summary {
                 sentence(warning)
             };
         }
+        // After that, as this one never starts with a name.
+        warnings.extend(stats.vis_data.and_then(VisData::problem).map(sentence));
         let mut seen = HashSet::new();
         warnings.retain(|warning| seen.insert(warning.clone()));
 

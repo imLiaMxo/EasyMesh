@@ -1103,6 +1103,25 @@ fn spots_that_need_hiding_spots_are_refused_without_them() {
     assert_eq!(files(dir.path()), ["room.bsp"]);
 }
 
+/// Looking for the game and reading the map would both fail here.
+#[test]
+fn options_are_checked_before_anything_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["generate", "none.bsp", "--game", "nowhere"];
+    let options = ["--no-hiding-spots", "--sniper-spots"];
+    assert_eq!(
+        fail(
+            &dir,
+            &[args, ["--threads", "257", "--preset", "mesh"]].concat()
+        ),
+        "error: invalid options: --threads must be 0 to 256, not 257"
+    );
+    assert_eq!(
+        fail(&dir, &[&args[..], &options].concat()),
+        "error: invalid options: sniper spots need hiding spots"
+    );
+}
+
 #[test]
 fn analysis_is_summarised_and_reported() {
     let dir = dir_with(hall());
@@ -1175,7 +1194,20 @@ fn the_view_distance_limits_what_is_visible() {
 
 #[test]
 fn threads_do_not_change_the_file() {
-    let dir = dir_with(hall());
+    // Enough areas and spots that several threads have work.
+    let mut map = MapBuilder::new()
+        .solid_box(vec3(-1200., -1200., -16.), vec3(1200., 1200., 0.))
+        .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")]);
+    for x in -2..=2 {
+        for y in -2..=2 {
+            // Two walls that cross, so with four corners to hide in.
+            let at = vec3(x as f32 * 400., y as f32 * 400. + 200., 100.);
+            for half in [vec3(100., 10., 100.), vec3(10., 100., 100.)] {
+                map = map.solid_box(at - half, at + half);
+            }
+        }
+    }
+    let dir = dir_with(map);
     let written = |threads| {
         analysis(&dir, &["--preset", "full", "--threads", threads]);
         fs::read(dir.path().join("room.nav")).unwrap()
@@ -1183,6 +1215,8 @@ fn threads_do_not_change_the_file() {
     let one = written("1");
     assert!(one == written("4"));
     assert!(one == written("0"));
+    let (areas, spots) = (info(&dir, "areas"), info(&dir, "hiding_spots"));
+    assert!(areas > 64 && spots > 64, "{areas} areas, {spots} spots");
 }
 
 #[test]

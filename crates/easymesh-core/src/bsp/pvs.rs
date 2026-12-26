@@ -50,6 +50,16 @@ pub enum VisData {
     TooCostly,
 }
 
+impl VisData {
+    /// What to tell the user if the data was of no use, without a full stop.
+    pub fn problem(self) -> Option<&'static str> {
+        (self != VisData::Used).then_some(
+            "the map has no usable visibility data, so visibility took longer and may list \
+             more areas",
+        )
+    }
+}
+
 /// The visibility lump as it is in the file. Only analysis needs it, so it is not
 /// even decompressed until then.
 #[derive(Debug, Clone)]
