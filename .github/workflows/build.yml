@@ -2,21 +2,28 @@ name: Build
 
 # Every push to main builds and tests everything and attaches the installer,
 # the portable app and the command-line tool to the run. Pushing a tag such as
-# v0.1.0 does the same and then publishes them as a GitHub release.
+# v0.3.0 or 0.3.0 does the same with the tag's version in the files, and then
+# publishes them as a GitHub release. Starting it by hand with a version makes
+# such files too, but publishes nothing.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v[0-9]*", "[0-9]*"]
     paths-ignore:
       - "docs/**"
       - "**.md"
   workflow_dispatch:
+    inputs:
+      version:
+        description: Version to put in the files, such as 0.3.0-test. Nothing is published
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -25,6 +32,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set the version
+        if: github.ref_type == 'tag' || inputs.version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: scripts/set-version.sh "${VERSION#v}"
 
       - uses: actions/setup-node@v4
         with:
@@ -75,7 +89,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build the app and its installer
-        run: npx --yes "@tauri-apps/cli@2" build
+        run: npm --prefix ui exec tauri build
 
       - name: Gather the files
         shell: bash
@@ -85,6 +99,20 @@ jobs:
           cp src-tauri/target/release/easymesh.exe out/EasyMesh-portable.exe
           cp target/release/easymesh-cli.exe out/easymesh-cli.exe
           ls -l out
+
+      - name: Check the version in the files
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $found = [ordered]@{
+            'easymesh-cli.exe' = (& out/easymesh-cli.exe --version) -replace '^easymesh-cli '
+            'EasyMesh-portable.exe' = (Get-Item out/EasyMesh-portable.exe).VersionInfo.ProductVersion
+            'EasyMesh-setup.exe' = (Get-Item out/EasyMesh-setup.exe).VersionInfo.ProductVersion
+          }
+          $found | Format-Table -AutoSize
+          foreach ($file in $found.Keys) {
+            if ("$($found[$file])".Trim() -ne $version) { throw "$file is not version $version" }
+          }
 
       - name: Upload the installer
         uses: actions/upload-artifact@v4
@@ -143,6 +171,49 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node e2e/run.mjs --no-build --keep-going
 
+      - name: Find Steam through the registry
+        shell: pwsh
+        run: |
+          # The two values as Steam writes them, in different spellings.
+          $steam = Join-Path $env:RUNNER_TEMP 'Fake Steam'
+          & target/release/examples/write_fake_steam.exe $steam
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $machine = 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam'
+          $user = 'HKCU:\Software\Valve\Steam'
+          New-Item $machine, $user -Force | Out-Null
+          New-ItemProperty $machine -Name InstallPath -Value $steam | Out-Null
+          New-ItemProperty $user -Name SteamPath -Value $steam.ToLower().Replace('\', '/') | Out-Null
+          $said = & out/easymesh-cli.exe where
+          $said
+          $said = $said -join "`n"
+          if (-not $said.Contains("$steam\steamapps\common\GarrysMod")) { throw 'the game was not found as it is written' }
+          if ($said.Contains($steam.ToLower().Replace('\', '/')) -or $said -cmatch 'fake steam') { throw 'there is a second spelling' }
+
+      - name: Say why the window cannot be opened
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          # As if WebView2 were not there.
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder'
+          New-Item $policy -Force | Out-Null
+          New-ItemProperty $policy -Name '*' -Value 'C:\there is no WebView2 here' | Out-Null
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          $app = Start-Process out/EasyMesh-portable.exe -PassThru
+          $texts = ''
+          foreach ($try in 1..60) {
+            Start-Sleep -Milliseconds 500
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowHandle -eq 0) { continue }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            $all = $window.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)
+            $texts = ($all | ForEach-Object { $_.Current.Name }) -join "`n"
+            if ($texts.Contains('could not open its window')) { break }
+          }
+          $texts
+          if (-not $app.HasExited) { Stop-Process $app }
+          Remove-Item $policy
+          if (-not $texts.Contains('EasyMesh could not open its window')) { throw 'there was no message' }
+
       - name: Upload pictures and the log of the window
         if: always()
         uses: actions/upload-artifact@v4
@@ -153,7 +224,7 @@ jobs:
 
   release:
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: windows
     runs-on: ubuntu-latest
     permissions:

@@ -1,7 +1,7 @@
 // Draws the app's icon and makes the files that the Windows app needs of it.
 // Run from anywhere: node scripts/make-icons.mjs
-// Playwright comes from the interface's packages (npm --prefix ui ci) and its
-// browser from `npx playwright install chromium` in ui/.
+// Playwright and Tauri's tool come from the interface's packages (npm --prefix ui ci),
+// and the browser from `npx playwright install chromium` in ui/.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, cpSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -46,10 +46,8 @@ try {
   await browser.close();
 
   const made = join(temp, 'icons');
-  // npx is a script on Windows, which only a shell starts, and that splits at spaces.
-  const shell = process.platform === 'win32';
-  const quoted = (path) => (shell ? `"${path}"` : path);
-  execFileSync('npx', ['--yes', '@tauri-apps/cli@2', 'icon', quoted(png), '-o', quoted(made)], { stdio: 'inherit', shell });
+  const tauri = join(root, 'ui/node_modules/@tauri-apps/cli/tauri.js');
+  execFileSync(process.execPath, [tauri, 'icon', png, '-o', made], { stdio: 'inherit' });
   // It makes sets for the Mac, phones and the Windows store as well.
   for (const name of ICONS) cpSync(join(made, name), join(root, 'src-tauri/icons', name));
 } finally {

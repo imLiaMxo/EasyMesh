@@ -99,7 +99,7 @@ mesh.
 | Platform | Windows |
 | Use | NPCs and a navigation addon |
 | Download | Installer and a portable `.exe`, both |
-| Publishing | Only when a version tag (`v*`) is pushed. Every push to `main` still builds and tests. (Pushes that change only documents are left out, since they cannot change the build.) |
+| Publishing | Only when a version tag (`v0.3.0` or `0.3.0`) is pushed. Every push to `main` still builds and tests. (Pushes that change only documents are left out, since they cannot change the build.) |
 | Map list | GMod's maps, addons and workshop, plus maps from other installed Source games, grouped by source (each addon and workshop item is its own group, so that maps of one name can be told apart) |
 | Batch | One map at a time |
 | Fidelity | Faithful by default; fixes are opt-in switches. (So the default preset does what `nav_generate` does, analysis included; an earlier version of this design had "Mesh only" as the default.) |
@@ -379,12 +379,14 @@ share them.
   runs on Linux. The runner is Windows Server 2025 with an administrator's
   account, so an ordinary user on Windows 10 or 11 is not covered, and neither is
   running the installer.
-- Pushing a tag `v*` does the same and then publishes the installer, the portable
-  `.exe` and the command-line tool on a GitHub Release. A tag with a hyphen, such
-  as `v0.1.0-rc1`, becomes a pre-release.
+- Pushing a version tag, with or without a `v`, does the same with the tag's
+  version in the files, and then publishes the installer, the portable `.exe` and
+  the command-line tool on a GitHub Release. A tag with a hyphen, such as
+  `v0.3.0-rc1`, becomes a pre-release. The workflow can also be started by hand
+  with a version, which makes such files without publishing them.
 - The first such tag is the owner's call, once a generated nav has been loaded in
   the game. The publishing step has therefore never run. (The tag `0.2.0` that is
-  in the repository has no `v`, so it built and published nothing.)
+  in the repository is from before the app, and built and published nothing.)
 - The installer installs for the current user and bootstraps the WebView2 runtime
   if it is missing. The portable build relies on it being present (it is on
   Windows 11 and nearly all Windows 10 machines).

@@ -333,14 +333,29 @@ The app:
 
 ```
 cargo test --manifest-path src-tauri/Cargo.toml
-npx @tauri-apps/cli@2 build
+npm --prefix ui exec tauri build
 ```
 
-This makes `src-tauri/target/release/easymesh.exe`, which is the portable app, and on Windows the installer in `src-tauri/target/release/bundle/nsis/`. Elsewhere, add `--no-bundle` to leave out the installer.
+This makes `src-tauri/target/release/easymesh.exe`, which is the portable app, and on Windows the installer in `src-tauri/target/release/bundle/nsis/`. Elsewhere, leave out the installer with `npm --prefix ui exec -- tauri build --no-bundle`.
 
-To work on the app, keep `npm --prefix ui run dev` running and start `npx @tauri-apps/cli@2 dev` in a second terminal. An app made with plain `cargo build` looks for that server too, so use the build command above for one that works on its own.
+To work on the app, keep `npm --prefix ui run dev` running and start `npm --prefix ui exec tauri dev` in a second terminal. An app made with plain `cargo build` looks for that server too, so use the build command above for one that works on its own.
 
 [e2e/README.md](e2e/README.md) tells how to run the test that uses the app in its real window.
+
+### Publishing a version
+
+Push a tag with the version, with or without a `v` in front:
+
+```
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+[The workflow](.github/workflows/build.yml) then puts that version into the files, builds and tests everything on Windows, and publishes the installer, the portable app and the command-line tool as a release. A tag with a suffix, such as `v0.3.0-beta.1`, becomes a pre-release. If the tag is not a version of that form, or a test fails, nothing is published. The version in the repository's own files does not matter for this and can stay as it is.
+
+To try it without publishing, choose **Run workflow** on the [Actions](../../actions/workflows/build.yml) tab and enter a version. The files are then attached to the run. `scripts/set-version.sh 0.3.0` sets the version in a local copy.
+
+If a dependency was added or updated, run `node scripts/third-party-notices.mjs` before.
 
 ### Reference material
 
@@ -356,9 +371,11 @@ To work on the app, keep `npm --prefix ui run dev` running and start `npx @tauri
 | `src-tauri` | The window: a thin layer over `easymesh-app`, and the installer's settings |
 | `ui` | The interface, in Svelte |
 | `e2e` | The test that uses the app in its real window |
-| `scripts` | Fetching the reference material, drawing the icon |
+| `scripts` | Fetching the reference material, drawing the icon, setting the version, listing licences |
 | `docs` | The design and the plans it was built by |
 
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+The app and the command-line tool contain open-source code by others, some of it under other licences. [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) lists it with its licences, and the installer puts that file beside the app.
