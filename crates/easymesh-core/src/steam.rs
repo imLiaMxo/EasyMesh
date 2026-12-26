@@ -136,19 +136,41 @@ fn registry_roots(tried: &mut Vec<String>) -> Vec<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
-    let read = |hive, key: &str, value: &str| -> Option<PathBuf> {
+    let read = |hive, key: &str, value: &str| -> Option<String> {
         let key = RegKey::predef(hive).open_subkey(key).ok()?;
-        key.get_value::<String, _>(value).ok().map(PathBuf::from)
+        key.get_value(value).ok()
     };
-    tried.push(r"HKCU\Software\Valve\Steam\SteamPath".to_owned());
     tried.push(r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam\InstallPath".to_owned());
-    let user = read(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath");
+    tried.push(r"HKCU\Software\Valve\Steam\SteamPath".to_owned());
     let machine = read(
         HKEY_LOCAL_MACHINE,
         r"SOFTWARE\WOW6432Node\Valve\Steam",
         "InstallPath",
     );
-    user.into_iter().chain(machine).collect()
+    let user = read(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath");
+    roots_from_registry(machine, user)
+}
+
+/// The Steam folders of the registry, given the values for the machine and for the
+/// user. Both name the same folder as a rule, but Steam writes the second one in
+/// lower case, and the first of two spellings is the one that is shown.
+#[cfg(any(windows, test))]
+fn roots_from_registry(machine: Option<String>, user: Option<String>) -> Vec<PathBuf> {
+    let values = machine.into_iter().chain(user);
+    values
+        .map(|value| as_windows_writes(&value).into_owned().into())
+        .collect()
+}
+
+/// A Windows path with a drive letter with `\` in place of `/`, which Windows takes
+/// as well and Steam uses in places. Any other path stays as it is.
+fn as_windows_writes(path: &str) -> Cow<'_, str> {
+    match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() && path.contains('/') => {
+            path.replace('/', "\\").into()
+        }
+        _ => path.into(),
+    }
 }
 
 /// Only Windows has a registry.
@@ -223,19 +245,28 @@ fn libraries_of(steam_roots: &[PathBuf], tried: &mut Vec<String>) -> Vec<PathBuf
             let Some(list) = read_kv(&file) else {
                 continue;
             };
-            let listed = listed_libraries(&list).into_iter().map(Path::new);
-            listed.filter(|l| l.is_absolute()).for_each(&mut add);
+            for library in listed_libraries(&list) {
+                let library = as_windows_writes(library);
+                let library = Path::new(&*library);
+                if library.is_absolute() {
+                    add(library);
+                }
+            }
         }
     }
     libraries
 }
 
 /// What makes two paths the same library: where they lead, so that the links
-/// Steam makes on Linux do not count twice, and ignoring case on Windows.
+/// Steam makes on Linux do not count twice. On Windows case makes no difference, nor
+/// which of the two slashes is used, also if the path leads nowhere.
 fn identity(library: &Path) -> PathBuf {
     let real = fs::canonicalize(library).unwrap_or_else(|_| library.to_path_buf());
     if cfg!(windows) {
-        real.to_string_lossy().to_lowercase().into()
+        real.to_string_lossy()
+            .to_lowercase()
+            .replace('/', "\\")
+            .into()
     } else {
         real
     }
@@ -843,6 +874,55 @@ mod tests {
             listed_libraries(&parse_kv(text).unwrap()),
             [r"D:\SteamLibrary"]
         );
+    }
+
+    #[test]
+    fn paths_with_a_drive_letter_get_backslashes() {
+        for (path, expected) in [
+            (
+                "c:/program files (x86)/steam",
+                r"c:\program files (x86)\steam",
+            ),
+            (r"D:\Games/Steam", r"D:\Games\Steam"),
+            (r"D:\SteamLibrary", r"D:\SteamLibrary"),
+            ("E:/", r"E:\"),
+            // None of these has a drive letter and a slash after it.
+            ("/home/me/.steam/steam", "/home/me/.steam/steam"),
+            ("c:steam/x", "c:steam/x"),
+            ("1:/steam", "1:/steam"),
+            ("//server/steam", "//server/steam"),
+            ("", ""),
+        ] {
+            assert_eq!(as_windows_writes(path), expected);
+        }
+    }
+
+    #[test]
+    fn the_registry_value_with_the_proper_spelling_goes_first() {
+        let machine = || Some(r"C:\Program Files (x86)\Steam".to_owned());
+        let user = || Some("c:/program files (x86)/steam".to_owned());
+        let proper = PathBuf::from(r"C:\Program Files (x86)\Steam");
+        let lower = PathBuf::from(r"c:\program files (x86)\steam");
+        assert_eq!(
+            roots_from_registry(machine(), user()),
+            [proper, lower.clone()]
+        );
+        assert_eq!(roots_from_registry(None, user()), [lower]);
+        assert!(roots_from_registry(None, None).is_empty());
+    }
+
+    /// Whether or not there is such a folder.
+    #[cfg(windows)]
+    #[test]
+    fn two_spellings_of_a_windows_path_are_one_library() {
+        let there = std::env::temp_dir();
+        let missing = PathBuf::from(r"C:\Not There\Steam");
+        for path in [there, missing] {
+            let other = path.to_str().unwrap().to_lowercase().replace('\\', "/");
+            assert_eq!(identity(&path), identity(Path::new(&other)));
+            let found = libraries_of(&[path.clone(), other.into()], &mut Vec::new());
+            assert_eq!(found, [path]);
+        }
     }
 
     #[test]
