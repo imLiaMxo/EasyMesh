@@ -1,49 +1,66 @@
-// Drives the real window of the app, on Linux. See README.md.
+// Drives the real window of the app, on Linux and Windows. See README.md.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Window, startDriver, startX11, until } from './driver.mjs';
+import { hasEnded, onWindows, startDesktop } from './desktop.mjs';
+import { Window, startDriver, until } from './driver.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'e2e/out');
-const app = join(root, 'src-tauri/target/debug/easymesh');
-const cli = join(root, 'target/debug/easymesh-cli');
+// On Windows this is the app that is given to people.
+const profile = onWindows ? 'release' : 'debug';
+const exe = onWindows ? '.exe' : '';
+const app = resolve(process.env.E2E_APP ?? join(root, `src-tauri/target/${profile}/easymesh${exe}`));
+const cli = join(root, `target/${profile}/easymesh-cli${exe}`);
 const realMap = join(root, '.reference/maps/dm_lockdown.bsp');
 const TITLE = 'EasyMesh';
+const IDENTIFIER = 'io.github.imliamxo.easymesh';
 
 const quiet = { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' };
 const cargo = (...args) => execFileSync('cargo', [...args], { ...quiet, stdio: ['ignore', 'pipe', 'pipe'] });
 
-if (!process.env.DISPLAY) throw new Error('There is no display. Run this with xvfb-run (see README.md).');
+if (!onWindows && !process.env.DISPLAY) throw new Error('There is no display. Run this with xvfb-run (see README.md).');
 
 if (!process.argv.includes('--no-build')) {
   console.log('building');
-  execFileSync('npm', ['--prefix', 'ui', 'run', 'build'], quiet);
+  // npm is a script on Windows, which only a shell starts.
+  execFileSync('npm --prefix ui run build', { ...quiet, shell: true });
+  const how = onWindows ? ['--release'] : [];
   // Without this feature the app would look for the development server.
-  cargo('build', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'tauri/custom-protocol');
-  cargo('build', '-p', 'easymesh-cli');
-  cargo('build', '-p', 'easymesh-core', '--example', 'write_fake_steam');
+  cargo('build', ...how, '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'tauri/custom-protocol');
+  cargo('build', ...how, '-p', 'easymesh-cli');
+  cargo('build', ...how, '-p', 'easymesh-core', '--example', 'write_fake_steam');
 }
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 
-const temp = realpathSync(mkdtempSync(join(tmpdir(), 'easymesh-e2e-')));
+const say = (line) => {
+  console.log(line);
+  appendFileSync(join(out, 'log.txt'), `${line}\n`);
+};
+
+const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'easymesh-e2e-')));
 const steam = join(temp, 'steam');
 const game = join(steam, 'steamapps/common/GarrysMod');
 const maps = join(game, 'garrysmod/maps');
 const elsewhere = join(temp, 'elsewhere');
-const config = join(temp, 'config');
-const settingsFile = join(config, 'io.github.imliamxo.easymesh/settings.json');
+// Windows itself says where the settings go, whatever APPDATA is. So there the
+// real folders are used, but only if they are not there yet.
+const config = onWindows ? process.env.APPDATA : join(temp, 'config');
+const settingsFile = join(config, IDENTIFIER, 'settings.json');
+const ownFolders = onWindows ? [join(config, IDENTIFIER), join(process.env.LOCALAPPDATA, IDENTIFIER)] : [];
+for (const folder of ownFolders) {
+  if (existsSync(folder)) throw new Error(`EasyMesh has been used here. Move ${folder} away first.`);
+}
 const opened = join(temp, 'opened.txt');
 
-execFileSync(join(root, 'target/debug/examples/write_fake_steam'), [steam]);
+execFileSync(join(root, `target/${profile}/examples/write_fake_steam${exe}`), [steam]);
 mkdirSync(elsewhere);
 const chosen = join(temp, 'chosen');
 mkdirSync(chosen);
@@ -51,22 +68,23 @@ copyFileSync(join(maps, 'flat_room.bsp'), join(elsewhere, 'other_room.bsp'));
 const hasRealMap = existsSync(realMap);
 if (hasRealMap) copyFileSync(realMap, join(maps, 'dm_lockdown.bsp'));
 
-// What the app would open a folder with.
-const bin = join(temp, 'bin');
-mkdirSync(bin);
-writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\necho "$1" >> "${opened}"\n`);
-chmodSync(join(bin, 'xdg-open'), 0o755);
-
-const env = {
-  EASYMESH_STEAM_ROOTS: steam,
-  XDG_CONFIG_HOME: config,
-  XDG_DATA_HOME: join(temp, 'data'),
-  XDG_CACHE_HOME: join(temp, 'cache'),
-  PATH: `${bin}:${process.env.PATH}`,
-  // The file manager of whoever runs this is left alone.
-  GSETTINGS_BACKEND: 'memory',
-  DBUS_SESSION_BUS_ADDRESS: 'disabled:',
-};
+const env = { EASYMESH_STEAM_ROOTS: steam };
+if (!onWindows) {
+  // What the app would open a folder with.
+  const bin = join(temp, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\necho "$1" >> "${opened}"\n`);
+  chmodSync(join(bin, 'xdg-open'), 0o755);
+  Object.assign(env, {
+    XDG_CONFIG_HOME: config,
+    XDG_DATA_HOME: join(temp, 'data'),
+    XDG_CACHE_HOME: join(temp, 'cache'),
+    PATH: `${bin}:${process.env.PATH}`,
+    // The file manager of whoever runs this is left alone.
+    GSETTINGS_BACKEND: 'memory',
+    DBUS_SESSION_BUS_ADDRESS: 'disabled:',
+  });
+}
 
 const savedSettings = () => JSON.parse(readFileSync(settingsFile, 'utf8'));
 const map = (name) => `//*[@role="option"][span[@class][normalize-space()="${name}"] or normalize-space()="${name}"]`;
@@ -74,15 +92,12 @@ const themeButton = '//button[starts-with(normalize-space(), "Theme:")]';
 const info = (nav) => execFileSync(cli, ['info', nav], quiet);
 const listOf = (folder) => readdirSync(folder).sort();
 
-const appPid = () => Number(execFileSync('pgrep', ['-n', '-x', 'easymesh'], quiet));
-const hasEnded = (pid) => !existsSync(`/proc/${pid}`) || readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
-
 let passed = 0;
 async function step(what, work) {
   const started = Date.now();
   await work();
   passed += 1;
-  console.log(`ok ${passed}  ${what} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+  say(`ok ${passed}  ${what} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
 }
 
 /** Collects what the content security policy stops. */
@@ -90,11 +105,12 @@ const watchPolicy = (window) =>
   window.run(`window.stopped = [];
     document.addEventListener('securitypolicyviolation', (e) => window.stopped.push(e.violatedDirective + ' ' + e.blockedURI));`);
 
-const x11 = startX11();
-const stopDriver = await startDriver(env);
+const desktop = startDesktop();
+let stopDriver;
 let window;
 
 try {
+  stopDriver = await startDriver(env, process.env.E2E_NATIVE_DRIVER);
   await step('the header shows the game folder and the list its maps', async () => {
     window = await Window.open(app);
     await window.sees('flat_room');
@@ -121,6 +137,16 @@ try {
   const areas = info(expected).match(/^areas (\d+)$/m)[1];
   const nav = join(maps, 'flat_room.nav');
 
+  /** The path after "Saved to" is that of a file. What is seen of it may lack the middle. */
+  const seesSavedPath = async (file) => {
+    const [whole, shown] = await window.run(`const path = document.querySelector('.saved .path');
+      return [path.title, path.querySelector('.shown').textContent]`);
+    assert.equal(whole, file);
+    assert.equal(realpathSync.native(whole), whole);
+    const [start, end = start] = shown.split('…');
+    assert.ok(shown.length > 1 && whole.startsWith(start) && whole.endsWith(end), shown);
+  };
+
   await step(`flat_room gives the same mesh as the command-line tool (areas: ${areas})`, async () => {
     await window.click(map('flat_room'));
     await window.sees(nav);
@@ -128,7 +154,7 @@ try {
     await window.sees('Saved to');
     const text = await window.text();
     assert.match(text, new RegExp(`Done in .* · ${areas} areas? · 0 connections · 0 ladders`));
-    assert.ok(text.includes(nav), text);
+    await seesSavedPath(nav);
     assert.deepEqual(readFileSync(nav), readFileSync(expected));
     assert.match(info(nav), new RegExp(`^areas ${areas}$`, 'm'));
   });
@@ -136,15 +162,23 @@ try {
   await step('generating again keeps the previous file', async () => {
     await window.press('Generate again');
     const [, name] = await window.sees(/Previous file kept as (\S+)/);
-    assert.match(name, /flat_room.*\d{4}-\d{2}-\d{2}_\d{4}/);
+    const [, date, hour, minute] = name.match(/^flat_room\.nav\.(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})\.bak$/) ?? assert.fail(name);
+    // Elsewhere than on Windows the app may have to use UTC.
+    const minutesOff = Math.abs(Date.now() - new Date(`${date}T${hour}:${minute}:00`)) / 60000;
+    assert.ok(minutesOff < (onWindows ? 3 : 24 * 60), `${name} at ${new Date()}`);
+    await seesSavedPath(nav);
     assert.ok(listOf(maps).includes(name), `${name} in ${listOf(maps)}`);
     writeFileSync(join(out, 'result.png'), await window.screenshot());
   });
 
   await step('Open folder opens the folder of the file', async () => {
     await window.press('Open folder');
-    await until('the file manager', () => existsSync(opened));
-    assert.equal(readFileSync(opened, 'utf8').trim(), maps);
+    if (onWindows) {
+      await desktop.tell('explorer', maps, nav);
+    } else {
+      await until('the file manager', () => existsSync(opened));
+      assert.equal(readFileSync(opened, 'utf8').trim(), maps);
+    }
     assert.equal(await window.run('return document.querySelector("[role=alert]")?.textContent ?? ""'), '');
   });
 
@@ -164,9 +198,9 @@ try {
 
   await step('Browse opens a native dialog, and the file is added', async () => {
     await window.press('Browse…');
-    await x11.tell('wait', 'Choose a map');
+    await desktop.tell('wait', 'Choose a map');
     // A `/` first lets a path be typed.
-    await x11.tell('type', 'Choose a map', join(elsewhere, 'other_room.bsp'));
+    await desktop.tell('type', 'Choose a map', join(elsewhere, 'other_room.bsp'));
     await window.sees('Opened files');
     await window.press('Generate');
     await window.sees('Saved to');
@@ -176,16 +210,16 @@ try {
 
   await step('the folder dialogs work, and a folder without the game is refused with a line', async () => {
     await window.press('Choose folder…');
-    await x11.tell('type', 'Choose where to save nav meshes', chosen);
+    await desktop.tell('type', 'Choose where to save nav meshes', chosen);
     await window.sees(join(chosen, 'other_room.nav'));
     await until('the folder to be saved', () => savedSettings().saveTo.folder === chosen);
     await window.press('Change');
-    await x11.tell('type', 'Choose the GarrysMod folder', elsewhere);
+    await desktop.tell('type', 'Choose the GarrysMod folder', elsewhere);
     await window.sees(`${elsewhere} is not a Garry's Mod folder.`);
     await window.press('Dismiss');
     await window.sees(game);
     await window.press('Change');
-    await x11.tell('type', 'Choose the GarrysMod folder', game);
+    await desktop.tell('type', 'Choose the GarrysMod folder', game);
     await until('the game folder to be saved', () => savedSettings().gameFolder === game);
     // Back to how it was.
     await window.run(`const select = document.querySelector('select[aria-labelledby="save-to"]');
@@ -247,16 +281,24 @@ try {
         return n > 10 && n;
       });
       const line = (await window.text()).match(/Done in .*/)[0];
-      console.log(`      ${line}; the preview has ${colours} colours`);
+      say(`      ${line}; the preview has ${colours} colours`);
       assert.match(info(join(maps, 'dm_lockdown.nav')), /^areas [1-9]\d+$/m);
       writeFileSync(join(out, 'dm_lockdown.png'), await window.screenshot());
-      execFileSync('import', ['-window', 'root', join(out, 'dm_lockdown-screen.png')]);
+      await desktop.screen(join(out, 'dm_lockdown-screen.png'));
     });
   } else {
-    console.log('skipped: dm_lockdown (run scripts/fetch-reference.sh)');
+    say('skipped: dm_lockdown (run scripts/fetch-reference.sh)');
   }
 
   await step('the content security policy stopped nothing', async () => {
+    if (onWindows) {
+      // Had the policy stopped the first call, while the page was loading, all later
+      // ones would quietly take another way.
+      await window.run('performance.clearResourceTimings()');
+      await window.invoke('save_path', { map: 0, saveTo: 'gameMaps' });
+      const calls = await window.run(`return performance.getEntriesByType('resource').map((e) => e.name)`);
+      assert.deepEqual(calls, ['http://ipc.localhost/save_path']);
+    }
     assert.deepEqual(await window.run('return window.stopped'), []);
   });
 
@@ -277,11 +319,11 @@ try {
 
   await step('a change made just before the window is closed is kept', async () => {
     assert.equal(savedSettings().theme, 'light');
-    const pid = appPid();
+    const { pid } = window;
     // Clicks in the page, as that takes no time. The settings are saved 300 ms later.
     await window.run(`document.evaluate(arguments[0], document, null, 9).singleNodeValue.click()`, themeButton);
     assert.equal(savedSettings().theme, 'light');
-    await x11.tell('close', TITLE);
+    await desktop.tell('close', TITLE);
     await until('the app to end', () => hasEnded(pid));
     assert.equal(savedSettings().theme, 'dark');
     await window.end();
@@ -291,12 +333,12 @@ try {
     await step('closing the window during a job stops it, and leaves nothing', async () => {
       window = await Window.open(app);
       const before = listOf(maps);
-      const pid = appPid();
+      const { pid } = window;
       await window.click(map('dm_lockdown'));
       await window.press('Generate');
       await window.sees(/Sampling/i, 60);
       const started = Date.now();
-      await x11.tell('close', TITLE);
+      await desktop.tell('close', TITLE);
       await until('the app to end', () => hasEnded(pid));
       assert.ok(Date.now() - started < 5000);
       assert.deepEqual(listOf(maps), before);
@@ -327,11 +369,11 @@ try {
   await step('the first reading can be cancelled, and Browse and Refresh work after it', async () => {
     window = await Window.open(app);
     await cancelReading();
-    console.log(`      cancelled at: ${await cancelledAt()}`);
+    say(`      cancelled at: ${await cancelledAt()}`);
     await window.sees('Loading was cancelled.');
     writeFileSync(join(out, 'cancelled.png'), await window.screenshot());
     await window.press('Browse…');
-    await x11.tell('type', 'Choose a map', join(elsewhere, 'other_room.bsp'));
+    await desktop.tell('type', 'Choose a map', join(elsewhere, 'other_room.bsp'));
     await window.sees('other_room.nav');
     await window.press('Refresh');
     await window.sees('flat_room', 60);
@@ -343,7 +385,7 @@ try {
     copyFileSync(join(maps, 'flat_room.bsp'), join(maps, 'added_later.bsp'));
     await cancelReading();
     await window.press('Refresh');
-    console.log(`      cancelled at: ${await cancelledAt()}`);
+    say(`      cancelled at: ${await cancelledAt()}`);
     await window.sees('flat_room');
     const text = await window.text();
     assert.ok(!text.includes('added_later') && !text.includes('Loading was cancelled.'), text);
@@ -354,21 +396,25 @@ try {
     await window.sees('Saved to');
   });
 
-  console.log(`\n${passed} steps passed. Screenshots are in ${out}`);
+  say(`\n${passed} steps passed. Screenshots are in ${out}`);
 } catch (error) {
   if (window) {
-    console.error(`\nThe window shows:\n${await window.text().catch((e) => e.message)}\n`);
+    say(`\nThe window shows:\n${await window.text().catch((e) => e.message)}\n`);
     await window.screenshot().then((png) => writeFileSync(join(out, 'failure.png'), png)).catch(() => {});
-    try {
-      execFileSync('import', ['-window', 'root', join(out, 'failure-screen.png')]);
-    } catch {
-      // The other picture will do.
-    }
+    // The other picture will do if this fails.
+    await desktop.screen(join(out, 'failure-screen.png')).catch(() => {});
   }
+  appendFileSync(join(out, 'log.txt'), `${error.stack}\n`);
   throw error;
 } finally {
   await window?.end();
-  stopDriver();
-  x11.stop();
-  rmSync(temp, { recursive: true, force: true });
+  stopDriver?.();
+  desktop.stop();
+  for (const folder of [temp, ...ownFolders]) {
+    try {
+      rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (error) {
+      say(`${folder} could not be removed: ${error.message}`);
+    }
+  }
 }

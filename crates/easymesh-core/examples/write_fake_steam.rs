@@ -13,7 +13,8 @@ fn main() {
     let garrysmod = apps.join("common/GarrysMod/garrysmod");
     let maps = garrysmod.join("maps");
     fs::create_dir_all(&maps).unwrap();
-    let library = steam.display();
+    // A backslash is written twice in such a file.
+    let library = steam.display().to_string().replace('\\', "\\\\");
     fs::write(
         apps.join("libraryfolders.vdf"),
         format!("\"libraryfolders\" {{ \"0\" {{ \"path\" \"{library}\" }} }}"),

@@ -107,6 +107,55 @@ jobs:
           path: out/easymesh-cli.exe
           if-no-files-found: error
 
+      # From here on the app that was just built is used in its real window. This
+      # comes last, so that the files above are there even if it fails.
+      - name: Cache the window driver
+        id: tauri-driver
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/tauri-driver.exe
+          key: tauri-driver-${{ runner.os }}-2.2.0
+
+      - name: Install the window driver
+        if: steps.tauri-driver.outputs.cache-hit != 'true'
+        run: cargo install tauri-driver --version 2.2.0 --locked
+
+      - name: Find the driver for WebView2
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $webview = (Get-ItemProperty $key).pv
+          Write-Output "WebView2 runtime: $webview"
+          $driver = Join-Path $env:EdgeWebDriver 'msedgedriver.exe'
+          $version = (& $driver --version) -replace '^\D*([\d.]+).*$', '$1'
+          Write-Output "Driver of the image: $version"
+          if ($version.Split('.')[0] -ne $webview.Split('.')[0]) {
+            $folder = Join-Path $env:RUNNER_TEMP 'edgedriver'
+            Invoke-WebRequest "https://msedgedriver.microsoft.com/$webview/edgedriver_win64.zip" -OutFile "$folder.zip"
+            Expand-Archive "$folder.zip" $folder
+            $driver = Join-Path $folder 'msedgedriver.exe'
+            Write-Output "Driver downloaded: $(& $driver --version)"
+          }
+          "E2E_NATIVE_DRIVER=$driver" >> $env:GITHUB_ENV
+
+      - name: Use the app in its real window
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          # Far from UTC, to see that the names of backups have the local time.
+          Set-TimeZone -Id 'India Standard Time'
+          cargo build --release -p easymesh-core --example write_fake_steam
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node e2e/run.mjs --no-build
+
+      - name: Upload pictures and the log of the window
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: easymesh-e2e-windows
+          path: e2e/out
+          if-no-files-found: ignore
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')

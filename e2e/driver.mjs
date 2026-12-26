@@ -1,11 +1,10 @@
 // The parts of the WebDriver protocol that the test uses, and the app under it.
 import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { appPid, hasEnded, killTree, onWindows } from './desktop.mjs';
 
 const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
 const PORT = Number(process.env.E2E_PORT ?? 4444);
@@ -46,23 +45,24 @@ export async function until(what, ask, seconds = 20) {
 }
 
 /** Starts tauri-driver. The app gets its environment from it. */
-export async function startDriver(env) {
-  const installed = join(homedir(), '.cargo/bin/tauri-driver');
+export async function startDriver(env, nativeDriver) {
+  const installed = join(homedir(), '.cargo/bin', onWindows ? 'tauri-driver.exe' : 'tauri-driver');
   const args = ['--port', String(PORT), '--native-port', String(PORT + 1)];
+  if (nativeDriver) args.push('--native-driver', nativeDriver);
   // Its own process group, so that the native driver under it ends with it.
   const driver = spawn(existsSync(installed) ? installed : 'tauri-driver', args, {
     env: { ...process.env, ...env },
     stdio: ['ignore', 'inherit', 'inherit'],
-    detached: true,
+    detached: !onWindows,
   });
-  await until('tauri-driver', () => call('GET', '/status'));
-  return () => {
-    try {
-      process.kill(-driver.pid);
-    } catch {
-      // It has ended by itself.
-    }
-  };
+  const stop = () => killTree(driver.pid);
+  try {
+    await until('tauri-driver', () => call('GET', '/status'));
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
 }
 
 /** The app in its window. */
@@ -71,11 +71,12 @@ export class Window {
     const { sessionId } = await call('POST', '/session', {
       capabilities: { alwaysMatch: { 'tauri:options': { application } } },
     });
-    return new Window(sessionId);
+    return new Window(sessionId, appPid());
   }
 
-  constructor(id) {
+  constructor(id, pid) {
     this.id = id;
+    this.pid = pid;
   }
 
   async run(script, ...args) {
@@ -131,23 +132,14 @@ export class Window {
   }
 
   /** Stops the app at once. */
-  end() {
-    return call('DELETE', `/session/${this.id}`).catch(() => {});
+  async end() {
+    // Its number may belong to another process by the second time.
+    if (this.isOver) return;
+    this.isOver = true;
+    await call('DELETE', `/session/${this.id}`).catch(() => {});
+    if (onWindows && !hasEnded(this.pid)) {
+      killTree(this.pid);
+      await until('the app to be gone', () => hasEnded(this.pid));
+    }
   }
-}
-
-/** See x11.py. */
-export function startX11() {
-  const child = spawn('python3', [fileURLToPath(new URL('x11.py', import.meta.url))], {
-    stdio: ['pipe', 'pipe', 'inherit'],
-  });
-  const answers = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  return {
-    async tell(...command) {
-      child.stdin.write(`${command.join('\t')}\n`);
-      const { value } = await answers.next();
-      if (value !== 'ok') throw new Error(`x11.py ${command[0]}: ${value}`);
-    },
-    stop: () => child.kill(),
-  };
 }
