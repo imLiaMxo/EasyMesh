@@ -401,12 +401,27 @@ impl World {
     ///
     /// Like there, starting inside a solid and leaving it is not a hit.
     pub fn line_hits(&self, start: Vec3, end: Vec3, mask: u32, filter: TraceFilter) -> bool {
-        self.any_on_line(start, end, mask, filter, |t| t.fraction < 1.0)
+        self.hull_hits(start, end, Vec3::ZERO, Vec3::ZERO, mask, filter)
+    }
+
+    /// `line_hits` for a box: whether the `fraction` of `trace_hull` would be less
+    /// than 1.
+    pub(crate) fn hull_hits(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+        mask: u32,
+        filter: TraceFilter,
+    ) -> bool {
+        self.any_on_way(start, end, (mins, maxs), mask, filter, |t| t.fraction < 1.0)
     }
 
     /// Like `line_hits`, but also true if the line starts inside something.
     pub fn line_blocked(&self, start: Vec3, end: Vec3, mask: u32, filter: TraceFilter) -> bool {
-        self.any_on_line(start, end, mask, filter, |t| {
+        let point = (Vec3::ZERO, Vec3::ZERO);
+        self.any_on_way(start, end, point, mask, filter, |t| {
             t.fraction < 1.0 || t.start_solid
         })
     }
@@ -415,26 +430,51 @@ impl World {
     /// as for a trace against all of them if `test` only looks at `start_solid`,
     /// which is set if any of them sets it, and at whether `fraction` is less than
     /// 1, as it is the smallest of theirs.
-    fn any_on_line(
+    fn any_on_way(
         &self,
         start: Vec3,
         end: Vec3,
+        (mins, maxs): (Vec3, Vec3),
         mask: u32,
         filter: TraceFilter,
         test: impl Fn(&Trace) -> bool,
     ) -> bool {
-        let point = Vec3::ZERO;
-        let (low, high) = box_around_sweep(start, end, point, point);
-        let sweep = Sweep::new(start, end, point, point);
+        let (low, high) = box_around_sweep(start, end, mins, maxs);
+        let sweep = Sweep::new(start, end, mins, maxs);
         self.index.any(sweep.as_ref(), low, high, |id| {
             let id = id as usize;
             if !self.blocks(id, mask, filter) {
                 return false;
             }
             let mut trace = Trace::miss(end);
-            self.sweep_against(id, start, end, point, point, &mut trace);
+            self.sweep_against(id, start, end, mins, maxs, &mut trace);
             test(&trace)
         })
+    }
+
+    /// A brush near the line from `start` to `end` for which `test` is true, if
+    /// there is one. Which one it is means nothing if there are several.
+    pub(crate) fn find_brush_along(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mask: u32,
+        filter: TraceFilter,
+        test: impl Fn(&Brush) -> bool,
+    ) -> Option<&Brush> {
+        let point = Vec3::ZERO;
+        let (low, high) = box_around_sweep(start, end, point, point);
+        let sweep = Sweep::new(start, end, point, point);
+        let mut found = None;
+        self.index.any(sweep.as_ref(), low, high, |id| {
+            if let Primitive::Brush(SolidBrush { brush, .. }) = self.primitive(id as usize) {
+                if self.blocks(id as usize, mask, filter) && test(brush) {
+                    found = Some(brush);
+                }
+            }
+            found.is_some()
+        });
+        found
     }
 
     /// The world's own brushes, not those of props or entities, that have any of

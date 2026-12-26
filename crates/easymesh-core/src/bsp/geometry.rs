@@ -61,7 +61,19 @@ pub(super) struct LeafTree {
     head: i32,
     /// The number of a plane, and the children in front of it and behind it.
     nodes: Vec<(i32, [i32; 2])>,
-    contents: Vec<u32>,
+    leaves: Vec<Leaf>,
+}
+
+/// A part of the world that one side of each plane on the way to it leaves.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Leaf {
+    pub contents: u32,
+    /// The part of the map's visibility data that it belongs to. `None` for a leaf
+    /// in a wall or outside.
+    pub cluster: Option<u16>,
+    /// The part of the map between area portals that it belongs to.
+    #[allow(dead_code)] // Kept with the rest, but nothing asks for it yet.
+    pub area: u16,
 }
 
 impl LeafTree {
@@ -76,10 +88,47 @@ impl LeafTree {
             child = children[usize::from(is_behind)];
             if child < 0 {
                 // `!c` is `-(c + 1)` without the overflow.
-                return self.contents.get(!child as usize).copied();
+                return self.leaves.get(!child as usize).map(|leaf| leaf.contents);
             }
         }
         None
+    }
+
+    pub fn leaves(&self) -> &[Leaf] {
+        &self.leaves
+    }
+
+    /// Calls `reach` for the leaves on the way down. `sides` picks the sides of a
+    /// plane to go on with, the one in front and the one behind. A plane that is
+    /// not there lets both through.
+    ///
+    /// Only for a tree that was read from a map: reading the brushes of the world
+    /// has made sure that no node is met twice.
+    pub fn visit(
+        &self,
+        planes: &[BspPlane],
+        sides: impl Fn(&BspPlane) -> [bool; 2],
+        mut reach: impl FnMut(&Leaf),
+    ) {
+        let mut pending = vec![self.head];
+        while let Some(child) = pending.pop() {
+            let Ok(node) = usize::try_from(child) else {
+                if let Some(leaf) = self.leaves.get(!child as usize) {
+                    reach(leaf);
+                }
+                continue;
+            };
+            let Some((plane, children)) = self.nodes.get(node) else {
+                continue;
+            };
+            let plane = usize::try_from(*plane).ok().and_then(|i| planes.get(i));
+            let chosen = plane.map_or([true; 2], &sides);
+            for (&child, is_chosen) in children.iter().zip(chosen) {
+                if is_chosen {
+                    pending.push(child);
+                }
+            }
+        }
     }
 }
 
@@ -165,15 +214,20 @@ fn read_models(
         };
         Ok((model, r.i32(36)))
     })?;
-    let mut contents = Vec::new();
-    let leaves = read_lump(lumps, LUMP_LEAFS, leaf_size, MAX_LEAFS, |r| {
-        contents.push(r.u32(0));
+    let mut leaves = Vec::new();
+    let leaf_brushes = read_lump(lumps, LUMP_LEAFS, leaf_size, MAX_LEAFS, |r| {
+        leaves.push(Leaf {
+            contents: r.u32(0),
+            cluster: u16::try_from(r.i16(4)).ok(),
+            // The other bits are flags.
+            area: r.u16(6) & 0x1ff,
+        });
         Ok((r.u16(24).into(), r.u16(26).into()))
     })?;
     let mut tree = BrushTree {
         visits_left: nodes.len() + models.len(),
         nodes: nodes.iter().map(|&(_, children)| children).collect(),
-        leaves,
+        leaves: leaf_brushes,
         leaf_brushes: read_lump(
             lumps,
             LUMP_LEAFBRUSHES,
@@ -194,7 +248,7 @@ fn read_models(
         // Without models there is no world, and leaf 0 stands for no tree.
         head: models.first().map_or(-1, |&(_, head)| head),
         nodes,
-        contents,
+        leaves,
     };
     let with_brushes = |(mut model, head): (BspModel, i32)| {
         model.brushes = tree.brushes_under(head)?;
@@ -835,11 +889,16 @@ mod tests {
             normal: Vec3::X,
             dist: 0.0,
         }];
+        let leaf = |contents| Leaf {
+            contents,
+            cluster: None,
+            area: 0,
+        };
         let at = |head, nodes: &[(i32, [i32; 2])], point| {
             let tree = LeafTree {
                 head,
                 nodes: nodes.to_vec(),
-                contents: vec![7, 8],
+                leaves: vec![leaf(7), leaf(8)],
             };
             tree.contents_at(&planes, point)
         };
@@ -863,6 +922,23 @@ mod tests {
         // No tree.
         assert_eq!(at(0, &[], Vec3::X), None);
         assert_eq!(at(-1, &good, Vec3::X), None);
+    }
+
+    #[test]
+    fn leaves_have_contents_a_cluster_and_an_area() {
+        let mut b = tree_map(&[[-2, -3]]);
+        let mut lump = leaves(32);
+        lump[32..40].copy_from_slice(&[1, 2, 3, 4, 0x05, 0x01, 0xff, 0xff]);
+        lump[64..72].copy_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0x07, 0xfe]);
+        replace(&mut b, LUMP_LEAFS, 1, &lump);
+        let tree = Bsp::parse(&b).unwrap().leaf_tree;
+        let leaf = |contents, cluster, area| Leaf {
+            contents,
+            cluster,
+            area,
+        };
+        assert_eq!(tree.leaves()[1], leaf(0x0403_0201, Some(0x105), 0x1ff));
+        assert_eq!(tree.leaves()[2], leaf(0, None, 7));
     }
 
     #[test]

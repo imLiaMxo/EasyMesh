@@ -7,6 +7,7 @@ mod builder;
 mod entities;
 mod geometry;
 mod lumps;
+mod pvs;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use builder::MapBuilder;
@@ -15,11 +16,13 @@ pub use geometry::{BspBrush, BspBrushSide, BspDisplacement, BspModel, BspPlane};
 pub(crate) use lumps::{records, Lumps, HEADROOM, LUMP_GAME, LZMA_ID};
 
 pub(crate) use geometry::DISP_POWERS;
+pub(crate) use pvs::{ClusterSet, Pvs};
 
 use glam::Vec3;
 
 use crate::props::{read_static_props, unreadable_static_props, StaticProps};
 use geometry::{Geometry, LeafTree};
+use pvs::ClusterRows;
 
 /// Why a `.bsp` could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +58,7 @@ pub struct Bsp {
     /// Model 0 is the world; brush entities refer to the others by number.
     pub models: Vec<BspModel>,
     leaf_tree: LeafTree,
+    cluster_rows: ClusterRows,
     pub displacements: Vec<BspDisplacement>,
     /// The zip archive of files packed into the map, or empty if it has none.
     /// Shared, since it can be most of the map.
@@ -68,6 +72,7 @@ impl Bsp {
         let entities = parse_entities(&lumps.lump(lumps::LUMP_ENTITIES, lumps::MAX_ENTITIES_SIZE)?);
         let geometry = Geometry::read(&lumps)?;
         Ok(Bsp {
+            cluster_rows: ClusterRows::read(&lumps, geometry.leaf_tree.leaves()),
             version: lumps.version,
             // Lump offsets are 32-bit, so a real map never reaches the limit.
             file_size: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
@@ -91,6 +96,11 @@ impl Bsp {
     /// is not divided into leaves, or if the way to the leaf is damaged.
     pub(crate) fn leaf_contents_at(&self, point: Vec3) -> Option<u32> {
         self.leaf_tree.contents_at(&self.planes, point)
+    }
+
+    /// Which parts of the map may see each other.
+    pub(crate) fn pvs(&self) -> Pvs<'_> {
+        Pvs::new(&self.leaf_tree, &self.planes, &self.cluster_rows)
     }
 }
 

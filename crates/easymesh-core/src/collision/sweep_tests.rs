@@ -143,6 +143,9 @@ impl Tally {
         let found = world.trace_hull(start, end, mins, maxs, mask, filter);
         assert_eq!(bits(&found), bits(&expected), "{case:?}");
 
+        let hits = world.hull_hits(start, end, mins, maxs, mask, filter);
+        assert_eq!(hits, expected.fraction < 1.0, "{case:?}");
+
         // The two ways to ask only whether a line is free.
         let (line, _) = world.trace_hull_by_box(&Case {
             hull: (Vec3::ZERO, Vec3::ZERO),
@@ -155,6 +158,17 @@ impl Tally {
         ];
         assert_eq!(answers, [hits, hits || line.start_solid], "{case:?}");
         self.answers.insert((hits, line.start_solid));
+
+        // Whatever brush stops the line is among those near it.
+        let stops = |brush: &Brush| {
+            let mut alone = Trace::miss(end);
+            brush.sweep(start, end, Vec3::ZERO, Vec3::ZERO, &mut alone);
+            alone.fraction.to_bits() == line.fraction.to_bits()
+        };
+        if hits && !line.on_displacement {
+            let brush = world.find_brush_along(start, end, mask, filter, stops);
+            assert!(brush.is_some(), "{case:?}");
+        }
 
         self.traces += 1;
         self.tried_by_box += all.as_slice().len();
