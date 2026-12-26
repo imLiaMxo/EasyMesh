@@ -5,16 +5,13 @@ use std::cell::OnceCell;
 use glam::Vec3;
 
 use super::hiding::IN_COVER;
-use super::parallel::map_in_batches;
+use super::parallel::{with_workers, Stop};
 use super::query::Shapes;
 use super::Tick;
 use crate::bsp::Bsp;
 use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY};
 use crate::gen::{GenError, GenOptions};
 use crate::nav::{Dir, NavMesh, SpotEncounter, SpotOrder};
-
-/// How many ways into areas are done between reports.
-const ENTRIES_PER_REPORT: usize = 32;
 
 /// The height of the eyes of someone who stands.
 const EYE_HEIGHT: f32 = 62.0;
@@ -68,14 +65,13 @@ pub(super) fn compute_spot_encounters(
         .zip(&search.doors)
         .flat_map(|(area, doors)| (0..doors.len()).map(move |door| (area, door)))
         .collect();
-    let found = map_in_batches(
-        entries.len(),
-        ENTRIES_PER_REPORT,
-        opts.threads,
-        |i| search.encounters_from(entries[i].0, entries[i].1),
-        // Areas before that of the next entry are done.
-        |done| tick(entries.get(done).map_or(areas, |&(area, _)| area)),
-    )?;
+    // Areas before that of the next entry are done.
+    let mut report = |done: usize| tick(entries.get(done).map_or(areas, |&(area, _)| area));
+    let found = with_workers(opts.threads, |workers| {
+        workers.map(entries.len(), &mut report, &|i, stop| {
+            search.encounters_from(entries[i].0, entries[i].1, stop)
+        })
+    })?;
     for area in &mut mesh.areas {
         area.encounters.clear();
     }
@@ -119,10 +115,11 @@ struct Search<'a> {
 
 impl Search<'_> {
     /// The encounters on the ways from one door of an area to each of the others.
-    fn encounters_from(&self, area: usize, entry: usize) -> Vec<SpotEncounter> {
+    /// `None` if it was stopped.
+    fn encounters_from(&self, area: usize, entry: usize, stop: Stop) -> Option<Vec<SpotEncounter>> {
         let doors = &self.doors[area];
         if doors.len() < 2 {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let from = doors[entry];
         let start = self.eye_in_door(area, from);
@@ -135,12 +132,15 @@ impl Search<'_> {
             .collect();
         let others = doors.iter().enumerate().filter(|&(i, _)| i != entry);
         others
-            .map(|(_, &to)| SpotEncounter {
-                from_area: self.shapes.areas[from.area].id,
-                from_dir: from.dir as u8,
-                to_area: self.shapes.areas[to.area].id,
-                to_dir: to.dir as u8,
-                spots: self.spots_along(start, self.eye_in_door(area, to), &candidates),
+            .map(|(_, &to)| {
+                let end = self.eye_in_door(area, to);
+                Some(SpotEncounter {
+                    from_area: self.shapes.areas[from.area].id,
+                    from_dir: from.dir as u8,
+                    to_area: self.shapes.areas[to.area].id,
+                    to_dir: to.dir as u8,
+                    spots: self.spots_along(start, end, &candidates, stop)?,
+                })
             })
             .collect()
     }
@@ -167,11 +167,20 @@ impl Search<'_> {
     }
 
     /// The spots that come into view on the way from `start` to `end`, in that
-    /// order.
-    fn spots_along(&self, start: Vec3, end: Vec3, candidates: &[Candidate]) -> Vec<SpotOrder> {
+    /// order. `None` if it was stopped.
+    fn spots_along(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        candidates: &[Candidate],
+        stop: Stop,
+    ) -> Option<Vec<SpotOrder>> {
         let way = Way::new(start, end);
         let mut found: Vec<(usize, u32)> = Vec::new();
         for candidate in candidates {
+            if stop() {
+                return None;
+            }
             if let Some(stop) = self.first_noticed(&way, candidate) {
                 found.push((stop, candidate.spot.id));
             }
@@ -184,7 +193,7 @@ impl Search<'_> {
             // Rounded down.
             t: (255.0 * (way.stops[stop] / way.length)) as u8,
         };
-        found.into_iter().map(order).collect()
+        Some(found.into_iter().map(order).collect())
     }
 
     /// Where on the way a spot comes into view, if that is after the start and
@@ -468,7 +477,7 @@ mod tests {
             for (i, &from) in search.doors[area].iter().enumerate() {
                 let others = search.doors[area].iter().enumerate();
                 let others = others.filter(|&(k, _)| k != i);
-                let found = search.encounters_from(area, i);
+                let found = search.encounters_from(area, i, &mut || false).unwrap();
                 assert_eq!(found.len(), others.clone().count());
                 for ((_, &to), found) in others.zip(found) {
                     let (start, end) =
@@ -480,6 +489,37 @@ mod tests {
             }
         }
         assert!(met > 100, "{met}");
+    }
+
+    /// It is asked once for each of the 2 spots.
+    #[test]
+    fn a_way_can_be_given_up() {
+        let mut m = corridor();
+        let spot = |id| HidingSpot {
+            id,
+            pos: vec3(100.0, 160.0, 0.0),
+            flags: IN_COVER,
+        };
+        m.areas[3].hiding_spots = vec![spot(1), spot(2)];
+        let (_, world) = load(ground());
+        let shapes = Shapes::new(&m);
+        let search = Search {
+            world: &world,
+            half_height: 35.5,
+            doors: doors(&m, &shapes),
+            shapes,
+            spots: spots_in_cover(&m),
+        };
+        for allowed in 0..3 {
+            let mut asked = 0;
+            let mut stop = || {
+                asked += 1;
+                asked > allowed
+            };
+            let found = search.encounters_from(1, 0, &mut stop);
+            assert_eq!(found.is_some(), allowed == 2);
+            assert_eq!(asked, (allowed + 1).min(2));
+        }
     }
 
     /// Run with `--release -- --ignored --nocapture`.

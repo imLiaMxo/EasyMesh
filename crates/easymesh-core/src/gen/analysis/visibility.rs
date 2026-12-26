@@ -10,15 +10,12 @@
 //! order, so the number of threads does not show.
 
 use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
 
 use glam::{vec3, Vec3};
-use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder};
 
+use super::grid::Grid;
+use super::parallel::{with_workers, Stop, Workers};
+use super::row::{Entry, Row};
 use super::Tick;
 use crate::bsp::{Bsp, ClusterSet, Pvs};
 use crate::collision::brush::{Brush, BrushSide};
@@ -47,10 +44,8 @@ const NEAR: f32 = 1000.0;
 /// The longest list of differences that replaces a whole list.
 const MAX_DIFFERENCES: usize = 64;
 
-/// How many areas are worked on before their results are put away.
-const BATCH: usize = 64;
-/// How often the calling thread reports while it waits for a batch.
-const REPORT_INTERVAL: Duration = Duration::from_millis(100);
+/// How many areas get a neighbour picked between two reports.
+const AREAS_PER_REPORT: usize = 64;
 
 /// Fills in `visible` and `inherit_visibility_from` of every area.
 pub(super) fn compute_visibility(
@@ -61,17 +56,10 @@ pub(super) fn compute_visibility(
     tick: Tick,
 ) -> Result<(), GenError> {
     let scene = Scene::new(mesh, world, bsp.pvs(), opts);
-    let anchors_of = neighbours(&mesh.areas);
-    let mut compute = |pool: Option<&ThreadPool>| scene.lists(&anchors_of, pool, &mut *tick);
-    // These threads have ended when the call returns.
-    let on_pool = ThreadPoolBuilder::new()
-        .num_threads(opts.threads)
-        .build_scoped(|thread| thread.run(), |pool| compute(Some(pool)));
-    let lists = match on_pool {
-        Ok(lists) => lists?,
-        // The system has no threads to give.
-        Err(_) => compute(None)?,
-    };
+    let neighbours = neighbours(&mesh.areas);
+    let lists = with_workers(opts.threads, |workers| {
+        scene.lists(&neighbours, &workers, &mut *tick)
+    })?;
 
     let ids: Vec<u32> = mesh.areas.iter().map(|area| area.id).collect();
     for (area, list) in mesh.areas.iter_mut().zip(lists) {
@@ -291,179 +279,6 @@ fn hides(brush: &Brush, eyes: &[Vec3; 4], target: Vec3) -> bool {
     brush.sides.iter().any(is_outside) && eyes.iter().all(is_crossed)
 }
 
-/// Buckets of areas by position. The order within a cell is that of the mesh, as
-/// when the engine has loaded it from a file.
-struct Grid {
-    min: [f32; 2],
-    size: [usize; 2],
-    /// Row by row.
-    cells: Vec<Vec<u32>>,
-    /// The first cell that each area is in.
-    first: Vec<[usize; 2]>,
-}
-
-impl Grid {
-    const CELL_SIZE: f32 = 300.0;
-
-    fn new(floors: &[Floor]) -> Grid {
-        let min = floors
-            .iter()
-            .fold(Vec3::INFINITY, |min, floor| min.min(floor.nw));
-        let max = floors
-            .iter()
-            .fold(Vec3::NEG_INFINITY, |max, floor| max.max(floor.se));
-        let limit = crate::gen::MAX_COORD;
-        let min = [min.x, min.y].map(|v| v.clamp(-limit, limit));
-        let max = [max.x, max.y].map(|v| v.clamp(-limit, limit));
-        let size = [0, 1].map(|i| ((max[i] - min[i]) / Self::CELL_SIZE) as usize + 1);
-        let mut grid = Grid {
-            min,
-            size,
-            cells: vec![Vec::new(); size[0] * size[1]],
-            first: Vec::with_capacity(floors.len()),
-        };
-        for (i, floor) in floors.iter().enumerate() {
-            let (first, last) = (grid.cell_at(floor.nw), grid.cell_at(floor.se));
-            for row in first[1]..=last[1] {
-                for column in first[0]..=last[0] {
-                    grid.cells[column + row * size[0]].push(i as u32);
-                }
-            }
-            grid.first.push(first);
-        }
-        grid
-    }
-
-    /// The column and row of the cell at `pos`, or of the nearest one.
-    fn cell_at(&self, pos: Vec3) -> [usize; 2] {
-        // The conversion turns negative numbers and NaN into 0.
-        let index = |v: f32, i: usize| {
-            (((v - self.min[i]) / Self::CELL_SIZE) as usize).min(self.size[i] - 1)
-        };
-        [index(pos.x, 0), index(pos.y, 1)]
-    }
-
-    /// The areas in the cells up to `reach` around `pos`, each once, in the order
-    /// the engine comes across them.
-    fn around(&self, pos: Vec3, reach: f32) -> impl Iterator<Item = u32> + '_ {
-        let origin = self.cell_at(pos);
-        let shift = (reach / Self::CELL_SIZE).ceil() as usize;
-        let start = origin.map(|at| at.saturating_sub(shift));
-        let end = [0, 1].map(|i| (origin[i] + shift).min(self.size[i] - 1));
-        let cells = (start[0]..=end[0]).flat_map(move |x| (start[1]..=end[1]).map(move |y| [x, y]));
-        cells.flat_map(move |[x, y]| {
-            let cell = self.cells[x + y * self.size[0]].iter().copied();
-            // An area in several cells counts where it is met first.
-            cell.filter(move |&area| {
-                let first = self.first[area as usize];
-                [first[0].max(start[0]), first[1].max(start[1])] == [x, y]
-            })
-        })
-    }
-}
-
-/// The flags of every area that one area has in its list, two bits each. Only
-/// blocks of 32 areas with flags in them are kept, so this takes little memory
-/// whether an area sees a few others or all of them.
-#[derive(Clone, Default)]
-struct Row {
-    /// Ascending.
-    blocks: Vec<u32>,
-    bits: Vec<u64>,
-}
-
-const AREAS_PER_BLOCK: u32 = 32;
-/// The lower bit of each pair.
-const LOW_BITS: u64 = 0x5555_5555_5555_5555;
-
-impl Row {
-    /// Areas have to be added in ascending order.
-    fn push(&mut self, area: u32, flags: u8) {
-        let block = area / AREAS_PER_BLOCK;
-        if self.blocks.last() != Some(&block) {
-            self.blocks.push(block);
-            self.bits.push(0);
-        }
-        if let Some(bits) = self.bits.last_mut() {
-            *bits |= u64::from(flags) << (area % AREAS_PER_BLOCK * 2);
-        }
-    }
-
-    /// The blocks that this or `other` has: the number of each, and the bits in
-    /// both.
-    fn zip<'a>(&'a self, other: &'a Row) -> impl Iterator<Item = (u32, u64, u64)> + 'a {
-        let (mut mine, mut theirs) = (0, 0);
-        std::iter::from_fn(move || {
-            let heads = (self.blocks.get(mine), other.blocks.get(theirs));
-            let block = match heads {
-                (Some(&a), Some(&b)) => a.min(b),
-                (Some(&only), None) | (None, Some(&only)) => only,
-                (None, None) => return None,
-            };
-            let take = |row: &Row, at: &mut usize| {
-                if row.blocks.get(*at) != Some(&block) {
-                    return 0;
-                }
-                *at += 1;
-                row.bits[*at - 1]
-            };
-            let a = take(self, &mut mine);
-            Some((block, a, take(other, &mut theirs)))
-        })
-    }
-
-    /// How many areas have other flags in `other`, or `None` if that is not below
-    /// `limit`.
-    fn count_differences(&self, other: &Row, limit: usize) -> Option<usize> {
-        let mut count = 0;
-        for (_, a, b) in self.zip(other) {
-            count += marks(a ^ b).count_ones() as usize;
-            if count >= limit {
-                return None;
-            }
-        }
-        (count < limit).then_some(count)
-    }
-
-    /// The areas with flags, ascending.
-    fn entries(&self) -> Vec<Entry> {
-        let blocks = self.blocks.iter().zip(&self.bits);
-        blocks
-            .flat_map(|(&block, &bits)| entries_in(block, bits, marks(bits)))
-            .collect()
-    }
-
-    /// The areas whose flags are not those in `other`, ascending: those with
-    /// flags here, then those with flags only in `other`.
-    fn differences(&self, other: &Row) -> (Vec<Entry>, Vec<Entry>) {
-        let (mut changed, mut gone) = (Vec::new(), Vec::new());
-        for (block, a, b) in self.zip(other) {
-            let differs = marks(a ^ b);
-            changed.extend(entries_in(block, a, differs & marks(a)));
-            gone.extend(entries_in(block, a, differs & !marks(a)));
-        }
-        (changed, gone)
-    }
-}
-
-/// The lower bit of each pair that is not zero.
-fn marks(bits: u64) -> u64 {
-    (bits | bits >> 1) & LOW_BITS
-}
-
-/// The areas of a block that are in `marked`, with their flags in `bits`.
-fn entries_in(block: u32, bits: u64, mut marked: u64) -> impl Iterator<Item = Entry> {
-    std::iter::from_fn(move || {
-        let at = (marked != 0).then(|| marked.trailing_zeros())?;
-        marked &= marked - 1;
-        let flags = (bits >> at) as u8 & (POTENTIALLY | COMPLETELY);
-        Some((block * AREAS_PER_BLOCK + at / 2, flags))
-    })
-}
-
-/// The position of an area in the mesh, and its flags.
-type Entry = (u32, u8);
-
 /// What is stored with an area.
 #[derive(Debug, PartialEq)]
 struct List {
@@ -482,9 +297,6 @@ struct Pair {
     own_flags: u8,
 }
 
-/// Asked now and then by whoever takes long: whether to stop.
-type Stop<'a> = &'a mut dyn FnMut() -> bool;
-
 struct Scene<'a> {
     world: &'a World,
     pvs: Pvs<'a>,
@@ -500,6 +312,7 @@ struct Scene<'a> {
 impl<'a> Scene<'a> {
     fn new(mesh: &NavMesh, world: &'a World, pvs: Pvs<'a>, opts: &GenOptions) -> Scene<'a> {
         let floors: Vec<Floor> = mesh.areas.iter().map(Floor::new).collect();
+        let boxes: Vec<_> = floors.iter().map(|floor| (floor.nw, floor.se)).collect();
         let eye = vec3(0.0, 0.0, 0.75 * opts.hull.height);
         let clusters_of = |floor: &Floor| {
             let (mins, maxs) = floor.bounds(eye);
@@ -508,7 +321,7 @@ impl<'a> Scene<'a> {
         Scene {
             world,
             pvs,
-            grid: Grid::new(&floors),
+            grid: Grid::new(&boxes),
             clusters: floors.iter().map(clusters_of).collect(),
             floors,
             eye,
@@ -521,40 +334,28 @@ impl<'a> Scene<'a> {
     fn lists(
         &self,
         neighbours: &[Vec<usize>],
-        pool: Option<&ThreadPool>,
+        workers: &Workers,
         tick: Tick,
     ) -> Result<Vec<List>, GenError> {
         let count = self.floors.len();
-        let batches = || (0..count).step_by(BATCH).map(|i| i..(i + BATCH).min(count));
-
         let mut rows = vec![Row::default(); count];
-        for batch in batches() {
-            let mut report = || tick(batch.start);
-            let found = map(pool, batch.clone(), &mut report, &|i, stop| {
-                self.pairs_of(i, stop)
-            })?;
-            // An area gets those before it first, in order, and then itself and
-            // those after it.
-            for (i, pairs) in batch.clone().zip(found) {
-                for pair in pairs {
-                    rows[i].push(pair.other, pair.other_flags);
-                    if pair.other as usize != i {
-                        rows[pair.other as usize].push(i as u32, pair.own_flags);
-                    }
+        // An area gets those before it first, in order, and then itself and those
+        // after it.
+        let add = |i: usize, pairs: Vec<Pair>| {
+            for pair in pairs {
+                rows[i].push(pair.other, pair.other_flags);
+                if pair.other as usize != i {
+                    rows[pair.other as usize].push(i as u32, pair.own_flags);
                 }
             }
-            tick(batch.end)?;
-        }
+        };
+        workers.for_each(count, tick, &|i, stop| self.pairs_of(i, stop), add)?;
 
-        let anchors = choose_anchors(&rows, neighbours);
-        let mut lists = Vec::with_capacity(count);
-        for batch in batches() {
-            let found = map(pool, batch, &mut || tick(count), &|i, _| {
-                Some(self.list_of(i, &rows, anchors[i]))
-            })?;
-            lists.extend(found);
-        }
-        Ok(lists)
+        // All areas count as done from here on.
+        let anchors = choose_anchors(&rows, neighbours, &mut || tick(count))?;
+        workers.map(count, &mut |_| tick(count), &|i, stop| {
+            (!stop()).then(|| self.list_of(i, &rows, anchors[i]))
+        })
     }
 
     /// The areas in range of `area` that come after it, and `area` itself, in the
@@ -812,10 +613,17 @@ impl<'a> Scene<'a> {
 ///
 /// Goes through the areas in order. One that has been picked keeps a complete
 /// list, so there are no chains.
-fn choose_anchors(rows: &[Row], neighbours: &[Vec<usize>]) -> Vec<Option<usize>> {
+fn choose_anchors(
+    rows: &[Row],
+    neighbours: &[Vec<usize>],
+    report: &mut dyn FnMut() -> Result<(), GenError>,
+) -> Result<Vec<Option<usize>>, GenError> {
     let mut anchors: Vec<Option<usize>> = vec![None; rows.len()];
     let mut is_picked = vec![false; rows.len()];
     for (area, neighbours) in neighbours.iter().enumerate() {
+        if area % AREAS_PER_REPORT == 0 {
+            report()?;
+        }
         if is_picked[area] {
             continue;
         }
@@ -837,67 +645,13 @@ fn choose_anchors(rows: &[Row], neighbours: &[Vec<usize>]) -> Vec<Option<usize>>
             is_picked[anchor] = true;
         }
     }
-    anchors
+    Ok(anchors)
 }
 
 /// As the engine does it, but for the last bits: those depend on the processor
 /// there, which estimates the root.
 fn normalize(v: Vec3) -> Vec3 {
     v * (1.0 / (v.length_squared() + 1.0e-10).sqrt())
-}
-
-/// Runs `work` for every number in `range`, on the threads of `pool` or else on
-/// this one, and gives the results in order. Meanwhile it calls `report` every
-/// now and then. If that fails, `work` is told to stop and has to return `None`
-/// soon, which it must not do otherwise.
-fn map<T: Send>(
-    pool: Option<&ThreadPool>,
-    range: Range<usize>,
-    report: &mut dyn FnMut() -> Result<(), GenError>,
-    work: &(dyn Fn(usize, Stop) -> Option<T> + Sync),
-) -> Result<Vec<T>, GenError> {
-    let mut outcome = Ok(());
-    let Some(pool) = pool else {
-        let mut reported = Instant::now();
-        let mut stop = || {
-            if outcome.is_ok() && reported.elapsed() >= REPORT_INTERVAL {
-                outcome = report();
-                reported = Instant::now();
-            }
-            outcome.is_err()
-        };
-        let results = range.map(|i| work(i, &mut stop)).collect::<Option<_>>();
-        return outcome.and(results.ok_or(GenError::Cancelled));
-    };
-
-    let is_stopped = AtomicBool::new(false);
-    let mut results = None;
-    pool.in_place_scope(|scope| {
-        let (sender, receiver) = mpsc::channel();
-        let is_stopped = &is_stopped;
-        scope.spawn(move |_| {
-            let one = |i| work(i, &mut || is_stopped.load(Ordering::Relaxed));
-            let all: Option<Vec<T>> = range.into_par_iter().map(one).collect();
-            // The receiver is there until this scope ends.
-            let _ = sender.send(all);
-        });
-        loop {
-            match receiver.recv_timeout(REPORT_INTERVAL) {
-                Ok(all) => {
-                    results = all;
-                    break;
-                }
-                // A thread panicked, which the scope passes on.
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) if outcome.is_ok() => {
-                    outcome = report();
-                    is_stopped.store(outcome.is_err(), Ordering::Relaxed);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        }
-    });
-    outcome.and(results.ok_or(GenError::Cancelled))
 }
 
 #[cfg(test)]
@@ -1064,46 +818,29 @@ mod tests {
         assert_eq!(ids, [&[3, 2, 1][..], &[1, 2], &[1, 3]]);
     }
 
-    /// The flags that `row` holds for the areas from 0 on.
-    fn row(flags: impl IntoIterator<Item = u8>) -> Row {
-        let mut row = Row::default();
-        for (area, flags) in flags.into_iter().enumerate().filter(|(_, f)| *f != 0) {
-            row.push(area as u32, flags);
-        }
-        row
-    }
-
-    #[test]
-    fn rows_keep_and_compare_flags() {
-        let a = row((0..200).map(|i| (i % 4) as u8));
-        let b = row((0..150).map(|i| if i == 77 { 3 } else { (i % 4) as u8 }));
-        assert_eq!(a.entries().len(), 150);
-        assert_eq!(a.entries()[..4], [(1, 1), (2, 2), (3, 3), (5, 1)]);
-        let (changed, gone) = b.differences(&a);
-        assert_eq!(changed, [(77, 3)]);
-        let expected = (150..200).filter(|i| i % 4 != 0).map(|i| (i, 0));
-        assert_eq!(gone, expected.collect::<Vec<_>>());
-        let count = 1 + gone.len();
-        assert_eq!(a.count_differences(&b, count + 1), Some(count));
-        assert_eq!(a.count_differences(&b, count), None);
+    fn anchors(rows: &[Row], neighbours: &[Vec<usize>]) -> Vec<Option<usize>> {
+        choose_anchors(rows, neighbours, &mut || Ok(())).unwrap()
     }
 
     #[test]
     fn up_to_64_differences_are_worth_it() {
         for (extra, expected) in [(64, Some(1)), (65, None)] {
-            let rows = [row(vec![1; 100]), row(vec![1; 100 + extra])];
-            assert_eq!(choose_anchors(&rows, &[vec![1], vec![]]), [expected, None]);
+            let rows = [
+                Row::from_flags(vec![1; 100]),
+                Row::from_flags(vec![1; 100 + extra]),
+            ];
+            assert_eq!(anchors(&rows, &[vec![1], vec![]]), [expected, None]);
         }
     }
 
     #[test]
     fn anchors_never_form_chains() {
-        let rows = vec![row([1]); 4];
+        let rows = vec![Row::from_flags([1]); 4];
         // 0 takes its first neighbour. 1 is taken, so it has to stay complete. 2
         // leads to 0 only, so it uses what 0 uses, and so does 3 through 2.
         let neighbours = [vec![1, 2], vec![0, 2], vec![0], vec![2]];
         let expected = [Some(1), None, Some(1), Some(1)];
-        assert_eq!(choose_anchors(&rows, &neighbours), expected);
+        assert_eq!(anchors(&rows, &neighbours), expected);
     }
 
     /// A room with pillars in it, and its mesh of small areas.
@@ -1139,7 +876,7 @@ mod tests {
                 .grid
                 .cell_at(scene.floors[area].center)
                 .map(|v| v as i32);
-            let shift = (scene.max_distance / 300.0).ceil() as i32;
+            let shift = (scene.max_distance / Grid::CELL_SIZE).ceil() as i32;
             let mut found: Vec<usize> = Vec::new();
             for x in origin[0] - shift..=origin[0] + shift {
                 for y in origin[1] - shift..=origin[1] + shift {
@@ -1235,12 +972,12 @@ mod tests {
         let (full, expected) = step_by_step(&scene, &neighbours);
         assert!(expected.iter().any(|l| l.anchor.is_some()));
         assert!(expected.iter().any(|l| l.entries.iter().any(|e| e.1 == 0)));
-        // Without a pool too.
-        let lists = scene.lists(&neighbours, None, &mut |_| Ok(())).unwrap();
-        assert_eq!(lists, expected);
-        let pool = ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        let lists = scene.lists(&neighbours, Some(&pool), &mut |_| Ok(()));
-        assert_eq!(lists.unwrap(), expected);
+        for threads in [1, 3] {
+            let lists = with_workers(threads, |workers| {
+                scene.lists(&neighbours, &workers, &mut |_| Ok(()))
+            });
+            assert_eq!(lists.unwrap(), expected);
+        }
 
         // With what they inherit, all of them say what they did before.
         for (area, list) in expected.iter().enumerate() {
@@ -1253,6 +990,37 @@ mod tests {
             seen.retain(|_, flags| *flags != 0);
             assert_eq!(seen, full[area].iter().copied().collect());
         }
+    }
+
+    /// Putting the lists together starts when all areas have been counted. Once for
+    /// every 64 areas that get a neighbour picked, for every 64 lists, and more if
+    /// it takes long.
+    #[test]
+    fn putting_the_lists_together_can_be_cancelled_anywhere() {
+        let (bsp, world, mesh, opts) = pillars();
+        let scene = Scene::new(&mesh, &world, bsp.pvs(), &opts);
+        let neighbours = neighbours(&mesh.areas);
+        let count = mesh.areas.len();
+        // Fails at this many reports that all areas are done.
+        let run = |allowed: usize| {
+            let mut complete = 0;
+            let mut tick = |done| {
+                complete += usize::from(done == count);
+                match complete > allowed {
+                    true => Err(GenError::Cancelled),
+                    false => Ok(()),
+                }
+            };
+            let result = with_workers(2, |workers| scene.lists(&neighbours, &workers, &mut tick));
+            (result, complete)
+        };
+        let batches = count.div_ceil(64);
+        for allowed in 0..=2 * batches {
+            let (result, complete) = run(allowed);
+            assert!(matches!(result, Err(GenError::Cancelled)), "{allowed}");
+            assert_eq!(complete, allowed + 1);
+        }
+        assert!(run(usize::MAX).0.is_ok());
     }
 
     /// `Scene::look` as the engine does it, sample by sample.
@@ -1337,32 +1105,5 @@ mod tests {
         // All of them behind it, but some inside; and on the same side.
         assert!(!hides(&brush, &eyes(-50., -25.), target));
         assert!(!hides(&brush, &eyes(20., -25.), target));
-    }
-
-    /// Work that would never end by itself.
-    #[test]
-    fn a_failed_report_stops_the_work_under_way() {
-        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        for pool in [None, Some(&pool)] {
-            let start = Instant::now();
-            let mut reports = 0;
-            let mut report = || {
-                reports += 1;
-                match reports {
-                    1 => Ok(()),
-                    _ => Err(GenError::Cancelled),
-                }
-            };
-            let work = |_: usize, stop: Stop| -> Option<()> {
-                while !stop() {
-                    std::thread::yield_now();
-                }
-                None
-            };
-            let result = map(pool, 0..8, &mut report, &work);
-            assert!(matches!(result, Err(GenError::Cancelled)));
-            assert_eq!(reports, 2);
-            assert!(start.elapsed() < Duration::from_secs(5));
-        }
     }
 }

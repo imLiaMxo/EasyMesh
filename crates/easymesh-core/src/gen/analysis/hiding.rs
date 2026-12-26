@@ -2,7 +2,7 @@
 
 use glam::{vec3, Vec3};
 
-use super::parallel::map_in_batches;
+use super::parallel::{with_workers, Stop};
 use super::query::Shapes;
 use super::Tick;
 use crate::bsp::Bsp;
@@ -21,10 +21,6 @@ const EXPOSED: u8 = 0x08;
 
 /// How many areas are searched for hiding spots between reports.
 const AREAS_PER_REPORT: usize = 64;
-
-/// How many spots are judged for snipers between reports. Each may have to be
-/// checked against the whole map.
-const SPOTS_PER_REPORT: usize = 8;
 
 /// The corners in the order of their numbers, by which spots are ordered.
 const CORNERS: [Corner; 4] = [
@@ -204,14 +200,13 @@ pub(super) fn compute_sniper_spots(
         .collect();
     let areas = mesh.areas.len();
     tick(0)?;
-    let flags = map_in_batches(
-        spots.len(),
-        SPOTS_PER_REPORT,
-        opts.threads,
-        |i| sniper_flag(world, &shapes.areas, spots[i].1, opts),
-        // Areas before that of the next spot are done.
-        |done| tick(spots.get(done).map_or(areas, |&(area, _)| area)),
-    )?;
+    // Areas before that of the next spot are done.
+    let mut report = |done: usize| tick(spots.get(done).map_or(areas, |&(area, _)| area));
+    let flags = with_workers(opts.threads, |workers| {
+        workers.map(spots.len(), &mut report, &|i, stop| {
+            sniper_flag(world, &shapes.areas, spots[i].1, opts, stop)
+        })
+    })?;
     let spots = mesh.areas.iter_mut().flat_map(|a| &mut a.hiding_spots);
     for (spot, flag) in spots.zip(flags) {
         spot.flags |= flag;
@@ -225,7 +220,16 @@ pub(super) fn compute_sniper_spots(
 ///
 /// Like in the engine, that part is the box around those points that were
 /// further away than every point before them. So the order of the areas matters.
-fn sniper_flag(world: &World, areas: &[Area], spot: Vec3, opts: &GenOptions) -> u8 {
+///
+/// This can look at every point of the mesh, so it can be stopped. Then it gives
+/// `None`.
+fn sniper_flag(
+    world: &World,
+    areas: &[Area],
+    spot: Vec3,
+    opts: &GenOptions,
+    stop: Stop,
+) -> Option<u8> {
     /// Of a crouching sniper. The engine has them stand in areas that are marked
     /// for it, but that is only ever done by hand.
     const EYE_HEIGHT: f32 = 37.0;
@@ -246,6 +250,9 @@ fn sniper_flag(world: &World, areas: &[Area], spot: Vec3, opts: &GenOptions) -> 
         if reach_sq < MIN_RANGE_SQ || reach_sq <= farthest_sq {
             continue;
         }
+        if stop() {
+            return None;
+        }
         let mut y = area.nw.y + HALF_STEP;
         while y < area.se.y {
             let mut x = area.nw.x + HALF_STEP;
@@ -264,16 +271,16 @@ fn sniper_flag(world: &World, areas: &[Area], spot: Vec3, opts: &GenOptions) -> 
                 // Neither can shrink again, so this is settled.
                 let size = high - low;
                 if farthest_sq >= LONG_RANGE_SQ || size.x * size.y >= LARGE_AREA {
-                    return IDEAL_SNIPER_SPOT;
+                    return Some(IDEAL_SNIPER_SPOT);
                 }
             }
             y += GENERATION_STEP_SIZE;
         }
     }
-    match in_view {
+    Some(match in_view {
         Some(_) => GOOD_SNIPER_SPOT,
         None => 0,
-    }
+    })
 }
 
 /// At least the squared distance from `eye` to any point `height` above the area.
@@ -291,7 +298,7 @@ fn can_be_shot(world: &World, eye: Vec3, target: Vec3) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::super::query::test_support::{forest, grid, ground, link, link_one_way, mesh};
     use super::*;
@@ -527,11 +534,61 @@ mod tests {
         for i in (0..m.areas.len()).step_by(5) {
             let spot = m.areas[i].nw + vec3(45.0, 45.0, 0.0);
             let expected = plain_sniper_flag(&world, &shapes.areas, spot);
-            let found = sniper_flag(&world, &shapes.areas, spot, &GenOptions::default());
-            assert_eq!(found, expected, "{spot}");
-            seen[found as usize] += 1;
+            let opts = GenOptions::default();
+            let found = sniper_flag(&world, &shapes.areas, spot, &opts, &mut || false);
+            assert_eq!(found, Some(expected), "{spot}");
+            seen[expected as usize] += 1;
         }
         assert!(seen[0] > 0 && seen[2] > 0 && seen[4] > 0, "{seen:?}");
+    }
+
+    /// 64 spots in a box from which every point of the mesh is tried in vain: 2.6
+    /// million traces for each, so it takes far longer than two reports.
+    #[test]
+    fn cancelling_does_not_wait_for_the_spots_under_way() {
+        let mut m = mesh(&[[0.0, 0.0, 4000.0, 4000.0]; 100]);
+        m.areas[0].hiding_spots = (1..=64)
+            .map(|id| HidingSpot {
+                id,
+                pos: vec3(50.0, 50.0, 0.0),
+                flags: EXPOSED,
+            })
+            .collect();
+        let lid = ground().solid_box(vec3(0.0, 0.0, 40.0), vec3(100.0, 100.0, 50.0));
+        let walls = [
+            [30.0, 30.0, 40.0, 70.0],
+            [60.0, 30.0, 70.0, 70.0],
+            [30.0, 30.0, 70.0, 40.0],
+            [30.0, 60.0, 70.0, 70.0],
+        ];
+        let map = walls
+            .into_iter()
+            .fold(lid, |map, [west, north, east, south]| {
+                map.solid_box(vec3(west, north, 0.0), vec3(east, south, 45.0))
+            });
+        let (bsp, world) = load(map);
+        for threads in [1, 0] {
+            let opts = GenOptions {
+                threads,
+                ..GenOptions::default()
+            };
+            let (mut asked, mut cancelled) = (0, None);
+            let mut tick = |done| {
+                assert!(cancelled.is_none(), "went on after cancelling");
+                assert_eq!(done, 0, "not within the first batch");
+                asked += 1;
+                if asked < 3 {
+                    return Ok(());
+                }
+                cancelled = Some(Instant::now());
+                Err(GenError::Cancelled)
+            };
+            let result = compute_sniper_spots(&mut m, &world, &bsp, &opts, &mut tick);
+            assert!(matches!(result, Err(GenError::Cancelled)));
+            // Room for a slow, busy machine.
+            let late = cancelled.unwrap().elapsed();
+            assert!(late < Duration::from_secs(1), "{late:?}");
+        }
     }
 
     #[test]

@@ -2,9 +2,11 @@
 //! and `nav_analyze` do.
 
 mod encounter;
+mod grid;
 mod hiding;
 mod parallel;
 mod query;
+mod row;
 mod visibility;
 
 use super::{checkpoint, GenControl, GenError, GenOptions, Phase};
@@ -12,9 +14,10 @@ use crate::bsp::Bsp;
 use crate::collision::World;
 use crate::nav::NavMesh;
 
-/// Called by a step with the number of areas it has done so far: at least every
-/// 256 areas, and once with all of them at its end. A step has to pass an error
-/// on, since that is how it is cancelled.
+/// Called by a step with the number of areas it has done so far, which never goes
+/// down: several times a second, however long an area takes, and once with all of
+/// them at its end. A step has to pass an error on, since that is how it is
+/// cancelled.
 type Tick<'a> = &'a mut dyn FnMut(usize) -> Result<(), GenError>;
 
 type Step = fn(&mut NavMesh, &World, &Bsp, &GenOptions, Tick) -> Result<(), GenError>;

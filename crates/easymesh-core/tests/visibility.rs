@@ -275,50 +275,41 @@ fn a_single_area_sees_itself() {
     assert_eq!(mesh.areas[0].visible, [(mesh.areas[0].id, 2)]);
 }
 
-/// Cancels at the first question asked `after` analysis began.
+/// Cancels at the fifth report of analysis.
+#[derive(Default)]
 struct StopLater {
-    after: Duration,
-    began: Option<Instant>,
-    asked: Cell<Option<Instant>>,
+    reports: u32,
+    cancelled: Cell<Option<Instant>>,
 }
 
 impl GenControl for StopLater {
     fn progress(&mut self, p: Progress) {
-        assert_eq!(self.asked.get(), None, "went on after cancelling");
-        if p.phase == Phase::Analyzing {
-            self.began.get_or_insert_with(Instant::now);
-        }
-        assert_ne!(p.phase, Phase::Finishing, "too fast to be cancelled");
+        assert_eq!(self.cancelled.get(), None, "went on after cancelling");
+        self.reports += u32::from(p.phase == Phase::Analyzing);
     }
 
     fn cancelled(&self) -> bool {
-        let is_due = self
-            .began
-            .is_some_and(|began| began.elapsed() >= self.after);
+        let is_due = self.reports >= 5;
         if is_due {
-            self.asked.set(Some(Instant::now()));
+            self.cancelled.set(Some(Instant::now()));
         }
         is_due
     }
 }
 
-/// 2,304 areas. The limits leave room for a slow, busy machine.
+/// 2,304 areas, so there are at least 36 reports.
 #[test]
 fn cancelling_a_large_mesh_is_prompt() {
     let opts = GenOptions {
         area_max_size: 1,
         ..with_visibility()
     };
-    let mut ctl = StopLater {
-        after: Duration::from_millis(20),
-        began: None,
-        asked: Cell::new(None),
-    };
+    let mut ctl = StopLater::default();
     let result = gen_bytes(&open_floor(600.0).build(), &opts, &mut ctl);
     assert!(matches!(result, Err(GenError::Cancelled)));
-    let (began, asked) = (ctl.began.unwrap(), ctl.asked.get().unwrap());
-    assert!(asked - began < Duration::from_secs(2), "asked late");
-    assert!(asked.elapsed() < Duration::from_secs(2), "stopped late");
+    // Room for a slow, busy machine.
+    let late = ctl.cancelled.get().unwrap().elapsed();
+    assert!(late < Duration::from_secs(2), "{late:?}");
 }
 
 /// How many areas inherit, how many entries are stored, and how many there are
@@ -375,8 +366,10 @@ fn timings() {
             let took = ctl.ended.unwrap() - ctl.began.unwrap();
             let stored: usize = mesh.areas.iter().map(|a| a.visible.len()).sum();
             println!(
-                "{name}: {} areas, {threads} threads, {took:.2?}, {stored} entries, {} bytes",
+                "{name}: {} areas, {threads} threads, {took:.2?}, longest gap {:.0?}, {stored} \
+                 entries, {} bytes",
                 mesh.areas.len(),
+                ctl.gap,
                 nav_bytes(&mesh).len(),
             );
         }
@@ -387,10 +380,19 @@ fn timings() {
 struct Timer {
     began: Option<Instant>,
     ended: Option<Instant>,
+    /// The longest time between two reports of analysis.
+    gap: Duration,
+    last: Option<Instant>,
 }
 
 impl GenControl for Timer {
     fn progress(&mut self, p: Progress) {
+        let now = Instant::now();
+        if let (Phase::Analyzing | Phase::Finishing, Some(_)) = (p.phase, self.began) {
+            let last = self.last.unwrap_or(now);
+            self.gap = self.gap.max(now - last);
+            self.last = Some(now);
+        }
         match p.phase {
             Phase::Analyzing => self.began = self.began.or(Some(Instant::now())),
             Phase::Finishing => self.ended = Some(Instant::now()),
