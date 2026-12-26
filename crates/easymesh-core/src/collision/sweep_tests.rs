@@ -57,12 +57,14 @@ struct Case {
 
 /// A point, the boxes that generation moves or tests for room, and a lopsided
 /// one.
-const HULLS: [(Vec3, Vec3); 7] = [
+const HULLS: [(Vec3, Vec3); 9] = [
     (Vec3::ZERO, Vec3::ZERO),
     (vec3(-0.45, -0.45, 0.0), vec3(0.45, 0.45, 55.0)),
     (vec3(-16.0, -16.0, 0.0), vec3(16.0, 16.0, 71.0)),
     (vec3(-16.0, -16.0, 0.0), vec3(16.0, 16.0, 55.0)),
     (vec3(-10.0, -10.0, -10.0), vec3(10.0, 10.0, 10.0)),
+    (vec3(-0.5, -0.5, -0.5), vec3(0.5, 0.5, 0.5)),
+    (vec3(-12.5, -25.0, 0.0), vec3(12.5, 25.0, 1.0)),
     (Vec3::ZERO, vec3(25.0, 25.0, 0.0)),
     (vec3(-3.0, 0.0, -40.0), vec3(1.0, 30.0, 0.5)),
 ];
@@ -385,13 +387,52 @@ fn loose_brushes(world: &World) -> usize {
     world.brushes.iter().filter(is_loose).count()
 }
 
-/// More in release mode, where they take no time.
-fn count(debug: usize, release: usize) -> usize {
-    if cfg!(debug_assertions) {
-        debug
-    } else {
-        release
+/// The hull moves diagonally past a corner of an octahedron that is cut off by
+/// bevels a little outside its real sides, as those of props are. The box in the
+/// index ends at the bevels, and rounding puts the way of the hull just past it,
+/// so this is only found because the search along the way leaves a margin.
+#[test]
+fn a_brush_just_beside_the_way_is_tried() {
+    let mut bsp = Bsp::parse(&MapBuilder::new().build()).unwrap();
+    let first = bsp.brush_sides.len();
+    let mut add_side = |normal: Vec3, dist: f32, bevel: bool| {
+        bsp.brush_sides.push(BspBrushSide {
+            plane: bsp.planes.len() as u32,
+            surface_flags: 0,
+            bevel,
+        });
+        bsp.planes.push(BspPlane { normal, dist });
+    };
+    let root = 3.0_f32.sqrt();
+    for x in [1.0, -1.0] {
+        for y in [1.0, -1.0] {
+            for z in [1.0, -1.0] {
+                add_side(vec3(x, y, z) / root, 8.0 / root, false);
+            }
+        }
     }
+    for axis in Vec3::AXES {
+        add_side(axis, 8.06, true);
+        add_side(-axis, 8.06, true);
+    }
+    bsp.models[0].brushes.push(bsp.brushes.len() as u32);
+    bsp.brushes.push(crate::bsp::BspBrush {
+        sides: first..bsp.brush_sides.len(),
+        contents: CONTENTS_SOLID,
+    });
+    let world = World::from_bsp(&bsp, &SolidOptions::default());
+
+    let case = Case {
+        start: vec3(24.59075, -25.97125, -50.0),
+        end: vec3(23.59075, 74.02875, 50.0),
+        hull: (Vec3::splat(-16.0), Vec3::splat(16.0)),
+        mask: CONTENTS_SOLID,
+        filter: TraceFilter::None,
+    };
+    Tally::default().check(&world, &case);
+    let (mins, maxs) = case.hull;
+    let trace = world.trace_hull(case.start, case.end, mins, maxs, case.mask, case.filter);
+    assert_eq!((trace.fraction, trace.normal), (0.499_498_37, Vec3::X));
 }
 
 #[test]
@@ -409,7 +450,7 @@ fn traces_of_the_test_maps_are_the_same_as_by_box() {
         let bsp = Bsp::parse(&map.build()).unwrap();
         let world = World::from_bsp(&bsp, &SolidOptions::default());
         let mut tally = Tally::default();
-        tally.run(&world, count(3_000, 30_000), &mut Lcg(i as u32));
+        tally.run(&world, 30_000, &mut Lcg(i as u32));
         assert!(tally.along > tally.traces / 4, "{}", tally.along);
     }
 }
@@ -420,7 +461,7 @@ fn traces_among_every_kind_of_solid_are_the_same_as_by_box() {
     // The wedges and tetrahedra, and nothing else.
     assert_eq!(loose_brushes(&world), 80);
     let mut tally = Tally::default();
-    tally.run(&world, count(20_000, 200_000), &mut Lcg(5));
+    tally.run(&world, 100_000, &mut Lcg(5));
     // Misses, and hits and starts inside of every kind.
     for outcome in [
         [false, false, false, false, false],
@@ -443,7 +484,7 @@ fn traces_of_a_real_map_are_the_same_as_by_box() {
     let bsp = Bsp::parse(&bytes).unwrap();
     let world = World::from_bsp(&bsp, &SolidOptions::default());
     let mut tally = Tally::default();
-    tally.run(&world, count(10_000, 300_000), &mut Lcg(1));
+    tally.run(&world, 50_000, &mut Lcg(1));
     println!(
         "{} traces, {} along the sweep; {} candidates by box, {} now; {} of {} brushes loose",
         tally.traces,

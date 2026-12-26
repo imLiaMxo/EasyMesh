@@ -418,6 +418,13 @@ mod tests {
         // 12.5 away, a wall stops the 7 lines within 67.5 degrees of its
         // direction: the next ones run along it.
         assert_eq!(flags(ground().solid_box(west.0, west.1)), EXPOSED);
+        // A post straight to the east stops one more, which makes half of them. The
+        // lines next to that one pass it 15 to the side.
+        let post = (vec3(50.0, 7.5, 0.0), vec3(55.0, 17.5, 200.0));
+        let alone = ground().solid_box(post.0, post.1);
+        assert_eq!(flags(alone), EXPOSED);
+        let both = ground().solid_box(west.0, west.1).solid_box(post.0, post.1);
+        assert_eq!(flags(both), IN_COVER);
         // Two walls stop 7 each, 3 of them the same.
         let corner = ground()
             .solid_box(west.0, west.1)
@@ -432,6 +439,22 @@ mod tests {
         assert_eq!(flags(hood), IN_COVER);
         let high_hood = ground().solid_box(vec3(5.0, 5.0, 56.0), vec3(20.0, 20.0, 60.0));
         assert_eq!(flags(high_hood), EXPOSED);
+    }
+
+    /// The engine adds up the angle in single precision. Platforms may differ in the
+    /// last digit of its cosine and sine.
+    #[test]
+    fn the_directions_are_an_eighth_of_pi_apart() {
+        let mut angle = 0.0_f32;
+        for (i, (x, y)) in AROUND.into_iter().enumerate() {
+            let exact = f64::from(angle);
+            for (found, exact) in [(x, exact.cos() as f32), (y, exact.sin() as f32)] {
+                let is_close = found.to_bits().abs_diff(exact.to_bits()) <= 1;
+                assert!(is_close, "{i}: {found:e} {exact:e}");
+            }
+            angle += std::f32::consts::FRAC_PI_8;
+        }
+        assert!(angle >= std::f32::consts::TAU, "{angle}");
     }
 
     /// The sniper flag of a spot at (12.5, 12.5), whose eye is 37 up. The other

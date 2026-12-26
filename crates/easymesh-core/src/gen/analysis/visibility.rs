@@ -925,6 +925,71 @@ mod tests {
         }
     }
 
+    /// Area 1 is west of x = 0 and area 2 east of it, both `gap` away from it, with a
+    /// wall between them from x = `west` to `east` that is `height` high. Gives the
+    /// flags of 2 in the list of 1, and those of 1 in the list of 2.
+    fn over_a_wall(gap: f32, [west, east]: [f32; 2], height: f32) -> Option<(u8, u8)> {
+        let mut mesh = tiles(&[(-gap - 100.0, 0.0), (gap, 0.0)]);
+        let map = MapBuilder::new()
+            .solid_box(vec3(-1000.0, -1000.0, -16.0), vec3(1000.0, 1000.0, 0.0))
+            .solid_box(vec3(west, -1000.0, 0.0), vec3(east, 1000.0, height));
+        run(&mut mesh, map, &GenOptions::default());
+        let lists = lists(&mesh);
+        let flags = |list: usize, id| lists[list].iter().find(|e| e.0 == id).map(|e| e.1);
+        let both = flags(0, 2).zip(flags(1, 1));
+        assert_eq!(lists.concat().len(), if both.is_some() { 4 } else { 2 });
+        both
+    }
+
+    /// Eyes are 53.25 up, but looks at corners go to twice that. In the middle
+    /// between eyes from x = -137.5 to -62.5 and corners at x = 50 they are from
+    /// 79 to 95 high.
+    #[test]
+    fn corners_are_looked_at_from_above_a_wall() {
+        let between = |height| over_a_wall(50.0, [-8.0, 8.0], height);
+        // Everything passes over it.
+        assert_eq!(between(50.0), Some((2, 2)));
+        // The middle is hidden, but there is a corner in sight from everywhere.
+        assert_eq!(between(75.0), Some((3, 3)));
+        assert_eq!(between(110.0), None);
+    }
+
+    /// From 800 away all corners are within 7 degrees of the middle, whose cosine
+    /// is 0.99. So with the middle hidden they are not tried, although the looks at
+    /// them would pass at about 80.
+    #[test]
+    fn corners_in_the_direction_of_the_middle_are_not_tried() {
+        let between = |height| over_a_wall(400.0, [-8.0, 8.0], height);
+        assert_eq!(between(50.0), Some((2, 2)));
+        assert_eq!(between(60.0), None);
+    }
+
+    /// Right in front of area 2 the looks from area 1 are over 100 high, and those
+    /// from area 2 at most 81.
+    #[test]
+    fn what_sees_only_one_way_is_visible_both_ways() {
+        assert_eq!(over_a_wall(50.0, [40.0, 48.0], 95.0), Some((1, 3)));
+        assert_eq!(over_a_wall(50.0, [-48.0, -40.0], 95.0), Some((3, 1)));
+    }
+
+    /// Of the 4 by 4 samples, two are straight behind the middle, seen from the
+    /// other area. In front of it none are left out.
+    #[test]
+    fn samples_behind_the_middle_do_not_count_from_far_away() {
+        let count = |x: f32, y: f32| {
+            let mesh = tiles(&[(0.0, 0.0), (x, y)]);
+            let [from, to] = [0, 1].map(|i| Floor::new(&mesh.areas[i]));
+            let samples = Samples::new(&from, &to, vec3(0.0, 0.0, 53.25));
+            let left_out = samples.all().each().filter(|&at| !samples.counts(at));
+            let places: Vec<_> = left_out.map(|at| samples.at(at).truncate()).collect();
+            places.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()
+        };
+        // 1000 away, and a little more.
+        assert_eq!(count(600.0, 800.0), []);
+        assert_eq!(count(601.0, 801.0), [(12.5, 12.5), (37.5, 37.5)]);
+        assert_eq!(count(-601.0, -801.0), [(62.5, 62.5), (87.5, 87.5)]);
+    }
+
     /// An area narrower than a sampling step has no place to look for clusters
     /// from, so on its own turn it finds no others. Without visibility data too.
     #[test]

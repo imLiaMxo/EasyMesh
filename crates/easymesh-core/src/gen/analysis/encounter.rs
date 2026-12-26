@@ -377,6 +377,24 @@ mod tests {
         assert!(others.iter().all(|area| area.encounters.is_empty()));
     }
 
+    /// The first sight of a spot decides. If it is ahead then, within 45 degrees of
+    /// the way, it is not listed, not even when it is beside the way later.
+    #[test]
+    fn a_spot_first_seen_ahead_is_never_met() {
+        // A post on the line from (0, 0) to the spot, which crosses x = 10 to 14 at
+        // y = 4 to 5.6. From the next stop, x = 25, the post is behind, and the
+        // spot is 125 ahead and 60 to the side. At x = 100 that is 50 and 60.
+        let spot = [(150.0, 60.0, IN_COVER)];
+        let post = |map: MapBuilder| map.solid_box(vec3(10., 2., 0.), vec3(14., 8., 200.));
+        let m = meet(&spot, post(ground()));
+        assert_eq!(on_the_way(&m, 1, 3), []);
+        // A wall along y = 29 to 31 hides it as long as it is ahead. The line from
+        // (75, 0) gets there at x = 111 to 114, and that from (100, 0) at 124.
+        // 255 * 100 / 200 = 127.5.
+        let map = post(ground()).solid_box(vec3(60., 29., 0.), vec3(120., 31., 200.));
+        assert_eq!(on_the_way(&meet(&spot, map), 1, 3), [(1, 127)]);
+    }
+
     #[test]
     fn spots_are_noticed_up_to_2000_away() {
         // In range if it is within sqrt(2000^2 - 1999.9^2) = 20 along x, so only

@@ -2,12 +2,14 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::*;
 use easymesh_core::bsp::MapBuilder;
-use easymesh_core::collision::CONTENTS_SOLID;
+use easymesh_core::collision::{CONTENTS_LADDER, CONTENTS_SOLID};
 use easymesh_core::{
     generate, read_nav, write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions,
-    GenOutput, NoControl, Phase, Progress, SolidOptions, World,
+    GenOutput, NavArea, NoControl, Phase, Progress, SolidOptions, World,
 };
 use glam::vec3;
 
@@ -118,7 +120,7 @@ fn open_floor_has_spots_only_at_its_far_corners() {
         assert_eq!(flags, EXPOSED | IDEAL_SNIPER_SPOT);
     }
     // Areas with a neighbour on every side have none.
-    let is_inner = |a: &&easymesh_core::NavArea| a.connections.iter().all(|c| !c.is_empty());
+    let is_inner = |a: &&NavArea| a.connections.iter().all(|c| !c.is_empty());
     let inner: Vec<_> = out.mesh.areas.iter().filter(is_inner).collect();
     assert!(!inner.is_empty());
     assert!(inner.iter().all(|area| area.hiding_spots.is_empty()));
@@ -364,6 +366,42 @@ fn a_corridor_past_a_side_room() {
     }
 }
 
+/// The top of a tower that nothing but a ladder leads to, and further up than a
+/// fall is survived. A ladder is no link, so no step gets from one to the other.
+#[test]
+fn a_mesh_joined_by_a_ladder_only_can_be_analyzed() {
+    let (mins, maxs) = (vec3(96.0, -16.0, 0.0), vec3(100.0, 16.0, 450.0));
+    let map = flat_room()
+        .solid_box(vec3(100.0, -40.0, 0.0), vec3(180.0, 40.0, 450.0))
+        .box_with(mins, maxs, CONTENTS_LADDER, 0);
+    let bsp = Bsp::parse(&map.build()).unwrap();
+    let world = World::from_bsp(&bsp, &SolidOptions::default());
+    let opts = GenOptions {
+        ladders: true,
+        analysis: AnalysisOptions {
+            visibility: true,
+            ..all_steps()
+        },
+        ..GenOptions::default()
+    };
+    let out = generate(&bsp, &world, &opts, &mut NoControl).unwrap();
+    let mesh = &out.mesh;
+    assert_eq!(mesh.validate(), Ok(()));
+    assert_eq!((mesh.ladders.len(), mesh.analyzed), (1, true));
+
+    let (tower, room): (Vec<_>, Vec<_>) = mesh.areas.iter().partition(|a| a.nw.z > 400.0);
+    for (these, others) in [(&tower, &room), (&room, &tower)] {
+        assert!(!these.is_empty());
+        let links = these.iter().flat_map(|a| a.connections.iter().flatten());
+        assert!(links.clone().all(|id| others.iter().all(|a| a.id != *id)));
+        assert!(these.iter().any(|a| !a.hiding_spots.is_empty()));
+        // Every area says what it sees, even if it has no links.
+        let sees = |a: &NavArea| !a.visible.is_empty() || a.inherit_visibility_from != 0;
+        assert!(these.iter().all(|a| sees(a)));
+    }
+    assert_eq!(read_nav(&nav_bytes(&out)).unwrap(), out.mesh);
+}
+
 #[test]
 fn lockdown_has_the_pinned_spots_and_encounters() {
     let Some(map) = real_map() else { return };
@@ -395,4 +433,60 @@ fn lockdown_has_the_pinned_spots_and_encounters() {
     let digest = fnv1a(&nav_bytes(&out));
     let pinned = 0xcad9_71db_4fea_6ffe;
     assert_eq!(digest, pinned, "without them it is now {digest:#018x}");
+}
+
+/// Prints how long analysis of a large city takes, and the longest it goes without
+/// a report. Run it on its own, in release mode:
+/// `cargo test --release --test analysis_spots -- --ignored --nocapture`
+#[test]
+#[ignore = "only measures time"]
+fn time_of_a_city() {
+    #[derive(Default)]
+    struct Gaps {
+        began: Option<Instant>,
+        last: Option<Instant>,
+        longest: Duration,
+    }
+    impl GenControl for Gaps {
+        fn progress(&mut self, p: Progress) {
+            if !matches!(p.phase, Phase::Analyzing | Phase::Finishing) {
+                return;
+            }
+            let now = Instant::now();
+            self.began.get_or_insert(now);
+            self.longest = self.longest.max(now - self.last.unwrap_or(now));
+            self.last = Some(now);
+        }
+    }
+
+    // 16,000 wide, with a building in the middle of each block of 400, and a wall
+    // at its side to hide behind.
+    let floor = vec3(8000.0, 8000.0, 0.0);
+    let mut map = MapBuilder::new()
+        .solid_box(-floor - vec3(0.0, 0.0, 16.0), floor)
+        .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")]);
+    for i in 0..1600 {
+        let block = vec3((i % 40) as f32, (i / 40) as f32, 0.0) * 400.0 - floor;
+        let (mins, maxs) = (vec3(100.0, 100.0, 0.0), vec3(300.0, 300.0, 600.0));
+        let (low, high) = (vec3(300.0, 180.0, 0.0), vec3(360.0, 200.0, 120.0));
+        map = map
+            .solid_box(block + mins, block + maxs)
+            .solid_box(block + low, block + high);
+    }
+    let map = map.build();
+    let all = AnalysisOptions {
+        visibility: true,
+        ..all_steps()
+    };
+    for threads in [1, 0] {
+        let mut gaps = Gaps::default();
+        let out = run(&map, all.clone(), threads, &mut gaps).unwrap();
+        println!(
+            "{} areas, {} hiding spots, {threads} threads: {:.2?}, longest gap {:.0?}",
+            out.stats.areas,
+            out.stats.hiding_spots,
+            gaps.last.unwrap() - gaps.began.unwrap(),
+            gaps.longest,
+        );
+    }
 }
