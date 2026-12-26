@@ -196,7 +196,7 @@ fn a_mesh_is_analyzed_if_no_essential_step_is_missing() {
 #[test]
 fn threads_and_repeats_change_nothing() {
     let map = ledge(2200.0).build();
-    let bytes = |threads| nav_bytes(&run(&map, spots(), threads, &mut NoControl).unwrap());
+    let bytes = |threads| nav_bytes(&run(&map, all_steps(), threads, &mut NoControl).unwrap());
     let first = bytes(1);
     assert!(first == bytes(1), "differs between runs");
     assert!(first == bytes(3), "differs with threads");
@@ -226,10 +226,10 @@ fn analysis_can_be_cancelled_in_every_step() {
     let map = ledge(2200.0).build();
     let plain = run(&map, AnalysisOptions::default(), 0, &mut NoControl).unwrap();
     let areas = plain.stats.areas as u64;
-    let steps = 2;
+    let steps = 4;
     for current in 1..=steps * areas {
         let mut ctl = StopAt { current, seen: 0 };
-        let result = run(&map, spots(), 0, &mut ctl);
+        let result = run(&map, all_steps(), 0, &mut ctl);
         assert!(matches!(result, Err(GenError::Cancelled)), "{current}");
     }
 }
@@ -243,10 +243,96 @@ fn flag_counts(out: &GenOutput) -> Vec<(u8, usize)> {
     counts.into_iter().collect()
 }
 
+/// Every step that is about spots.
+fn all_steps() -> AnalysisOptions {
+    AnalysisOptions {
+        encounter_spots: true,
+        occupy_times: true,
+        ..spots()
+    }
+}
+
+/// The spots on the way through the area at (x, y) from one neighbour to another,
+/// which are given by what they contain too.
+fn met(out: &GenOutput, at: (f32, f32), from: (f32, f32), to: (f32, f32)) -> Vec<(u32, u8)> {
+    let area = |(x, y): (f32, f32)| {
+        let mut areas = out.mesh.areas.iter();
+        let found = areas.find(|a| a.nw.x < x && x < a.se.x && a.nw.y < y && y < a.se.y);
+        found.expect("there is an area")
+    };
+    let (from, to) = (area(from).id, area(to).id);
+    let mut ways = area(at).encounters.iter();
+    let way = ways.find(|e| (e.from_area, e.to_area) == (from, to));
+    let spots = way.expect("there is such a way").spots.iter();
+    spots.map(|order| (order.spot_id, order.t)).collect()
+}
+
 #[test]
-fn lockdown_has_the_pinned_spots() {
+fn a_corridor_past_a_side_room() {
+    // A corridor along y = 0, 140 wide, from x = -600 to 600. A doorway from
+    // x = -35 to 35, through a wall from y = 70 to 90, leads to a room from
+    // x = -200 to 200 that ends at y = 320.
+    let walls = [
+        [-700.0, -100.0, 700.0, -70.0],
+        [-700.0, -70.0, -600.0, 70.0],
+        [600.0, -70.0, 700.0, 70.0],
+        [-700.0, 70.0, -35.0, 90.0],
+        [35.0, 70.0, 700.0, 90.0],
+        [-220.0, 90.0, -200.0, 320.0],
+        [200.0, 90.0, 220.0, 320.0],
+        [-220.0, 320.0, 220.0, 340.0],
+    ];
+    let floor = MapBuilder::new().solid_box(vec3(-700.0, -100.0, -16.0), vec3(700.0, 340.0, 0.0));
+    let map = walls
+        .into_iter()
+        .fold(floor, |map, [west, north, east, south]| {
+            map.solid_box(vec3(west, north, 0.0), vec3(east, south, 256.0))
+        });
+    let start = [("classname", "info_player_start"), ("origin", "-400 0 1")];
+    let out = analyze(map.entity(&start), all_steps());
+
+    // The room comes first, so its corners have the first ids.
+    let corners: Vec<_> = found(&out)[..4].iter().map(|s| (s.0, s.1, s.2)).collect();
+    let expected = [
+        (1, -162.5, 112.5),
+        (2, 162.5, 112.5),
+        (3, 162.5, 287.5),
+        (4, -162.5, 287.5),
+    ];
+    assert_eq!(corners, expected);
+
+    // The corridor's areas end at x = -300, 0 and 300. Those next to the middle
+    // are crossed from end to end in stops of 25, along y = 0.
+    //
+    // From (x, 0), the line to spot 3 passes the wall at x + (162.5 - x) * 70 /
+    // 287.5 and x + (162.5 - x) * 90 / 287.5. At x = -100 that is -36.1 and -17.8,
+    // so the wall is in the way, and at x = -75 it is -17.2 and -0.7. That is 225
+    // of 300, and 255 * 0.75 = 191.25. The spot is then 237.5 ahead and 287.5 to
+    // the side, which is more than 45 degrees off. The other spots cannot be seen
+    // from there.
+    let [west, east] = [(-150.0, 0.0), (150.0, 0.0)];
+    let [far_west, far_east] = [(-400.0, 0.0), (400.0, 0.0)];
+    assert_eq!(met(&out, west, far_west, east), [(3, 191)]);
+    // The other way, spot 3 is out of sight from x = 0 (39.6 and 50.9) but not
+    // from x = -25 (20.7 and 33.7): 25 of 300, or 21.25.
+    assert_eq!(met(&out, west, east, far_west), [(3, 21)]);
+    // The other half is a mirror image.
+    assert_eq!(met(&out, east, far_east, west), [(4, 191)]);
+    assert_eq!(met(&out, east, west, far_east), [(4, 21)]);
+
+    // Every pair of links in both directions, and so none for a single link.
+    for area in &out.mesh.areas {
+        let links: usize = area.connections.iter().map(Vec::len).sum();
+        assert_eq!(area.encounters.len(), links * links.saturating_sub(1));
+        // Only Counter-Strike has any.
+        assert_eq!(area.earliest_occupy, [0.0; 2]);
+    }
+}
+
+#[test]
+fn lockdown_has_the_pinned_spots_and_encounters() {
     let Some(map) = real_map() else { return };
-    let out = run(&map, spots(), 0, &mut NoControl).unwrap();
+    let mut out = run(&map, all_steps(), 0, &mut NoControl).unwrap();
     assert_eq!(out.stats.hiding_spots, 215);
     let expected = [
         (IN_COVER, 55),
@@ -257,9 +343,23 @@ fn lockdown_has_the_pinned_spots() {
         (EXPOSED | IDEAL_SNIPER_SPOT, 16),
     ];
     assert_eq!(flag_counts(&out), expected);
+    let encounters = out.mesh.areas.iter().flat_map(|area| &area.encounters);
+    let met: usize = encounters.clone().map(|e| e.spots.len()).sum();
+    assert_eq!((encounters.count(), met), (4660, 8040));
     let digest = fnv1a(&nav_bytes(&out));
     assert_eq!(
-        digest, 0x24d6_3ebf_39dc_be7e,
+        digest, 0xfc82_734e_9072_152b,
         "the digest is now {digest:#018x}"
     );
+
+    // Encounters and occupy times change nothing else, so without them this is
+    // what a run with only hiding and sniper spots gives. (Such a run would take
+    // another minute in a debug build.)
+    for area in &mut out.mesh.areas {
+        area.encounters.clear();
+        area.earliest_occupy = [120.0; 2];
+    }
+    let digest = fnv1a(&nav_bytes(&out));
+    let pinned = 0x24d6_3ebf_39dc_be7e;
+    assert_eq!(digest, pinned, "without them it is now {digest:#018x}");
 }

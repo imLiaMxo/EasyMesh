@@ -295,16 +295,11 @@ fn can_be_shot(world: &World, eye: Vec3, target: Vec3) -> bool {
 mod tests {
     use std::time::Instant;
 
-    use super::super::query::test_support::{grid, link, link_one_way, mesh};
+    use super::super::query::test_support::{forest, grid, ground, link, link_one_way, mesh};
     use super::*;
     use crate::bsp::MapBuilder;
     use crate::collision::{CONTENTS_GRATE, CONTENTS_WINDOW};
     use crate::gen::test_support::load;
-
-    /// Ground under all the meshes here, with nothing on it.
-    fn ground() -> MapBuilder {
-        MapBuilder::new().solid_box(vec3(-100.0, -100.0, -16.0), vec3(4100.0, 4100.0, 0.0))
-    }
 
     type Step = fn(&mut NavMesh, &World, &Bsp, &GenOptions, Tick) -> Result<(), GenError>;
 
@@ -523,19 +518,6 @@ mod tests {
             true if farthest_sq >= 1500.0 * 1500.0 => IDEAL_SNIPER_SPOT,
             true => GOOD_SNIPER_SPOT,
         }
-    }
-
-    /// `ground` with a pillar every 100, except on some straight lines.
-    fn forest(size: i32) -> MapBuilder {
-        let spots = (0..size).flat_map(|x| (0..size).map(move |y| (x, y)));
-        let trees = spots.filter(|(x, y)| x % 7 != 0 && y % 9 != 0 && (x + y) % 11 != 0);
-        trees.fold(ground(), |map, (x, y)| {
-            let middle = vec3(x as f32, y as f32, 0.0) * 100.0;
-            map.solid_box(
-                middle - vec3(30.0, 30.0, 0.0),
-                middle + vec3(30.0, 30.0, 200.0),
-            )
-        })
     }
 
     #[test]

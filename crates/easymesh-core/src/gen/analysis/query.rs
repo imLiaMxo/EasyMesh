@@ -49,11 +49,12 @@ fn shape(area: &NavArea) -> Area {
     }
 }
 
-/// Meshes made by hand.
+/// Meshes made by hand, and maps to go with them.
 #[cfg(test)]
 pub(super) mod test_support {
     use glam::vec3;
 
+    use crate::bsp::MapBuilder;
     use crate::gen::test_support::Random;
     use crate::nav::{Dir, NavArea, NavMesh};
 
@@ -102,5 +103,23 @@ pub(super) mod test_support {
             }
         }
         mesh
+    }
+
+    /// Ground under all meshes in the tests, with nothing on it.
+    pub fn ground() -> MapBuilder {
+        MapBuilder::new().solid_box(vec3(-100.0, -100.0, -16.0), vec3(4100.0, 4100.0, 0.0))
+    }
+
+    /// `ground` with a pillar every 100, except on some straight lines.
+    pub fn forest(size: i32) -> MapBuilder {
+        let spots = (0..size).flat_map(|x| (0..size).map(move |y| (x, y)));
+        let trees = spots.filter(|(x, y)| x % 7 != 0 && y % 9 != 0 && (x + y) % 11 != 0);
+        trees.fold(ground(), |map, (x, y)| {
+            let middle = vec3(x as f32, y as f32, 0.0) * 100.0;
+            map.solid_box(
+                middle - vec3(30.0, 30.0, 0.0),
+                middle + vec3(30.0, 30.0, 200.0),
+            )
+        })
     }
 }
