@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use easymesh_core::{LoadReport, NavArea, NavMesh, PropError, SkipReason, Stats};
+use easymesh_core::{LoadReport, NavArea, NavMesh, PropError, SearchPath, SkipReason, Stats};
 use serde::Serialize;
 
 /// An area from above, in map units.
@@ -58,18 +58,32 @@ pub struct Summary {
 
 impl Summary {
     /// Of a mesh that is about to be saved at `saved_to`: `seconds` and `backup` are
-    /// for the caller to fill in. `more_warnings` go before those in `report`.
+    /// for the caller to fill in. `more_warnings` go before those in `report`, and `content` is
+    /// what the props were loaded from.
     pub(crate) fn new(
         mesh: &NavMesh,
         stats: Stats,
         report: LoadReport,
         more_warnings: Vec<String>,
+        content: &SearchPath,
         saved_to: &Path,
     ) -> Summary {
         // The report has a warning if there are props left out or models damaged.
         let mut warnings = more_warnings;
         warnings.extend(report.warnings);
-        let mut warnings: Vec<_> = warnings.iter().map(|w| sentence(w)).collect();
+        let starts_with_source = |warning: &str| {
+            let after = |name| warning.strip_prefix(name)?.strip_prefix(' ');
+            content
+                .sources()
+                .any(|source| after(source.name()).is_some())
+        };
+        for warning in &mut warnings {
+            *warning = if starts_with_source(warning) {
+                full_stop(warning)
+            } else {
+                sentence(warning)
+            };
+        }
         let mut seen = HashSet::new();
         warnings.retain(|warning| seen.insert(warning.clone()));
 
@@ -160,18 +174,27 @@ fn in_words(reason: &SkipReason) -> String {
 }
 
 /// Makes a sentence of one of the library's messages, which have no capital at the
-/// start and no full stop. Those that start with the name of a file keep it.
+/// start and no full stop. For one that starts with a name use [`full_stop`]: a name
+/// can look like any other word.
 pub(crate) fn sentence(text: &str) -> String {
     let text = text.trim();
     let first_word = text.split_whitespace().next().unwrap_or_default();
-    let mut sentence = text.to_owned();
+    let mut sentence = full_stop(text);
     if first_word.bytes().all(|b| b.is_ascii_lowercase()) {
         sentence[..first_word.len().min(1)].make_ascii_uppercase();
     }
-    if !text.ends_with(['.', '!', '?']) {
-        sentence.push('.');
-    }
     sentence
+}
+
+/// Ends a message with a full stop if it has none.
+pub(crate) fn full_stop(text: &str) -> String {
+    let text = text.trim();
+    let end = if text.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{text}{end}")
 }
 
 #[cfg(test)]
@@ -192,6 +215,45 @@ mod tests {
         ] {
             assert_eq!(sentence(text), expected);
         }
+    }
+
+    #[test]
+    fn a_warning_that_starts_with_a_source_keeps_its_name() {
+        let fake = crate::fake::Fake::new();
+        let session = fake.open();
+        let report = LoadReport {
+            warnings: vec![
+                "garrysmod was not asked for more files".to_owned(),
+                "garrysmodders are not a source".to_owned(),
+            ],
+            ..LoadReport::default()
+        };
+        let stats = Stats {
+            nodes: 0,
+            areas: 0,
+            connections: 0,
+            ladders: 0,
+            removed_areas: 0,
+            hiding_spots: 0,
+            seed_class: String::new(),
+            seed_fallback: false,
+        };
+        let content = &session.content().path;
+        let mesh = NavMesh {
+            bsp_size: 0,
+            analyzed: false,
+            places: vec![],
+            areas: vec![],
+            ladders: vec![],
+        };
+        let summary = Summary::new(&mesh, stats, report, vec![], content, Path::new("a.nav"));
+        assert_eq!(
+            summary.warnings,
+            [
+                "garrysmod was not asked for more files.",
+                "Garrysmodders are not a source."
+            ]
+        );
     }
 
     #[test]

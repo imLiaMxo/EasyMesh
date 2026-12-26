@@ -5,20 +5,19 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use easymesh_core::content::ContentPath;
-use easymesh_core::maps::{content_for_map, read_map, MapEntry, MapOrigin};
+use easymesh_core::content::{ContentPath, Source};
+use easymesh_core::maps::{content_for_map, read_map, MapEntry, MapOrigin, MapReadError};
 use easymesh_core::save::save_replacing;
 use easymesh_core::steam::SourceKind;
 use easymesh_core::{
-    generate, map_search_path, write_nav, Bsp, Cancelled, GenControl, GenError, LoadControl,
-    LoadStep, Phase, SearchPath, World,
+    generate, write_nav, Bsp, Cancelled, GenControl, GenError, LoadControl, LoadStep, Phase, World,
 };
 use serde::{Serialize, Serializer};
 
-use crate::options::Options;
+use crate::options::{in_plain_words, Options};
 use crate::session::Session;
 use crate::settings::SaveTo;
-use crate::summary::{sentence, Summary};
+use crate::summary::{full_stop, sentence, Summary};
 
 /// The least time between two reports of one stage: 20 a second.
 const REPORT_INTERVAL: Duration = Duration::from_millis(50);
@@ -97,8 +96,12 @@ impl From<Cancelled> for JobError {
 ///
 /// `stamp` is the time as text, such as `2026-12-25_1430`, for the name of the
 /// backup if there is a file already. Once `cancel` is true the job ends with
-/// [`JobError::Cancelled`], unless it is saving by then. If it fails or is
-/// cancelled, nothing on the disk has changed.
+/// [`JobError::Cancelled`]. If it fails or is cancelled, nothing on the disk has
+/// changed. Writing the file is one step that is not interrupted: cancelling after
+/// it has begun is too late, and the job ends well.
+///
+/// A panic in here is not caught, so whoever runs this on a thread has to see to
+/// it that a job that panics counts as ended too.
 ///
 /// `progress` is called at the start and the end of what each stage has to
 /// report, and in between at most 20 times a second.
@@ -135,11 +138,16 @@ fn run(
     check_target(&path, entry)?;
 
     watch.enter(Stage::ReadingMap)?;
-    let bytes =
-        read_map(entry, Some(session.content())).map_err(|e| failed(sentence(&e.to_string())))?;
+    let bytes = read_map(entry, Some(session.content())).map_err(|error| {
+        // These start with the name of the map or file, which has to stay as it is.
+        failed(full_stop(&match error {
+            MapReadError::Content(why) => format!("{} could not be read: {why}", entry.name),
+            other => other.to_string(),
+        }))
+    })?;
     watch.check()?;
     let bsp = Bsp::parse(&bytes)
-        .map_err(|e| failed(sentence(&format!("{} could not be read: {e}", entry.name))))?;
+        .map_err(|e| failed(full_stop(&format!("{} could not be read: {e}", entry.name))))?;
     // Maps can be hundreds of megabytes.
     drop(bytes);
 
@@ -150,7 +158,10 @@ fn run(
         warnings.extend(session.content().warnings.iter().cloned());
     }
     // Before there is one from this job.
-    warnings.extend(other_nav(session, entry, &bsp, &path));
+    // The files packed into the map come first, but are left out if damaged.
+    let has_packed = content.sources().count() > session.content().path.sources().count();
+    let packed = content.sources().next().filter(|_| has_packed);
+    warnings.extend(other_nav(session, entry, packed, &path));
 
     watch.enter(Stage::LoadingProps)?;
     let (world, report) = World::from_bsp_with_content_ctl(&bsp, &content, &solid_options, watch)?;
@@ -161,7 +172,7 @@ fn run(
     let mut nav = Vec::new();
     write_nav(&out.mesh, &mut nav)
         .map_err(|e| failed(sentence(&format!("The mesh could not be written: {e}"))))?;
-    let mut summary = Summary::new(&out.mesh, out.stats, report, warnings, &path);
+    let mut summary = Summary::new(&out.mesh, out.stats, report, warnings, &content, &path);
     // The last chance: from here on the disk changes.
     watch.check()?;
     let saved = save_replacing(&path, &nav, stamp)
@@ -173,7 +184,7 @@ fn run(
 
 fn invalid_options(why: String) -> JobError {
     // The library calls them by their names in its code.
-    let why = why.replace('_', " ");
+    let why = in_plain_words(&why);
     JobError::Failed(sentence(&format!("An option cannot be used: {why}")))
 }
 
@@ -207,10 +218,15 @@ fn check_target(path: &Path, entry: &MapEntry) -> Result<(), JobError> {
 }
 
 /// Says so if the map comes with a nav mesh of its own, since then there are two.
-fn other_nav(session: &Session, entry: &MapEntry, bsp: &Bsp, saved_to: &Path) -> Option<String> {
-    let (packed, _) = map_search_path(bsp, &SearchPath::default());
+/// `packed` is what is packed into the map.
+fn other_nav(
+    session: &Session,
+    entry: &MapEntry,
+    packed: Option<&dyn Source>,
+    saved_to: &Path,
+) -> Option<String> {
     let name = ContentPath::new(&format!("maps/{}.nav", entry.name));
-    let is_packed = name.is_some_and(|name| packed.sources().any(|s| s.contains(&name)));
+    let is_packed = packed.zip(name).is_some_and(|(p, name)| p.contains(&name));
     let place = if is_packed {
         "packed into the map itself".to_owned()
     } else {
@@ -633,6 +649,25 @@ mod tests {
             assert!(message(&error).contains(expected), "{error}");
         }
         assert_eq!(fake.listing(), before);
+    }
+
+    #[test]
+    fn names_at_the_start_of_a_message_stay_as_they_are() {
+        let fake = Fake::new();
+        fake.game("maps/construct.bsp", b"nonsense");
+        let archive = fake.workshop(9, "t", &[("maps/gone.bsp", b"nonsense")]);
+        let session = fake.open();
+        fs::remove_file(archive).unwrap();
+        for (id, start) in [
+            (0, "construct could not be read: "),
+            (1, "gone could not be read: "),
+        ] {
+            let never = AtomicBool::new(false);
+            let (options, to) = (Options::default(), SaveTo::GameMaps);
+            let result = run_job(&session, id, &options, &to, STAMP, &never, &mut |_| {});
+            let error = result.unwrap_err();
+            assert!(message(&error).starts_with(start), "{error}");
+        }
     }
 
     /// The place where the mesh goes is taken by a folder, which is only noticed when

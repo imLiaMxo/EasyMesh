@@ -3,13 +3,15 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use easymesh_core::steam::is_gmod_root;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::options::Options;
+use crate::options::{in_plain_words, Options};
+use crate::session::is_game_folder;
 
 const FILE_NAME: &str = "settings.json";
 
@@ -18,6 +20,10 @@ const VERSION: u32 = 1;
 
 /// Far more than the settings take. A larger file is something else.
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
+/// Most notes about settings that are not known, so that a file full of them does
+/// not flood the window.
+const MAX_UNKNOWN: usize = 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,18 +111,52 @@ fn read_settings(bytes: &[u8], notes: &mut Vec<String>) -> Settings {
     field::<u32>(&found, "version", notes);
 
     let mut game_folder: Option<PathBuf> = field(&found, "gameFolder", notes).unwrap_or_default();
-    if let Some(folder) = game_folder.take_if(|folder| !is_gmod_root(folder)) {
+    if let Some(folder) = game_folder.take_if(|folder| !is_game_folder(folder)) {
         notes.push(format!(
             "Garry's Mod is not in {} any more, so that folder was ignored.",
             folder.display()
         ));
     }
     let options = field::<Map<_, _>>(&found, "options", notes).unwrap_or_default();
-    Settings {
+    let settings = Settings {
         game_folder,
         theme: field(&found, "theme", notes).unwrap_or_default(),
         options: read_options(&options, notes),
         save_to: field(&found, "saveTo", notes).unwrap_or_default(),
+    };
+    note_unknown(&found, &options, notes);
+    settings
+}
+
+/// Says which settings and options there are that this version does not have.
+fn note_unknown(found: &Map<String, Value>, options: &Map<String, Value>, notes: &mut Vec<String>) {
+    let known = fields_of(&Settings::default());
+    let known_options = fields_of(&Options::default());
+    let unknown = found
+        .keys()
+        .filter(|&name| name != "version" && !known.contains_key(name));
+    let unknown_options = options
+        .keys()
+        .filter(|&name| !known_options.contains_key(name));
+    let mut unknown = unknown
+        .map(|name| ("", name))
+        .chain(unknown_options.map(|name| ("options.", name)));
+    notes.extend(unknown.by_ref().take(MAX_UNKNOWN).map(|(prefix, name)| {
+        // It can be anything, of any length.
+        let name: String = name.chars().take(60).collect();
+        format!("The setting \"{prefix}{name}\" is not known to EasyMesh, so it was ignored.")
+    }));
+    match unknown.count() {
+        0 => {}
+        1 => notes.push("And 1 more setting was ignored.".to_owned()),
+        more => notes.push(format!("And {more} more settings were ignored.")),
+    }
+}
+
+fn fields_of(value: &impl Serialize) -> Map<String, Value> {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(fields)) => fields,
+        _ => unreachable!("settings and options are objects of plain values"),
     }
 }
 
@@ -134,12 +174,11 @@ fn unusable(name: &str) -> String {
     format!("The setting \"{name}\" could not be used, so it has its default.")
 }
 
-/// The defaults with each of the fields that `found` has right.
+/// The defaults with each of the fields that `found` has right. If those do not go
+/// together or are out of range, only the defaults.
 fn read_options(found: &Map<String, Value>, notes: &mut Vec<String>) -> Options {
     let mut options = Options::default();
-    let Ok(Value::Object(mut fields)) = serde_json::to_value(&options) else {
-        unreachable!("options are an object of plain values");
-    };
+    let mut fields = fields_of(&options);
     let names: Vec<String> = fields.keys().cloned().collect();
     for name in names {
         let Some(value) = found.get(&name) else {
@@ -155,6 +194,13 @@ fn read_options(found: &Map<String, Value>, notes: &mut Vec<String>) -> Options 
                 fields.extend(default.map(|default| (name, default)));
             }
         }
+    }
+    if let Err(why) = options.to_core() {
+        let why = in_plain_words(&why);
+        notes.push(format!(
+            "The options could not be used, so they have their defaults: {why}."
+        ));
+        return Options::default();
     }
     options
 }
@@ -175,18 +221,25 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> io::Result<()> {
     text.push(b'\n');
 
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{FILE_NAME}.tmp"));
+    // Another thread or another copy of the app may be saving too.
+    static SAVES: AtomicU32 = AtomicU32::new(0);
+    let number = SAVES.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{FILE_NAME}.{}-{number}.tmp", std::process::id()));
     let write = || {
         let mut file = File::create(&tmp)?;
         file.write_all(&text)?;
         file.sync_all()
     };
-    write()
-        .and_then(|()| fs::rename(&tmp, dir.join(FILE_NAME)))
-        .inspect_err(|_| {
-            // The first error is the one to report.
-            let _ = fs::remove_file(&tmp);
-        })
+    let replace = || {
+        // Windows can refuse to replace a file that is just being replaced.
+        static REPLACING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = REPLACING.lock().unwrap_or_else(PoisonError::into_inner);
+        fs::rename(&tmp, dir.join(FILE_NAME))
+    };
+    write().and_then(|()| replace()).inspect_err(|_| {
+        // The first error is the one to report.
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
@@ -293,7 +346,96 @@ mod tests {
             ..Settings::default()
         };
         expected.options.ladders = true;
-        assert_eq!((settings, notes), (expected, vec![]));
+        assert_eq!(settings, expected);
+        assert_eq!(
+            notes,
+            [
+                "The setting \"extra\" is not known to EasyMesh, so it was ignored.",
+                "The setting \"options.what\" is not known to EasyMesh, so it was ignored.",
+            ]
+        );
+        assert_eq!(load("{}"), (Settings::default(), vec![]));
+    }
+
+    #[test]
+    fn a_file_full_of_junk_gives_few_and_short_notes() {
+        let junk = |count: usize, name: &str| -> Map<String, Value> {
+            let names = (0..count).map(|n| format!("{name}{n:02}"));
+            names.map(|name| (name, json!(1))).collect()
+        };
+        let read = |top: usize, options: usize, name: &str| {
+            let mut file = junk(top, name);
+            file.insert("options".to_owned(), junk(options, name).into());
+            load(&Value::from(file).to_string())
+        };
+        assert_eq!(read(15, 5, "x").1.len(), 20);
+        let (settings, notes) = read(15, 7, "x");
+        assert_eq!((settings, notes.len()), (Settings::default(), 21));
+        assert_eq!(notes[20], "And 2 more settings were ignored.");
+        assert_eq!(read(15, 6, "x").1[20], "And 1 more setting was ignored.");
+        let long = "\u{e9}".repeat(10_000);
+        assert!(read(1, 0, &long).1[0].len() < 300);
+    }
+
+    #[test]
+    fn options_out_of_range_have_their_defaults_and_a_note() {
+        for (options, why) in [
+            (
+                r#"{"slopeLimit":5,"ladders":true}"#,
+                "slope limit must be above 0 and at most 1, not 5",
+            ),
+            (r#"{"sniperSpots":true}"#, "sniper spots need hiding spots"),
+        ] {
+            let (settings, notes) = load(&format!("{{\"theme\":\"dark\",\"options\":{options}}}"));
+            let expected = Settings {
+                theme: Theme::Dark,
+                ..Settings::default()
+            };
+            assert_eq!(settings, expected);
+            assert_eq!(
+                notes,
+                [format!(
+                    "The options could not be used, so they have their defaults: {why}."
+                )]
+            );
+        }
+    }
+
+    /// Picking it is allowed, so it has to be remembered.
+    #[test]
+    fn the_folder_inside_the_game_folder_is_kept() {
+        let fake = Fake::new();
+        let settings = Settings {
+            game_folder: Some(fake.root().join("garrysmod")),
+            ..Settings::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        save_settings(dir.path(), &settings).unwrap();
+        assert_eq!(load_settings(dir.path()), (settings, vec![]));
+    }
+
+    #[test]
+    fn saving_from_many_threads_at_once_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        let mut settings = Settings::default();
+                        settings.options.threads = thread;
+                        // So that the files differ in length.
+                        settings.save_to = SaveTo::Folder("x".repeat(1000 * thread as usize));
+                        save_settings(dir, &settings).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(names(dir.path()), [FILE_NAME]);
+        let (settings, notes) = load_settings(dir.path());
+        assert!(notes.is_empty(), "{notes:?}");
+        let expected = "x".repeat(1000 * settings.options.threads as usize);
+        assert_eq!(settings.save_to, SaveTo::Folder(expected));
     }
 
     #[test]

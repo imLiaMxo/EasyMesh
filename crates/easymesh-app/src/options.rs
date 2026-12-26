@@ -172,6 +172,12 @@ impl Options {
     }
 }
 
+/// What the library says is wrong with an option, without the names that options
+/// have in its code.
+pub(crate) fn in_plain_words(why: &str) -> String {
+    why.replace('_', " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
