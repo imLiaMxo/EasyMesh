@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "identifier": "io.github.imliamxo.easymesh",
   "build": {
-    "frontendDist": "./placeholder-dist"
+    "frontendDist": "../ui/dist",
+    "devUrl": "http://localhost:5173"
   },
   "app": {
     "windows": [
@@ -13,19 +14,26 @@
         "width": 900,
         "height": 640,
         "minWidth": 720,
-        "minHeight": 520
+        "minHeight": 520,
+        "center": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis"
-    ],
+    "targets": ["nsis"],
+    "publisher": "Liam Maundrill",
+    "copyright": "Copyright (c) 2026 Liam Maundrill",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Makes Garry's Mod nav meshes from Source engine maps",
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
       "icons/icon.png",
       "icons/icon.ico"
     ],
