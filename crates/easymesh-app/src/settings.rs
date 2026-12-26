@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::options::{in_plain_words, Options};
-use crate::session::is_game_folder;
 
 const FILE_NAME: &str = "settings.json";
 
@@ -110,16 +109,11 @@ fn read_settings(bytes: &[u8], notes: &mut Vec<String>) -> Settings {
     // Only for the note if it is no number at all.
     field::<u32>(&found, "version", notes);
 
-    let mut game_folder: Option<PathBuf> = field(&found, "gameFolder", notes).unwrap_or_default();
-    if let Some(folder) = game_folder.take_if(|folder| !is_game_folder(folder)) {
-        notes.push(format!(
-            "Garry's Mod is not in {} any more, so that folder was ignored.",
-            folder.display()
-        ));
-    }
     let options = field::<Map<_, _>>(&found, "options", notes).unwrap_or_default();
     let settings = Settings {
-        game_folder,
+        // Kept even if the game is not there now, as its drive may only be unplugged.
+        // Opening a session says so and looks for another.
+        game_folder: field(&found, "gameFolder", notes).unwrap_or_default(),
         theme: field(&found, "theme", notes).unwrap_or_default(),
         options: read_options(&options, notes),
         save_to: field(&found, "saveTo", notes).unwrap_or_default(),
@@ -507,22 +501,39 @@ mod tests {
         }
     }
 
+    /// Its drive may be unplugged for once.
     #[test]
-    fn a_game_folder_that_is_gone_is_dropped_with_a_note() {
+    fn a_game_folder_that_is_away_is_used_again_when_it_is_back() {
         let fake = Fake::new();
-        let settings = all_changed(&fake);
+        let folder = fake.make_game("drive/GarrysMod");
+        let settings = Settings {
+            game_folder: Some(folder.clone()),
+            ..Settings::default()
+        };
         let dir = tempfile::tempdir().unwrap();
         save_settings(dir.path(), &settings).unwrap();
-        fs::remove_dir_all(fake.root()).unwrap();
-        let (loaded, notes) = load_settings(dir.path());
-        let expected = Settings {
-            game_folder: None,
-            ..settings
+        // As the app does at its start, and when a setting is changed.
+        let start = || {
+            let (loaded, notes) = load_settings(dir.path());
+            assert_eq!((&loaded, notes), (&settings, vec![]));
+            let view = fake.open_with(&loaded).view();
+            save_settings(dir.path(), &loaded).unwrap();
+            (view.game_folder.unwrap(), view.warnings)
         };
-        assert_eq!(loaded, expected);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        let folder = fake.root().display().to_string();
-        assert!(notes[0].contains(&folder), "{notes:?}");
+        let drive = fake.path("drive");
+        let unplugged = fake.path("unplugged");
+        fs::rename(&drive, &unplugged).unwrap();
+        let (used, warnings) = start();
+        assert_eq!(used, fake.root().display().to_string());
+        let folder = folder.display().to_string();
+        assert_eq!(
+            warnings,
+            [format!(
+                "{folder} is not a Garry's Mod folder, so it was ignored."
+            )]
+        );
+        fs::rename(&unplugged, &drive).unwrap();
+        assert_eq!(start(), (folder, vec![]));
     }
 
     #[test]
