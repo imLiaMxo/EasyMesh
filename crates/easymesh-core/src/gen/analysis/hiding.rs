@@ -5,7 +5,6 @@ use glam::{vec3, Vec3};
 use super::parallel::{with_workers, Stop};
 use super::query::Shapes;
 use super::Tick;
-use crate::bsp::Bsp;
 use crate::collision::{
     TraceFilter, World, CONTENTS_MOVEABLE, CONTENTS_PLAYERCLIP, CONTENTS_SOLID,
     MASK_NPCSOLID_BRUSHONLY,
@@ -62,7 +61,6 @@ const AROUND: [(f32, f32); 16] = [
 pub(super) fn compute_hiding_spots(
     mesh: &mut NavMesh,
     world: &World,
-    _bsp: &Bsp,
     opts: &GenOptions,
     tick: Tick,
 ) -> Result<(), GenError> {
@@ -189,7 +187,6 @@ fn is_in_cover(world: &World, spot: Vec3, opts: &GenOptions) -> bool {
 pub(super) fn compute_sniper_spots(
     mesh: &mut NavMesh,
     world: &World,
-    _bsp: &Bsp,
     opts: &GenOptions,
     tick: Tick,
 ) -> Result<(), GenError> {
@@ -306,12 +303,12 @@ mod tests {
     use crate::collision::{CONTENTS_GRATE, CONTENTS_WINDOW};
     use crate::gen::test_support::load;
 
-    type Step = fn(&mut NavMesh, &World, &Bsp, &GenOptions, Tick) -> Result<(), GenError>;
+    type Step = fn(&mut NavMesh, &World, &GenOptions, Tick) -> Result<(), GenError>;
 
     fn run(step: Step, mesh: &mut NavMesh, map: MapBuilder) {
-        let (bsp, world) = load(map);
+        let (_, world) = load(map);
         let opts = GenOptions::default();
-        step(mesh, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
+        step(mesh, &world, &opts, &mut |_| Ok(())).unwrap();
     }
 
     /// The spots of an area, from above.
@@ -566,7 +563,7 @@ mod tests {
             .fold(lid, |map, [west, north, east, south]| {
                 map.solid_box(vec3(west, north, 0.0), vec3(east, south, 45.0))
             });
-        let (bsp, world) = load(map);
+        let (_, world) = load(map);
         for threads in [1, 0] {
             let opts = GenOptions {
                 threads,
@@ -583,7 +580,7 @@ mod tests {
                 cancelled = Some(Instant::now());
                 Err(GenError::Cancelled)
             };
-            let result = compute_sniper_spots(&mut m, &world, &bsp, &opts, &mut tick);
+            let result = compute_sniper_spots(&mut m, &world, &opts, &mut tick);
             assert!(matches!(result, Err(GenError::Cancelled)));
             // Room for a slow, busy machine.
             let late = cancelled.unwrap().elapsed();
@@ -610,14 +607,14 @@ mod tests {
     fn time_of_large_meshes() {
         for (columns, rows) in [(60, 50), (160, 125)] {
             let mut m = grid(columns, rows, 25.0);
-            let (bsp, world) = load(forest(40));
+            let (_, world) = load(forest(40));
             let opts = GenOptions::default();
             for (name, step) in [
                 ("hiding", compute_hiding_spots as Step),
                 ("sniper", compute_sniper_spots),
             ] {
                 let start = Instant::now();
-                step(&mut m, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
+                step(&mut m, &world, &opts, &mut |_| Ok(())).unwrap();
                 println!("{} areas, {name}: {:?}", m.areas.len(), start.elapsed());
             }
             let spots: usize = m.areas.iter().map(|a| a.hiding_spots.len()).sum();

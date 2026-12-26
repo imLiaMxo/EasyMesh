@@ -1,7 +1,7 @@
 //! Replaces a file without losing the one that was there.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// What [`save_replacing`] did besides writing the file.
@@ -34,18 +34,28 @@ pub struct Saved {
 /// there already is overwritten or removed, whatever its name. The errors say
 /// which path they are about.
 pub fn save_replacing(path: &Path, bytes: &[u8], stamp: &str) -> io::Result<Saved> {
+    save_replacing_with(path, &|out| out.write_all(bytes), stamp)
+}
+
+/// [`save_replacing`] for contents that need not be in memory all at once, as a
+/// mesh with visibility can be large. If `write` fails, so does this, before
+/// anything has happened to `path`.
+pub fn save_replacing_with(path: &Path, write: Contents, stamp: &str) -> io::Result<Saved> {
     let steps = Steps {
         write: &write_synced,
         link: &|from, to| fs::hard_link(from, to),
         rename: &|from, to| fs::rename(from, to),
     };
-    save_with(path, bytes, stamp, &steps)
+    save_with(path, write, stamp, &steps)
 }
+
+/// Writes what is to be saved.
+pub type Contents<'a> = &'a dyn Fn(&mut dyn Write) -> io::Result<()>;
 
 /// The steps that tests make fail.
 struct Steps<'a> {
     /// Takes the file, as Windows can neither rename nor remove an open one.
-    write: &'a dyn Fn(File, &[u8]) -> io::Result<()>,
+    write: &'a dyn Fn(File, Contents) -> io::Result<()>,
     link: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
     rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
 }
@@ -58,7 +68,7 @@ enum Backup {
     Moved(PathBuf),
 }
 
-fn save_with(path: &Path, bytes: &[u8], stamp: &str, steps: &Steps) -> io::Result<Saved> {
+fn save_with(path: &Path, contents: Contents, stamp: &str, steps: &Steps) -> io::Result<Saved> {
     // A fallback for the backup would move a whole directory out of the way.
     if path.is_dir() {
         let what = format!("{} is a directory", path.display());
@@ -74,7 +84,7 @@ fn save_with(path: &Path, bytes: &[u8], stamp: &str, steps: &Steps) -> io::Resul
     let discard_tmp = || {
         let _ = fs::remove_file(&tmp);
     };
-    if let Err(error) = (steps.write)(file, bytes) {
+    if let Err(error) = (steps.write)(file, contents) {
         discard_tmp();
         return Err(cannot_write(error));
     }
@@ -174,9 +184,10 @@ fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-fn write_synced(mut file: File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.sync_all()
+fn write_synced(file: File, contents: Contents) -> io::Result<()> {
+    let mut out = BufWriter::new(file);
+    contents(&mut out)?;
+    out.into_inner()?.sync_all()
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -227,6 +238,8 @@ mod tests {
         files.iter().map(own).collect()
     }
 
+    const NEW: Contents = &|out| out.write_all(b"new");
+
     const REAL: Steps = Steps {
         write: &write_synced,
         link: &|from, to| fs::hard_link(from, to),
@@ -261,7 +274,8 @@ mod tests {
             let (dir, path) = dir_with(&[("a.nav", "1")]);
             let third = "a.nav.2026-03-04_0506-3.bak";
             for (next, backup) in [("2", BACKUP), ("3", BACKUP_2), ("4", third)] {
-                let saved = save_with(&path, next.as_bytes(), STAMP, &steps).unwrap();
+                let saved =
+                    save_with(&path, &|out| out.write_all(next.as_bytes()), STAMP, &steps).unwrap();
                 assert_eq!(saved.backup, Some(dir.path().join(backup)));
             }
             let expected = [("a.nav", "4"), (BACKUP_2, "2"), (third, "3"), (BACKUP, "1")];
@@ -285,7 +299,7 @@ mod tests {
             link: &link,
             ..REAL
         };
-        let saved = save_with(&path, b"new", STAMP, &steps).unwrap();
+        let saved = save_with(&path, NEW, STAMP, &steps).unwrap();
         assert_eq!(saved.backup, Some(dir.path().join(BACKUP_2)));
         let expected = [("a.nav", "new"), (BACKUP_2, "old"), (BACKUP, "theirs")];
         assert_eq!(contents(&dir), owned(&expected));
@@ -299,7 +313,7 @@ mod tests {
             rename: &no_publishing,
             ..REAL
         };
-        save_with(&path, b"new", STAMP, &steps).unwrap_err();
+        save_with(&path, NEW, STAMP, &steps).unwrap_err();
         assert_eq!(contents(&dir), owned(&[("a.nav", "old"), theirs]));
 
         save_replacing(&path, b"new", STAMP).unwrap();
@@ -337,14 +351,14 @@ mod tests {
             rename: &rename,
             ..REAL
         };
-        save_with(&path, b"new", STAMP, &steps).unwrap();
+        save_with(&path, NEW, STAMP, &steps).unwrap();
         assert_eq!(contents(&dir), owned(&[("a.nav", "new"), (BACKUP, "old")]));
     }
 
     #[test]
     fn a_failed_write_changes_nothing() {
-        let write = |file: File, _: &[u8]| {
-            write_synced(file, b"ne")?;
+        let write = |file: File, _: Contents| {
+            write_synced(file, &|out| out.write_all(b"ne"))?;
             Err(io::Error::other("no room"))
         };
         for before in [&[("a.nav", "old")][..], &[]] {
@@ -353,7 +367,7 @@ mod tests {
                 write: &write,
                 ..REAL
             };
-            let error = save_with(&path, b"new", STAMP, &steps).unwrap_err();
+            let error = save_with(&path, NEW, STAMP, &steps).unwrap_err();
             let expected = format!("cannot write {}: no room", path.display());
             assert_eq!(error.to_string(), expected);
             assert_eq!(contents(&dir), owned(before));
@@ -368,7 +382,7 @@ mod tests {
             rename: &|_, _| Err(io::Error::other("no room")),
             ..REAL
         };
-        let error = save_with(&path, b"new", STAMP, &steps).unwrap_err();
+        let error = save_with(&path, NEW, STAMP, &steps).unwrap_err();
         let expected = format!("cannot back up {}: no room", path.display());
         assert_eq!(error.to_string(), expected);
         assert_eq!(contents(&dir), owned(&[("a.nav", "old")]));
@@ -383,7 +397,7 @@ mod tests {
                 rename: &no_publishing,
                 ..REAL
             };
-            let error = save_with(&path, b"new", STAMP, &steps).unwrap_err();
+            let error = save_with(&path, NEW, STAMP, &steps).unwrap_err();
             let expected = format!("cannot write {}: no room", path.display());
             assert_eq!(error.to_string(), expected);
             assert_eq!(contents(&dir), owned(&[("a.nav", "old")]));
@@ -405,7 +419,7 @@ mod tests {
             rename: &rename,
             ..REAL
         };
-        let error = save_with(&path, b"new", STAMP, &steps).unwrap_err();
+        let error = save_with(&path, NEW, STAMP, &steps).unwrap_err();
         assert!(error.to_string().contains(BACKUP), "{error}");
         assert_eq!(contents(&dir), owned(&[(BACKUP, "old")]));
     }

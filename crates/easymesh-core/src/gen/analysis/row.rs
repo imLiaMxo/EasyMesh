@@ -20,6 +20,19 @@ const ALL_FLAGS: u8 = 0b11;
 const LOW_BITS: u64 = 0x5555_5555_5555_5555;
 
 impl Row {
+    /// How many areas have flags.
+    pub fn len(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|&b| marks(b).count_ones() as usize)
+            .sum()
+    }
+
+    /// How much memory the flags take.
+    pub fn size(&self) -> usize {
+        self.blocks.len() * Self::BLOCK_SIZE
+    }
+
     /// One with these flags for the areas from 0 on.
     #[cfg(test)]
     pub fn from_flags(flags: impl IntoIterator<Item = u8>) -> Row {
@@ -29,6 +42,9 @@ impl Row {
         }
         row
     }
+
+    /// How many bytes one block takes.
+    pub const BLOCK_SIZE: usize = size_of::<u32>() + size_of::<u64>();
 
     /// Areas have to be added in ascending order.
     pub fn push(&mut self, area: u32, flags: u8) {

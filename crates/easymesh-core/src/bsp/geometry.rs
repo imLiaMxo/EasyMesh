@@ -100,18 +100,23 @@ impl LeafTree {
 
     /// Calls `reach` for the leaves on the way down. `sides` picks the sides of a
     /// plane to go on with, the one in front and the one behind. A plane that is
-    /// not there lets both through.
+    /// not there lets both through. `enter` is asked before each step whether to
+    /// take it; the first time that it says no, this ends and returns `false`.
     ///
     /// Only for a tree that was read from a map: reading the brushes of the world
     /// has made sure that no node is met twice.
     pub fn visit(
         &self,
         planes: &[BspPlane],
+        mut enter: impl FnMut() -> bool,
         sides: impl Fn(&BspPlane) -> [bool; 2],
         mut reach: impl FnMut(&Leaf),
-    ) {
+    ) -> bool {
         let mut pending = vec![self.head];
         while let Some(child) = pending.pop() {
+            if !enter() {
+                return false;
+            }
             let Ok(node) = usize::try_from(child) else {
                 if let Some(leaf) = self.leaves.get(!child as usize) {
                     reach(leaf);
@@ -129,6 +134,7 @@ impl LeafTree {
                 }
             }
         }
+        true
     }
 }
 

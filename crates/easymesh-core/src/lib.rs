@@ -16,7 +16,7 @@ pub mod steam;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testmaps;
 
-pub use bsp::{Bsp, BspError};
+pub use bsp::{Bsp, BspError, VisData};
 pub use collision::{SolidOptions, World};
 pub use content::{map_search_path, SearchPath};
 pub use gen::{

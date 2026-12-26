@@ -9,6 +9,7 @@
 //! on nothing but the pair, and the results are put together in the engine's
 //! order, so the number of threads does not show.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use glam::{vec3, Vec3};
@@ -17,10 +18,10 @@ use super::grid::Grid;
 use super::parallel::{with_workers, Stop, Workers};
 use super::row::{Entry, Row};
 use super::Tick;
-use crate::bsp::{Bsp, ClusterSet, Pvs};
+use crate::bsp::{Bsp, ClusterSet, Costs, Place, PlaceLimits, Pvs, VisData};
 use crate::collision::brush::{Brush, BrushSide};
 use crate::collision::{TraceFilter, World, CONTENTS_MONSTER, CONTENTS_MOVEABLE, CONTENTS_SOLID};
-use crate::gen::{GenError, GenOptions, GENERATION_STEP_SIZE};
+use crate::gen::{GenError, GenOptions, GENERATION_STEP_SIZE, MAX_VISIBILITY_MB};
 use crate::nav::{Dir, NavArea, NavMesh};
 
 /// Set in the flags of an area if some of it can be seen.
@@ -44,21 +45,54 @@ const NEAR: f32 = 1000.0;
 /// The longest list of differences that replaces a whole list.
 const MAX_DIFFERENCES: usize = 64;
 
+/// The most bytes that the lists of all areas may take, and also the flags that
+/// they are made from. In the file a list takes about two thirds of that. The size
+/// grows with the square of the number of areas that see each other, so without a
+/// limit a large open map would use up all memory. Meshes that anyone plays on
+/// stay far below.
+const MAX_LIST_BYTES: usize = 1_000_000 * MAX_VISIBILITY_MB;
+
 /// How many areas get a neighbour picked between two reports.
 const AREAS_PER_REPORT: usize = 64;
 
-/// Fills in `visible` and `inherit_visibility_from` of every area.
+/// How far the work may go. Tests use other limits.
+struct Limits {
+    places: PlaceLimits,
+    list_bytes: usize,
+}
+
+const LIMITS: Limits = Limits {
+    places: PlaceLimits::ALL,
+    list_bytes: MAX_LIST_BYTES,
+};
+
+/// Fills in `visible` and `inherit_visibility_from` of every area. Tells what use
+/// the map's own visibility data was.
 pub(super) fn compute_visibility(
     mesh: &mut NavMesh,
     world: &World,
     bsp: &Bsp,
     opts: &GenOptions,
     tick: Tick,
-) -> Result<(), GenError> {
-    let scene = Scene::new(mesh, world, bsp.pvs(), opts);
+) -> Result<VisData, GenError> {
+    compute_within(&LIMITS, mesh, world, bsp, opts, tick)
+}
+
+fn compute_within(
+    limits: &Limits,
+    mesh: &mut NavMesh,
+    world: &World,
+    bsp: &Bsp,
+    opts: &GenOptions,
+    tick: Tick,
+) -> Result<VisData, GenError> {
+    tick(0)?;
+    let pvs = bsp.pvs();
     let neighbours = neighbours(&mesh.areas);
-    let lists = with_workers(opts.threads, |workers| {
-        scene.lists(&neighbours, &workers, &mut *tick)
+    let (lists, vis_data) = with_workers(opts.threads, |workers| {
+        let scene = Scene::new(mesh, world, &pvs, opts, limits, &workers, &mut *tick)?;
+        let lists = scene.lists(&neighbours, &workers, &mut *tick)?;
+        Ok::<_, GenError>((lists, scene.vis_data()))
     })?;
 
     let ids: Vec<u32> = mesh.areas.iter().map(|area| area.id).collect();
@@ -69,7 +103,8 @@ pub(super) fn compute_visibility(
             *seen = ids[*seen as usize];
         }
     }
-    tick(ids.len())
+    tick(ids.len())?;
+    Ok(vis_data)
 }
 
 /// Where in the mesh the areas are that each area leads to, in the order they
@@ -297,35 +332,90 @@ struct Pair {
     own_flags: u8,
 }
 
+/// What the map's own data says about what can be seen from an area.
+enum InView {
+    Everything,
+    Clusters(ClusterSet),
+}
+
 struct Scene<'a> {
     world: &'a World,
-    pvs: Pvs<'a>,
+    pvs: &'a Pvs<'a>,
     floors: Vec<Floor>,
     grid: Grid,
-    /// The clusters of the map that each area is in, at eye height.
-    clusters: Vec<Vec<u16>>,
+    /// Where each area is in the map, at eye height. `None` if it would have taken
+    /// too long to find that out.
+    places: Option<Vec<Place>>,
     /// From the ground up to the eyes.
     eye: Vec3,
     max_distance: f32,
+    max_list_bytes: usize,
 }
 
 impl<'a> Scene<'a> {
-    fn new(mesh: &NavMesh, world: &'a World, pvs: Pvs<'a>, opts: &GenOptions) -> Scene<'a> {
+    fn new(
+        mesh: &NavMesh,
+        world: &'a World,
+        pvs: &'a Pvs<'a>,
+        opts: &GenOptions,
+        limits: &Limits,
+        workers: &Workers,
+        tick: Tick,
+    ) -> Result<Scene<'a>, GenError> {
         let floors: Vec<Floor> = mesh.areas.iter().map(Floor::new).collect();
         let boxes: Vec<_> = floors.iter().map(|floor| (floor.nw, floor.se)).collect();
         let eye = vec3(0.0, 0.0, 0.75 * opts.hull.height);
-        let clusters_of = |floor: &Floor| {
-            let (mins, maxs) = floor.bounds(eye);
-            pvs.clusters_in(mins, maxs)
+        let costs = Costs::new(limits.places);
+        let place_of = |i: usize, stop: Stop| {
+            let samples = Samples::anywhere(&floors[i], eye);
+            let eyes = samples.all().each().map(|at| samples.at(at));
+            pvs.place_of(floors[i].bounds(eye), eyes, &costs, stop)
         };
-        Scene {
+        // None of the areas is done after this.
+        let places = workers.map(floors.len(), &mut |_| tick(0), &place_of)?;
+        Ok(Scene {
             world,
             pvs,
             grid: Grid::new(&boxes),
-            clusters: floors.iter().map(clusters_of).collect(),
+            places: (!costs.are_over()).then_some(places),
             floors,
             eye,
             max_distance: opts.max_view_distance,
+            max_list_bytes: limits.list_bytes,
+        })
+    }
+
+    fn vis_data(&self) -> VisData {
+        match self.places {
+            Some(_) => self.pvs.state(),
+            None => VisData::TooCostly,
+        }
+    }
+
+    /// `None` if it was stopped.
+    fn in_view_of(&self, area: usize, stop: Stop) -> Option<InView> {
+        let Some(places) = &self.places else {
+            // Nothing is looked for from a place that has no eyes.
+            let has_eyes = !Samples::anywhere(&self.floors[area], self.eye)
+                .all()
+                .is_empty();
+            return Some(match has_eyes {
+                true => InView::Everything,
+                false => InView::Clusters(ClusterSet::default()),
+            });
+        };
+        let seen = self.pvs.seen_from(&places[area].eyes_in, stop)?;
+        Some(InView::Clusters(seen))
+    }
+
+    fn is_in(&self, view: &InView, area: usize) -> bool {
+        match (view, &self.places) {
+            (InView::Clusters(seen), Some(places)) => {
+                let mut touched = places[area].touched.iter();
+                touched.any(|&cluster| seen.contains(cluster))
+            }
+            (InView::Clusters(_), None) => false,
+            (InView::Everything, _) => true,
         }
     }
 
@@ -339,23 +429,42 @@ impl<'a> Scene<'a> {
     ) -> Result<Vec<List>, GenError> {
         let count = self.floors.len();
         let mut rows = vec![Row::default(); count];
+        let row_bytes = Cell::new(0);
         // An area gets those before it first, in order, and then itself and those
         // after it.
         let add = |i: usize, pairs: Vec<Pair>| {
+            let mut push = |to: usize, area: u32, flags: u8| {
+                let before = rows[to].size();
+                rows[to].push(area, flags);
+                row_bytes.set(row_bytes.get() + rows[to].size() - before);
+            };
             for pair in pairs {
-                rows[i].push(pair.other, pair.other_flags);
+                push(i, pair.other, pair.other_flags);
                 if pair.other as usize != i {
-                    rows[pair.other as usize].push(i as u32, pair.own_flags);
+                    push(pair.other as usize, i as u32, pair.own_flags);
                 }
             }
         };
-        workers.for_each(count, tick, &|i, stop| self.pairs_of(i, stop), add)?;
+        let mut report = |done| {
+            self.check_size(row_bytes.get())?;
+            tick(done)
+        };
+        workers.for_each(count, &mut report, &|i, stop| self.pairs_of(i, stop), add)?;
 
         // All areas count as done from here on.
-        let anchors = choose_anchors(&rows, neighbours, &mut || tick(count))?;
+        let (anchors, entries) = choose_anchors(&rows, neighbours, &mut || tick(count))?;
+        self.check_size(entries * size_of::<Entry>())?;
         workers.map(count, &mut |_| tick(count), &|i, stop| {
             (!stop()).then(|| self.list_of(i, &rows, anchors[i]))
         })
+    }
+
+    /// Fails if this is more memory than visibility may take.
+    fn check_size(&self, bytes: usize) -> Result<(), GenError> {
+        if bytes > self.max_list_bytes {
+            return Err(GenError::TooMuchVisibility);
+        }
+        Ok(())
     }
 
     /// The areas in range of `area` that come after it, and `area` itself, in the
@@ -380,12 +489,7 @@ impl<'a> Scene<'a> {
     /// The pairs that the engine works out when it is the turn of `area`, by
     /// position. `None` if it was stopped.
     fn pairs_of(&self, area: usize, stop: Stop) -> Option<Vec<Pair>> {
-        let floor = &self.floors[area];
-        let seen = {
-            let samples = Samples::anywhere(floor, self.eye);
-            let eyes = samples.all().each().map(|at| samples.at(at));
-            self.pvs.seen_from(eyes)
-        };
+        let view = self.in_view_of(area, stop)?;
         let mut pairs = Vec::new();
         for other in self.unpaired(area) {
             if stop() {
@@ -394,7 +498,7 @@ impl<'a> Scene<'a> {
             let (other_flags, own_flags) = if other as usize == area {
                 (COMPLETELY, 0)
             } else {
-                self.flags_of(area, other as usize, &seen)
+                self.flags_of(area, other as usize, &view)
             };
             if other_flags != 0 {
                 pairs.push(Pair {
@@ -410,10 +514,9 @@ impl<'a> Scene<'a> {
     }
 
     /// The flags of `other` in the list of `area`, and the other way round.
-    /// Either both are 0 or neither is. `seen` is what may be seen from `area`.
-    fn flags_of(&self, area: usize, other: usize, seen: &ClusterSet) -> (u8, u8) {
-        let mut clusters = self.clusters[other].iter();
-        if !clusters.any(|&cluster| seen.contains(cluster)) {
+    /// Either both are 0 or neither is. `view` is what may be seen from `area`.
+    fn flags_of(&self, area: usize, other: usize, view: &InView) -> (u8, u8) {
+        if !self.is_in(view, other) {
             return (0, 0);
         }
         let (from, to) = (&self.floors[area], &self.floors[other]);
@@ -613,18 +716,22 @@ impl<'a> Scene<'a> {
 ///
 /// Goes through the areas in order. One that has been picked keeps a complete
 /// list, so there are no chains.
+///
+/// Also gives the number of entries that all lists come to.
 fn choose_anchors(
     rows: &[Row],
     neighbours: &[Vec<usize>],
     report: &mut dyn FnMut() -> Result<(), GenError>,
-) -> Result<Vec<Option<usize>>, GenError> {
+) -> Result<(Vec<Option<usize>>, usize), GenError> {
     let mut anchors: Vec<Option<usize>> = vec![None; rows.len()];
     let mut is_picked = vec![false; rows.len()];
+    let mut entries = 0;
     for (area, neighbours) in neighbours.iter().enumerate() {
         if area % AREAS_PER_REPORT == 0 {
             report()?;
         }
         if is_picked[area] {
+            entries += rows[area].len();
             continue;
         }
         let mut best = None;
@@ -640,12 +747,16 @@ fn choose_anchors(
                 limit = count;
             }
         }
-        if let Some(anchor) = best {
-            anchors[area] = Some(anchor);
-            is_picked[anchor] = true;
+        match best {
+            Some(anchor) => {
+                anchors[area] = Some(anchor);
+                is_picked[anchor] = true;
+                entries += limit;
+            }
+            None => entries += rows[area].len(),
         }
     }
-    Ok(anchors)
+    Ok((anchors, entries))
 }
 
 /// As the engine does it, but for the last bits: those depend on the processor
@@ -681,6 +792,19 @@ mod tests {
             areas: corners.iter().enumerate().map(area).collect(),
             ladders: Vec::new(),
         }
+    }
+
+    fn scene<'a>(
+        mesh: &NavMesh,
+        world: &'a World,
+        pvs: &'a Pvs<'a>,
+        opts: &GenOptions,
+    ) -> Scene<'a> {
+        let go_on = &mut |_| Ok(());
+        let scene = with_workers(1, |workers| {
+            Scene::new(mesh, world, pvs, opts, &LIMITS, &workers, go_on)
+        });
+        scene.unwrap()
     }
 
     fn run(mesh: &mut NavMesh, map: MapBuilder, opts: &GenOptions) {
@@ -822,7 +946,7 @@ mod tests {
     }
 
     fn anchors(rows: &[Row], neighbours: &[Vec<usize>]) -> Vec<Option<usize>> {
-        choose_anchors(rows, neighbours, &mut || Ok(())).unwrap()
+        choose_anchors(rows, neighbours, &mut || Ok(())).unwrap().0
     }
 
     #[test]
@@ -904,15 +1028,13 @@ mod tests {
                     found.pop();
                 }
             }
-            let samples = Samples::anywhere(&scene.floors[area], scene.eye);
-            let eyes = samples.all().each().map(|at| samples.at(at));
-            let seen = scene.pvs.seen_from(eyes);
+            let view = scene.in_view_of(area, &mut || false).unwrap();
             let mut stack = Vec::new();
             for &other in &found {
                 if other == area {
                     stack.push((other as u32, 2));
                 } else {
-                    let (others, own) = scene.flags_of(area, other, &seen);
+                    let (others, own) = scene.flags_of(area, other, &view);
                     if others != 0 {
                         stack.push((other as u32, others));
                     }
@@ -970,7 +1092,8 @@ mod tests {
     #[test]
     fn lists_are_those_of_the_plain_procedure() {
         let (bsp, world, mesh, opts) = pillars();
-        let scene = Scene::new(&mesh, &world, bsp.pvs(), &opts);
+        let pvs = bsp.pvs();
+        let scene = scene(&mesh, &world, &pvs, &opts);
         let neighbours = neighbours(&mesh.areas);
         let (full, expected) = step_by_step(&scene, &neighbours);
         assert!(expected.iter().any(|l| l.anchor.is_some()));
@@ -1001,7 +1124,8 @@ mod tests {
     #[test]
     fn putting_the_lists_together_can_be_cancelled_anywhere() {
         let (bsp, world, mesh, opts) = pillars();
-        let scene = Scene::new(&mesh, &world, bsp.pvs(), &opts);
+        let pvs = bsp.pvs();
+        let scene = scene(&mesh, &world, &pvs, &opts);
         let neighbours = neighbours(&mesh.areas);
         let count = mesh.areas.len();
         // Fails at this many reports that all areas are done.
@@ -1072,12 +1196,12 @@ mod tests {
     #[test]
     fn shortcuts_do_not_change_what_is_seen() {
         let (bsp, world, mesh, mut opts) = pillars();
-        let results = compare_looks(&Scene::new(&mesh, &world, bsp.pvs(), &opts), 7);
+        let results = compare_looks(&scene(&mesh, &world, &bsp.pvs(), &opts), 7);
         assert!(results[0] > 100 && results[3] > 100, "{results:?}");
         // Larger areas, with many samples each.
         opts.area_max_size = 16;
         let mesh = generate(&bsp, &world, &opts, &mut NoControl).unwrap().mesh;
-        let results = compare_looks(&Scene::new(&mesh, &world, bsp.pvs(), &opts), 1);
+        let results = compare_looks(&scene(&mesh, &world, &bsp.pvs(), &opts), 1);
         assert!(results.iter().sum::<usize>() > 400, "{results:?}");
 
         // Slopes, displacements and long distances.
@@ -1089,7 +1213,7 @@ mod tests {
         let opts = GenOptions::default();
         let mesh = generate(&bsp, &world, &opts, &mut NoControl).unwrap().mesh;
         let step = if cfg!(debug_assertions) { 211 } else { 1 };
-        let results = compare_looks(&Scene::new(&mesh, &world, bsp.pvs(), &opts), step);
+        let results = compare_looks(&scene(&mesh, &world, &bsp.pvs(), &opts), step);
         assert!(results.iter().all(|&n| n > 0), "{results:?}");
     }
 
@@ -1108,5 +1232,77 @@ mod tests {
         // All of them behind it, but some inside; and on the same side.
         assert!(!hides(&brush, &eyes(-50., -25.), target));
         assert!(!hides(&brush, &eyes(20., -25.), target));
+    }
+
+    /// Without the map's data, everything may be in view but from an area without
+    /// samples.
+    #[test]
+    fn a_map_that_takes_too_long_to_search_is_treated_as_open() {
+        let (mins, maxs) = (vec3(-500.0, -500.0, 0.0), vec3(500.0, 500.0, 300.0));
+        let (bsp, world) = load(doorway().sealed(mins, maxs));
+        let narrow = |mesh: &mut NavMesh| mesh.areas[3].se.x = mesh.areas[3].nw.x + 20.0;
+        let run_within = |steps| {
+            let mut mesh = tiles(&ROOMS);
+            narrow(&mut mesh);
+            let places = PlaceLimits {
+                steps,
+                ..PlaceLimits::ALL
+            };
+            let limits = Limits { places, ..LIMITS };
+            let opts = GenOptions::default();
+            let tick = &mut |_| Ok(());
+            let vis_data = compute_within(&limits, &mut mesh, &world, &bsp, &opts, tick);
+            (mesh, vis_data.unwrap())
+        };
+        // The map has a tree, but no visibility data to go with it. Six planes lead
+        // to a leaf, with a box and 16 samples to look up for each of three areas.
+        let (expected, vis_data) = run_within(usize::MAX);
+        assert_eq!(vis_data, VisData::Missing);
+        let (found, vis_data) = run_within(3 * 17 * 7);
+        assert_eq!(vis_data, VisData::TooCostly);
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn finding_the_places_of_areas_can_be_cancelled() {
+        let (bsp, world, mut mesh, opts) = pillars();
+        for allowed in 0..3 {
+            let mut reports = 0;
+            let mut tick = |done| {
+                assert_eq!(done, 0);
+                reports += 1;
+                match reports > allowed {
+                    true => Err(GenError::Cancelled),
+                    false => Ok(()),
+                }
+            };
+            let result = compute_visibility(&mut mesh, &world, &bsp, &opts, &mut tick);
+            assert!(matches!(result, Err(GenError::Cancelled)));
+            assert_eq!(reports, allowed + 1);
+        }
+    }
+
+    #[test]
+    fn lists_that_would_take_too_much_memory_are_not_made() {
+        let (bsp, world, mesh, opts) = pillars();
+        let run_within = |list_bytes| {
+            let limits = Limits {
+                list_bytes,
+                ..LIMITS
+            };
+            let mut mesh = mesh.clone();
+            let tick = &mut |_| Ok(());
+            compute_within(&limits, &mut mesh, &world, &bsp, &opts, tick).map(|_| mesh)
+        };
+        let done = run_within(usize::MAX).unwrap();
+        let entries: usize = done.areas.iter().map(|a| a.visible.len()).sum();
+        let bytes = entries * 8;
+        assert_eq!(run_within(bytes).unwrap(), done);
+        for limit in [bytes - 1, 1000, 0] {
+            let result = run_within(limit);
+            assert!(matches!(result, Err(GenError::TooMuchVisibility)));
+        }
+        let error = GenError::TooMuchVisibility.to_string();
+        assert!(error.contains("more than 512 MB"), "{error}");
     }
 }

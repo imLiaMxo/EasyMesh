@@ -32,7 +32,7 @@ props: 0 static, 0 dynamic, 0 loose
 skipped: 229 props across 46 models (run "easymesh-cli props" for the list)
 ```
 
-This is a run without the game's content (`--no-game`), so all props are skipped. The `props` line counts the props that are collided with. The `skipped` line, `damaged: <N> models lost part of their collision` and `left out: <N> props (limits reached; see warnings)`, appear only when there is something to say. So do `hiding spots`, `visibility` and `removed: <N> tiny areas`. A second line says where the mesh was started from if that is not simply `info_player_start`: another kind of spawn, or all walkable ground with `--seed-all`.
+This is a run without the game's content (`--no-game`), so all props are skipped. The `props` line counts the props that are collided with. The `skipped` line, `damaged: <N> models lost part of their collision` and `left out: <N> props (limits reached; see warnings)`, appear only when there is something to say. So do `hiding spots`, `visibility` and `removed: <N> tiny areas`. If the map's own visibility data is missing or damaged, a line says so: visibility then takes longer and may list more areas. A second line says where the mesh was started from if that is not simply `info_player_start`: another kind of spawn, or all walkable ground with `--seed-all`.
 
 | Flag | Effect |
 |---|---|

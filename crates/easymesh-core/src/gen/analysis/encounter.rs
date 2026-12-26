@@ -8,7 +8,6 @@ use super::hiding::IN_COVER;
 use super::parallel::{with_workers, Stop};
 use super::query::Shapes;
 use super::Tick;
-use crate::bsp::Bsp;
 use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY};
 use crate::gen::{GenError, GenOptions};
 use crate::nav::{Dir, NavMesh, SpotEncounter, SpotOrder};
@@ -46,7 +45,6 @@ struct Spot {
 pub(super) fn compute_spot_encounters(
     mesh: &mut NavMesh,
     world: &World,
-    _bsp: &Bsp,
     opts: &GenOptions,
     tick: Tick,
 ) -> Result<(), GenError> {
@@ -326,9 +324,9 @@ mod tests {
     }
 
     fn run(mesh: &mut NavMesh, map: MapBuilder) {
-        let (bsp, world) = load(map);
+        let (_, world) = load(map);
         let opts = GenOptions::default();
-        compute_spot_encounters(mesh, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
+        compute_spot_encounters(mesh, &world, &opts, &mut |_| Ok(())).unwrap();
     }
 
     /// The spots on the way from one area to another through area 2.
@@ -458,9 +456,9 @@ mod tests {
     #[test]
     fn shortcuts_do_not_change_encounters() {
         let mut m = grid(18, 18, 100.0);
-        let (bsp, world) = load(forest(20));
+        let (_, world) = load(forest(20));
         let opts = GenOptions::default();
-        compute_hiding_spots(&mut m, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
+        compute_hiding_spots(&mut m, &world, &opts, &mut |_| Ok(())).unwrap();
         // Every spot counts, so that there is more to compare.
         let spots = m.areas.iter_mut().flat_map(|a| &mut a.hiding_spots);
         spots.for_each(|spot| spot.flags = IN_COVER);
@@ -528,11 +526,11 @@ mod tests {
     fn time_of_encounters_in_large_meshes() {
         for (columns, rows) in [(60, 50), (160, 125)] {
             let mut m = grid(columns, rows, 25.0);
-            let (bsp, world) = load(forest(40));
+            let (_, world) = load(forest(40));
             let opts = GenOptions::default();
-            compute_hiding_spots(&mut m, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
+            compute_hiding_spots(&mut m, &world, &opts, &mut |_| Ok(())).unwrap();
             let start = Instant::now();
-            compute_spot_encounters(&mut m, &world, &bsp, &opts, &mut |_| Ok(())).unwrap();
+            compute_spot_encounters(&mut m, &world, &opts, &mut |_| Ok(())).unwrap();
             let time = start.elapsed();
             let ways = m.areas.iter().flat_map(|a| &a.encounters);
             let met: usize = ways.clone().map(|e| e.spots.len()).sum();

@@ -1114,6 +1114,7 @@ fn analysis_is_summarised_and_reported() {
         [
             "hiding spots: 4",
             "visibility: computed for 4 areas",
+            "the map has no usable visibility data, so visibility took longer and may list more areas",
             NO_PROPS
         ]
     );

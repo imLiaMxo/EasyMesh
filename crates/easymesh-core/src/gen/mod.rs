@@ -17,7 +17,7 @@ mod seed_all;
 
 use glam::{vec3, Vec3};
 
-use crate::bsp::{Bsp, Entity};
+use crate::bsp::{Bsp, Entity, VisData};
 use crate::collision::World;
 use crate::nav::{NavError, NavLadder, NavMesh};
 
@@ -128,6 +128,12 @@ pub enum GenError {
     /// Going on could use up all memory. No playable map comes close.
     #[error("the map produces more than {MAX_NODES} sample points")]
     TooLarge,
+    /// The lists of what can be seen from where would use up all memory.
+    #[error(
+        "the visibility data of this map would take more than {MAX_VISIBILITY_MB} MB: use a \
+         smaller view distance, or leave visibility out"
+    )]
+    TooMuchVisibility,
     #[error("cancelled")]
     Cancelled,
     /// The mesh would not be safe to load, which is a mistake in EasyMesh.
@@ -155,6 +161,9 @@ pub struct Stats {
     /// How many areas [`GenOptions::clean_tiny_areas`] removed.
     pub removed_areas: usize,
     pub hiding_spots: usize,
+    /// What use the map's own data was for visibility. `None` if visibility was
+    /// not computed.
+    pub vis_data: Option<VisData>,
     /// The class of the spawn that exploring started from. Empty if it could only
     /// start from other ground, by [`GenOptions::seed_all_walkable`].
     pub seed_class: String,
@@ -170,6 +179,9 @@ pub struct GenOutput {
 
 /// The most nodes that are sampled.
 const MAX_NODES: usize = 20_000_000;
+
+/// The most memory that lists of visible areas take, in millions of bytes.
+const MAX_VISIBILITY_MB: usize = 512;
 
 /// How many sampling steps are taken between reports.
 const STEPS_PER_REPORT: u32 = 1024;
@@ -343,9 +355,11 @@ fn generate_within(
     } else {
         0
     };
-    if opts.analysis.any() {
-        analyze(&mut mesh, world, bsp, opts, ctl)?;
-    }
+    let vis_data = if opts.analysis.any() {
+        analyze(&mut mesh, world, bsp, opts, ctl)?
+    } else {
+        None
+    };
     checkpoint(ctl, Phase::Finishing, 0, None)?;
     mesh.validate()?;
     let links = mesh.areas.iter().flat_map(|area| &area.connections);
@@ -356,6 +370,7 @@ fn generate_within(
         ladders: mesh.ladders.len(),
         removed_areas,
         hiding_spots: mesh.areas.iter().map(|area| area.hiding_spots.len()).sum(),
+        vis_data,
         seed_class: choice.class,
         seed_fallback: choice.fallback,
     };

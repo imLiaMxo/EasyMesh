@@ -13,11 +13,11 @@ use easymesh_core::{
     generate, map_search_path,
     nav::{NAV_SUBVERSION, NAV_VERSION},
     read_nav,
-    save::save_replacing,
+    save::save_replacing_with,
     steam::{self, Detection, GmodInstall},
     write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions, LoadReport, ModelOutcome,
     ModelResult, NavArea, NavMesh, Phase, Progress, PropError, PropKind, SearchPath, SkipReason,
-    SolidOptions, Stats, World,
+    SolidOptions, Stats, VisData, World,
 };
 use time::OffsetDateTime;
 
@@ -264,11 +264,9 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     let (world, report) = load_world(&bsp, install.as_ref(), &solid);
     let out = generate(&bsp, &world, &opts, &mut Reporter::default()).map_err(name_flags)?;
 
-    // All of it is made before the disk is touched.
-    let mut nav = Vec::new();
-    write_nav(&out.mesh, &mut nav).context("cannot encode the mesh")?;
     let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    save_replacing(&path, &nav, &backup_stamp(now))?;
+    let nav = |mut file: &mut dyn Write| write_nav(&out.mesh, &mut file);
+    save_replacing_with(&path, &nav, &backup_stamp(now))?;
 
     let stats = out.stats;
     let mut summary = format!(
@@ -287,6 +285,10 @@ fn run_generate(args: &GenerateArgs) -> anyhow::Result<()> {
     let seeing = count_seeing(&out.mesh);
     if seeing > 0 {
         summary += &format!("visibility: computed for {seeing} areas\n");
+    }
+    if stats.vis_data.is_some_and(|data| data != VisData::Used) {
+        summary += "the map has no usable visibility data, so visibility took longer and may \
+                    list more areas\n";
     }
     if stats.removed_areas > 0 {
         summary += &format!("removed: {} tiny areas\n", stats.removed_areas);

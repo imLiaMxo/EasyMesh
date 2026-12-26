@@ -238,6 +238,7 @@ mod tests {
             ladders: 0,
             removed_areas: 0,
             hiding_spots: 0,
+            vis_data: None,
             seed_class: String::new(),
             seed_fallback: false,
         };

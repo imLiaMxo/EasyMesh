@@ -174,7 +174,7 @@ impl<'a> Lumps<'a> {
     /// Fails if they are longer than `max_size` bytes.
     pub fn lump(&self, lump: usize, max_size: usize) -> Result<Cow<'a, [u8]>, BspError> {
         let data = *self.data.get(lump).ok_or(BspError::BadIndex { lump })?;
-        contents(data, data.starts_with(LZMA_ID), lump, max_size)
+        unpack(data, lump, max_size)
     }
 
     /// The directory entry of the part `id` of the game lump. `None` if there is
@@ -269,6 +269,16 @@ fn slice_of(bytes: &[u8], entry: usize) -> Option<&[u8]> {
         return Some(&[]);
     }
     bytes.get(offset..offset.checked_add(length)?)
+}
+
+/// What is `stored` for a whole lump, decompressed if it needs to be. Fails if
+/// that is longer than `max_size` bytes.
+pub(crate) fn unpack(
+    stored: &[u8],
+    lump: usize,
+    max_size: usize,
+) -> Result<Cow<'_, [u8]>, BspError> {
+    contents(stored, stored.starts_with(LZMA_ID), lump, max_size)
 }
 
 /// What is `stored` for lump `lump` or a part of it, decompressed if it is

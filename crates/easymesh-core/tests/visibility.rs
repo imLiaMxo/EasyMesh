@@ -10,7 +10,7 @@ use common::*;
 use easymesh_core::bsp::MapBuilder;
 use easymesh_core::{
     generate, write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions, GenOutput,
-    NavMesh, NoControl, Phase, Progress, SolidOptions, World,
+    NavMesh, NoControl, Phase, Progress, SolidOptions, VisData, World,
 };
 use glam::vec3;
 
@@ -222,7 +222,9 @@ fn the_maps_visibility_data_is_respected() {
         ..with_visibility()
     };
     let bytes = split_in_clusters(open_floor(400.0));
-    let mesh = gen_bytes(&bytes, &opts, &mut NoControl).unwrap().mesh;
+    let out = gen_bytes(&bytes, &opts, &mut NoControl).unwrap();
+    assert_eq!(out.stats.vis_data, Some(VisData::Used));
+    let mesh = out.mesh;
     let all = expanded(&mesh);
     let side =
         |area: &easymesh_core::NavArea| i32::from(area.nw.x > 0.0) - i32::from(area.se.x < 0.0);
@@ -238,6 +240,24 @@ fn the_maps_visibility_data_is_respected() {
         }
     }
     assert!(apart > 100, "{apart}");
+}
+
+#[test]
+fn it_is_known_what_use_the_maps_visibility_data_was() {
+    let vis_data = |bytes: &[u8], opts: &GenOptions| {
+        let out = gen_bytes(bytes, opts, &mut NoControl).unwrap();
+        out.stats.vis_data
+    };
+    let mut bytes = split_in_clusters(open_floor(100.0));
+    assert_eq!(vis_data(&bytes, &with_visibility()), Some(VisData::Used));
+    assert_eq!(vis_data(&bytes, &GenOptions::default()), None);
+    // The visibility lump now has fewer clusters than the map.
+    let entry = 8 + 4 * 16;
+    let start = u32::from_le_bytes(bytes[entry..entry + 4].try_into().unwrap());
+    bytes[start as usize] = 1;
+    assert_eq!(vis_data(&bytes, &with_visibility()), Some(VisData::Damaged));
+    let plain = open_floor(100.0).build();
+    assert_eq!(vis_data(&plain, &with_visibility()), Some(VisData::Missing));
 }
 
 #[test]
@@ -328,9 +348,9 @@ fn counts(mesh: &NavMesh) -> (usize, usize, usize) {
 #[test]
 fn lockdown_with_visibility() {
     let Some(bytes) = real_map() else { return };
-    let mesh = gen_bytes(&bytes, &with_visibility(), &mut NoControl)
-        .unwrap()
-        .mesh;
+    let out = gen_bytes(&bytes, &with_visibility(), &mut NoControl).unwrap();
+    assert_eq!(out.stats.vis_data, Some(VisData::Used));
+    let mesh = out.mesh;
     assert_eq!(
         (mesh.areas.len(), counts(&mesh)),
         (379, (233, 12972, 20273))
@@ -348,7 +368,7 @@ fn timings() {
         ("small floor", open_floor(565.0).build(), 1),
         ("20 by 20 rooms", rooms(20).build(), 50),
         ("36 by 36 rooms", rooms(36).build(), 50),
-        ("floor", open_floor(1780.0).build(), 1),
+        ("floor", open_floor(1400.0).build(), 1),
         ("wide floor", open_floor(14000.0).build(), 8),
     ];
     if let Some(bytes) = real_map() {

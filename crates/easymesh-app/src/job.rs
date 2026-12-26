@@ -264,6 +264,11 @@ fn explain(error: GenError, everywhere: bool) -> JobError {
         GenError::TooLarge => {
             JobError::Failed("The map is too large to make a mesh for.".to_owned())
         }
+        GenError::TooMuchVisibility => JobError::Failed(
+            "The visibility data would be too large to keep in memory. Choose a smaller view \
+             distance, or turn visibility off."
+                .to_owned(),
+        ),
         GenError::Invalid(why) => JobError::Failed(sentence(&format!(
             "The mesh was not saved, because of a mistake in EasyMesh: {why}"
         ))),
