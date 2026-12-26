@@ -3,7 +3,7 @@
 
 export type Theme = 'system' | 'light' | 'dark';
 
-export type Preset = 'meshOnly' | 'hidingSpots' | 'full' | 'custom';
+export type Preset = 'gmod' | 'meshOnly' | 'full' | 'custom';
 
 export type SaveTo = 'gameMaps' | 'besideMap' | { folder: string };
 
@@ -37,7 +37,6 @@ export interface Options {
   hidingSpots: boolean;
   sniperSpots: boolean;
   encounterSpots: boolean;
-  occupyTimes: boolean;
   visibility: boolean;
 
   cleanTinyAreas: boolean;
@@ -124,6 +123,8 @@ export interface Summary {
   ladders: number;
   nodes: number;
   hidingSpots: number;
+  /** Whether it was computed which areas can see each other. */
+  visibility: boolean;
   /** Tiny areas that `cleanTinyAreas` took out. Not part of `areas`. */
   removedAreas: number;
   seconds: number;

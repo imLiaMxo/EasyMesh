@@ -158,7 +158,7 @@ export class MockBackend implements Backend {
     const hurry = this.hurry;
     this.hurry = false;
     const started = performance.now();
-    const analysis = options.hidingSpots || options.occupyTimes || options.visibility;
+    const analysis = options.hidingSpots || options.visibility;
     if (hurry && this.state === 'running') {
       this.send('progress', HELD);
       while (!this.cancelled) await wait(TICK);
@@ -204,6 +204,7 @@ function summarise(savedTo: string, options: Options, preview: AreaRect[], secon
     ladders: options.ladders ? 14 : 0,
     nodes: 58_214,
     hidingSpots: options.hidingSpots ? 1_286 : 0,
+    visibility: options.visibility,
     removedAreas: options.cleanTinyAreas ? 37 : 0,
     seconds,
     savedTo,

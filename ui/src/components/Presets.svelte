@@ -5,14 +5,14 @@
   let { app }: { app: App } = $props();
 
   const PRESETS: { value: Exclude<Preset, 'custom'>; name: string }[] = [
+    { value: 'gmod', name: 'Same as GMod' },
     { value: 'meshOnly', name: 'Mesh only' },
-    { value: 'hidingSpots', name: 'Mesh + hiding spots' },
     { value: 'full', name: 'Full' },
   ];
   const MEANING: Record<Preset, string> = {
-    meshOnly: 'Areas and the connections between them, without analysis. The quickest.',
-    hidingSpots: 'Also finds places to hide and to snipe from.',
-    full: 'Everything nav_generate does in the game, visibility included. The slowest.',
+    gmod: "What GMod's nav_generate writes: the mesh, hiding spots and visibility.",
+    meshOnly: 'Areas and connections only. The quickest. GMod will say the mesh needs nav_analyze.',
+    full: 'Adds sniper spots and encounter spots, as GMod does with nav_quicksave 0. The slowest.',
     custom: 'Some values under Advanced belong to no preset. Choosing a preset replaces them.',
   };
 </script>
@@ -30,7 +30,7 @@
       <label><input type="radio" name="preset" checked />Custom</label>
     {/if}
   </div>
-  <p class="small muted">{MEANING[app.preset]}</p>
+  <p class="small muted meaning">{MEANING[app.preset]}</p>
 </div>
 
 <style>
@@ -46,5 +46,9 @@
     align-items: center;
     gap: 7px;
     height: var(--control);
+  }
+
+  .meaning {
+    text-wrap: pretty;
   }
 </style>

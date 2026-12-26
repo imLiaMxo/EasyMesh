@@ -14,6 +14,7 @@
   function counts(summary: Summary) {
     const parts = [count(summary.areas, 'area'), count(summary.connections, 'connection'), count(summary.ladders, 'ladder')];
     if (summary.hidingSpots > 0) parts.push(count(summary.hidingSpots, 'hiding spot'));
+    if (summary.visibility) parts.push('visibility computed');
     return parts.join(' · ');
   }
 

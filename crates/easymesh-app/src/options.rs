@@ -6,14 +6,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Preset {
+    /// What GMod's `nav_generate` does with its default settings.
+    Gmod,
+    /// No analysis.
     MeshOnly,
-    HidingSpots,
+    /// What `nav_generate` does with `nav_quicksave 0`.
     Full,
     /// Options that no other preset stands for.
     Custom,
 }
 
-/// Every value that can be changed. The defaults are GMod's.
+/// Every value that can be changed. The defaults do what GMod does, analysis
+/// included, which the core leaves out by default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
@@ -46,7 +50,6 @@ pub struct Options {
     pub hiding_spots: bool,
     pub sniper_spots: bool,
     pub encounter_spots: bool,
-    pub occupy_times: bool,
     pub visibility: bool,
 
     pub clean_tiny_areas: bool,
@@ -83,11 +86,10 @@ impl Default for Options {
             brush_entities: solid.brush_entities,
             dynamic_props: solid.dynamic_props,
             loose_props: solid.loose_props,
-            hiding_spots: gen.analysis.hiding_spots,
-            sniper_spots: gen.analysis.sniper_spots,
-            encounter_spots: gen.analysis.encounter_spots,
-            occupy_times: gen.analysis.occupy_times,
-            visibility: gen.analysis.visibility,
+            hiding_spots: true,
+            sniper_spots: false,
+            encounter_spots: false,
+            visibility: true,
             clean_tiny_areas: gen.clean_tiny_areas,
             ladders: gen.ladders,
             threads: 0,
@@ -99,21 +101,25 @@ impl Options {
     /// The options that a preset stands for. [`Preset::Custom`] stands for none in
     /// particular and gives the defaults.
     pub fn for_preset(preset: Preset) -> Options {
-        let spots = matches!(preset, Preset::HidingSpots | Preset::Full);
-        let full = preset == Preset::Full;
-        Options {
-            hiding_spots: spots,
-            sniper_spots: spots,
-            encounter_spots: full,
-            occupy_times: full,
-            visibility: full,
-            ..Options::default()
+        let defaults = Options::default();
+        match preset {
+            Preset::Gmod | Preset::Custom => defaults,
+            Preset::MeshOnly => Options {
+                hiding_spots: false,
+                visibility: false,
+                ..defaults
+            },
+            Preset::Full => Options {
+                sniper_spots: true,
+                encounter_spots: true,
+                ..defaults
+            },
         }
     }
 
     /// The preset that stands for exactly these options.
     pub fn preset(&self) -> Preset {
-        [Preset::MeshOnly, Preset::HidingSpots, Preset::Full]
+        [Preset::Gmod, Preset::MeshOnly, Preset::Full]
             .into_iter()
             .find(|&preset| *self == Options::for_preset(preset))
             .unwrap_or(Preset::Custom)
@@ -152,7 +158,8 @@ impl Options {
                 hiding_spots: self.hiding_spots,
                 sniper_spots: self.sniper_spots,
                 encounter_spots: self.encounter_spots,
-                occupy_times: self.occupy_times,
+                // Always 0 in GMod, so there is nothing to choose.
+                occupy_times: false,
                 visibility: self.visibility,
             },
             seed_all_walkable: self.seed_all_walkable,
@@ -195,33 +202,41 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_the_librarys() {
+    fn the_defaults_are_the_librarys_with_the_analysis_of_gmod() {
         let (gen, solid) = Options::default().to_core().unwrap();
-        assert_eq!(gen, GenOptions::default());
+        let expected = GenOptions {
+            analysis: AnalysisOptions {
+                hiding_spots: true,
+                visibility: true,
+                ..AnalysisOptions::default()
+            },
+            ..GenOptions::default()
+        };
+        assert_eq!(gen, expected);
         let expected = SolidOptions::default();
         assert_eq!(format!("{solid:?}"), format!("{expected:?}"));
     }
 
     #[test]
     fn presets_and_options_agree() {
-        for preset in [Preset::MeshOnly, Preset::HidingSpots, Preset::Full] {
+        for preset in [Preset::Gmod, Preset::MeshOnly, Preset::Full] {
             let options = Options::for_preset(preset);
             assert_eq!(options.preset(), preset);
             options.to_core().unwrap();
         }
         let analysis = |preset| Options::for_preset(preset).to_core().unwrap().0.analysis;
         assert!(!analysis(Preset::MeshOnly).any());
-        let spots = AnalysisOptions {
+        assert_eq!(Options::default().preset(), Preset::Gmod);
+        let gmod = AnalysisOptions {
             hiding_spots: true,
-            sniper_spots: true,
+            visibility: true,
             ..AnalysisOptions::default()
         };
-        assert_eq!(analysis(Preset::HidingSpots), spots);
+        assert_eq!(analysis(Preset::Gmod), gmod);
         let full = AnalysisOptions {
+            sniper_spots: true,
             encounter_spots: true,
-            occupy_times: true,
-            visibility: true,
-            ..spots
+            ..gmod
         };
         assert_eq!(analysis(Preset::Full), full);
     }
@@ -229,7 +244,7 @@ mod tests {
     /// Also shows that every field gets to the library.
     #[test]
     fn any_single_change_is_custom_and_reaches_the_library() {
-        for preset in [Preset::MeshOnly, Preset::HidingSpots, Preset::Full] {
+        for preset in [Preset::Gmod, Preset::MeshOnly, Preset::Full] {
             let options = Options::for_preset(preset);
             let Value::Object(fields) = serde_json::to_value(&options).unwrap() else {
                 panic!("not an object");
@@ -271,9 +286,21 @@ mod tests {
                 json!(-1),
                 "height must be above 0 and at most 16384, not -1",
             ),
-            ("sniperSpots", json!(true), "sniper spots need hiding spots"),
         ] {
             let options = with(&Map::from_iter([(name.to_owned(), value)]));
+            assert_eq!(options.to_core().unwrap_err(), message);
+        }
+        for (name, message) in [
+            ("sniperSpots", "sniper spots need hiding spots"),
+            ("encounterSpots", "encounter spots need hiding spots"),
+        ] {
+            let changes = [("hidingSpots", json!(false)), (name, json!(true))];
+            let options = with(
+                &changes
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .into_iter()
+                    .collect(),
+            );
             assert_eq!(options.to_core().unwrap_err(), message);
         }
     }
@@ -354,8 +381,8 @@ mod tests {
             \"height\":71.0,\"crouchHeight\":55.0,\"stepHeight\":18.0,\"jumpHeight\":41.8,\
             \"jumpCrouchHeight\":64.0,\"deathDrop\":400.0,\"staticProps\":true,\
             \"brushEntities\":true,\"dynamicProps\":false,\"looseProps\":false,\
-            \"hidingSpots\":false,\"sniperSpots\":false,\"encounterSpots\":false,\
-            \"occupyTimes\":false,\"visibility\":false,\"cleanTinyAreas\":false,\
+            \"hidingSpots\":true,\"sniperSpots\":false,\"encounterSpots\":false,\
+            \"visibility\":true,\"cleanTinyAreas\":false,\
             \"ladders\":false,\"threads\":0}";
         let options = Options::default();
         assert_eq!(serde_json::to_string(&options).unwrap(), expected);
@@ -363,15 +390,10 @@ mod tests {
         // JavaScript writes whole numbers without a fraction.
         let whole = expected.replace(".0,", ",");
         assert_eq!(serde_json::from_str::<Options>(&whole).unwrap(), options);
-        let presets = [
-            Preset::MeshOnly,
-            Preset::HidingSpots,
-            Preset::Full,
-            Preset::Custom,
-        ];
+        let presets = [Preset::Gmod, Preset::MeshOnly, Preset::Full, Preset::Custom];
         assert_eq!(
             json!(presets),
-            json!(["meshOnly", "hidingSpots", "full", "custom"])
+            json!(["gmod", "meshOnly", "full", "custom"])
         );
     }
 }

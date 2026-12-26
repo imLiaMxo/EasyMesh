@@ -384,7 +384,10 @@ mod tests {
                 r#"{"slopeLimit":5,"ladders":true}"#,
                 "slope limit must be above 0 and at most 1, not 5",
             ),
-            (r#"{"sniperSpots":true}"#, "sniper spots need hiding spots"),
+            (
+                r#"{"hidingSpots":false,"sniperSpots":true}"#,
+                "sniper spots need hiding spots",
+            ),
         ] {
             let (settings, notes) = load(&format!("{{\"theme\":\"dark\",\"options\":{options}}}"));
             let expected = Settings {
@@ -399,6 +402,21 @@ mod tests {
                 )]
             );
         }
+    }
+
+    /// As earlier versions wrote them. Their mesh-only options stay what they are.
+    #[test]
+    fn settings_of_an_earlier_version_give_one_note() {
+        let mut options = json!(Options::for_preset(Preset::MeshOnly));
+        options["occupyTimes"] = json!(true);
+        let (settings, notes) = load(&json!({ "version": 1, "options": options }).to_string());
+        assert_eq!(settings.options.preset(), Preset::MeshOnly);
+        assert_eq!(
+            notes,
+            ["The setting \"options.occupyTimes\" is not known to EasyMesh, so it was ignored."]
+        );
+        let (settings, notes) = load(r#"{"preset":"hidingSpots"}"#);
+        assert_eq!((settings, notes.len()), (Settings::default(), 1));
     }
 
     /// Picking it is allowed, so it has to be remembered.

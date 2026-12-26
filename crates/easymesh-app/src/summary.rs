@@ -37,6 +37,8 @@ pub struct Summary {
     pub ladders: usize,
     pub nodes: usize,
     pub hiding_spots: usize,
+    /// Whether it was computed which areas can see each other.
+    pub visibility: bool,
     /// How many tiny areas were cleaned up.
     pub removed_areas: usize,
     pub seconds: f32,
@@ -57,8 +59,8 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Of a mesh that is about to be saved at `saved_to`: `seconds` and `backup` are
-    /// for the caller to fill in. `more_warnings` go before those in `report`, and `content` is
+    /// Of a mesh that is about to be saved at `saved_to`: `seconds`, `backup` and
+    /// `visibility` are for the caller to fill in. `more_warnings` go before those in `report`, and `content` is
     /// what the props were loaded from.
     pub(crate) fn new(
         mesh: &NavMesh,
@@ -94,6 +96,7 @@ impl Summary {
             ladders: stats.ladders,
             nodes: stats.nodes,
             hiding_spots: stats.hiding_spots,
+            visibility: false,
             removed_areas: stats.removed_areas,
             seconds: 0.0,
             saved_to: saved_to.display().to_string(),
@@ -313,6 +316,7 @@ mod tests {
             ladders: 3,
             nodes: 225,
             hiding_spots: 4,
+            visibility: true,
             removed_areas: 5,
             seconds: 1.5,
             saved_to: "D:\\maps\\a.nav".to_owned(),
@@ -338,7 +342,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&summary).unwrap(),
             "{\"areas\":1,\"connections\":2,\"ladders\":3,\"nodes\":225,\"hidingSpots\":4,\
-             \"removedAreas\":5,\"seconds\":1.5,\"savedTo\":\"D:\\\\maps\\\\a.nav\",\
+             \"visibility\":true,\"removedAreas\":5,\"seconds\":1.5,\"savedTo\":\"D:\\\\maps\\\\a.nav\",\
              \"backup\":null,\"startedFrom\":\"info_player_terrorist\",\"props\":[6,7,8],\
              \"skipped\":[{\"model\":\"models/a.mdl\",\"reason\":\"model not found\",\
              \"count\":9}],\"warnings\":[\"Something.\"],\"preview\":[{\"x0\":-1.0,\"y0\":-2.5,\

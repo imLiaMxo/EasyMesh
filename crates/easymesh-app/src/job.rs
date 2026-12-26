@@ -173,6 +173,7 @@ fn run(
     write_nav(&out.mesh, &mut nav)
         .map_err(|e| failed(sentence(&format!("The mesh could not be written: {e}"))))?;
     let mut summary = Summary::new(&out.mesh, out.stats, report, warnings, &content, &path);
+    summary.visibility = options.visibility;
     // The last chance: from here on the disk changes.
     watch.check()?;
     let saved = save_replacing(&path, &nav, stamp)
@@ -435,7 +436,8 @@ mod tests {
     fn a_job_saves_a_nav_and_sums_it_up() {
         let fake = fake_with(flat_room());
         let session = fake.open();
-        let run = || run_first(&session, &Options::default(), &SaveTo::GameMaps);
+        let options = Options::for_preset(Preset::MeshOnly);
+        let run = || run_first(&session, &options, &SaveTo::GameMaps);
         let (summary, seen) = run();
         let summary = summary.unwrap();
         let path = fake.root().join("garrysmod").join("maps").join("room.nav");
@@ -450,6 +452,7 @@ mod tests {
             ladders: 0,
             nodes: 225,
             hiding_spots: 0,
+            visibility: false,
             removed_areas: 0,
             seconds: summary.seconds,
             saved_to: path.display().to_string(),
@@ -540,13 +543,16 @@ mod tests {
     fn every_preset_runs_and_reports_its_stages() {
         let fake = fake_with(ladder_room(128.0));
         let session = fake.open();
-        for preset in [Preset::MeshOnly, Preset::HidingSpots, Preset::Full] {
+        for preset in [Preset::Gmod, Preset::MeshOnly, Preset::Full] {
             let options = Options::for_preset(preset);
             let (summary, seen) = run_first(&session, &options, &SaveTo::GameMaps);
             let summary = summary.unwrap();
             assert_eq!(summary.ladders, 0);
-            let is_analyzed = stages(&seen).contains(&Stage::Analyzing);
-            assert_eq!(is_analyzed, preset != Preset::MeshOnly, "{preset:?}");
+            let is_analyzed = preset != Preset::MeshOnly;
+            assert_eq!(summary.hiding_spots > 0, is_analyzed, "{preset:?}");
+            assert_eq!(summary.visibility, is_analyzed, "{preset:?}");
+            let reported = stages(&seen).contains(&Stage::Analyzing);
+            assert_eq!(reported, is_analyzed, "{preset:?}");
         }
         let ladders = Options {
             ladders: true,

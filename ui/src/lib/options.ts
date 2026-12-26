@@ -26,11 +26,10 @@ const DEFAULTS: Readonly<Options> = {
   brushEntities: true,
   dynamicProps: false,
   looseProps: false,
-  hidingSpots: false,
+  hidingSpots: true,
   sniperSpots: false,
   encounterSpots: false,
-  occupyTimes: false,
-  visibility: false,
+  visibility: true,
   cleanTinyAreas: false,
   ladders: false,
   threads: 0,
@@ -49,13 +48,13 @@ export const isDefault = (options: Options, key: OptionKey) => Object.is(options
 
 export function forPreset(preset: Exclude<Preset, 'custom'>): Options {
   const options = defaultOptions();
-  if (preset !== 'meshOnly') options.hidingSpots = options.sniperSpots = true;
-  if (preset === 'full') options.encounterSpots = options.occupyTimes = options.visibility = true;
+  if (preset === 'meshOnly') options.hidingSpots = options.visibility = false;
+  if (preset === 'full') options.sniperSpots = options.encounterSpots = true;
   return options;
 }
 
 export function presetOf(options: Options): Preset {
-  for (const preset of ['meshOnly', 'hidingSpots', 'full'] as const) {
+  for (const preset of ['gmod', 'meshOnly', 'full'] as const) {
     const wanted = forPreset(preset);
     if (KEYS.every((key) => options[key] === wanted[key])) return preset;
   }

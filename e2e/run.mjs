@@ -89,6 +89,7 @@ if (!onWindows) {
 const savedSettings = () => JSON.parse(readFileSync(settingsFile, 'utf8'));
 const map = (name) => `//*[@role="option"][span[@class][normalize-space()="${name}"] or normalize-space()="${name}"]`;
 const themeButton = '//button[starts-with(normalize-space(), "Theme:")]';
+const preset = (name) => `//label[normalize-space()="${name}"]`;
 const info = (nav) => execFileSync(cli, ['info', nav], quiet);
 const listOf = (folder) => readdirSync(folder).sort();
 
@@ -149,6 +150,7 @@ try {
     assert.equal(await window.run('return document.title'), TITLE);
     const [width, height] = await window.run('return [innerWidth, innerHeight]');
     assert.deepEqual([width, height], [900, 640]);
+    assert.equal(await window.run(`return document.querySelector('input[name="preset"]:checked').parentElement.innerText.trim()`), 'Same as GMod');
   });
 
   await step('the styles are in force', async () => {
@@ -177,10 +179,11 @@ try {
   await step(`flat_room gives the same mesh as the command-line tool (areas: ${areas})`, async () => {
     await window.click(map('flat_room'));
     await window.sees(nav);
+    await window.click(preset('Mesh only'));
     await window.press('Generate');
     await window.sees('Saved to');
     const text = await window.text();
-    assert.match(text, new RegExp(`Done in .* · ${areas} areas? · 0 connections · 0 ladders`));
+    assert.match(text, new RegExp(`Done in .* · ${areas} areas? · 0 connections · 0 ladders$`, 'm'));
     await seesSavedPath(nav);
     assert.deepEqual(readFileSync(nav), readFileSync(expected));
     assert.match(info(nav), new RegExp(`^areas ${areas}$`, 'm'));
@@ -215,6 +218,15 @@ try {
     assert.equal(await window.run('return document.querySelector("[role=alert]")?.textContent ?? ""'), '');
   });
 
+  await step('the default preset also finds hiding spots and computes visibility', async () => {
+    await window.press('Back to options');
+    await window.click(preset('Same as GMod'));
+    await window.press('Generate');
+    await window.sees(/Done in .* · 0 ladders · [1-9]\d* hiding spots? · visibility computed/);
+    const saved = await until('the preset to be saved', () => savedSettings().options.visibility && savedSettings().options);
+    assert.deepEqual([saved.hidingSpots, saved.sniperSpots, saved.encounterSpots], [true, false, false]);
+  });
+
   await step('a map without a start point offers all walkable ground', async () => {
     await window.click(map('no_spawn'));
     await window.press('Generate');
@@ -225,7 +237,7 @@ try {
     assert.ok(existsSync(join(maps, 'no_spawn.nav')));
     await until('the option to be saved', () => savedSettings().options.seedAllWalkable === true);
     await window.press('Back to options');
-    await window.click('//label[normalize-space()="Mesh only"]');
+    await window.click(preset('Same as GMod'));
     await until('the preset to be saved', () => savedSettings().options.seedAllWalkable === false);
   });
 
@@ -316,7 +328,7 @@ try {
     await step('a job can be cancelled, and leaves nothing', async () => {
       const before = listOf(maps);
       await window.click(map('dm_lockdown'));
-      await window.click('//label[normalize-space()="Full"]');
+      await window.click(preset('Full'));
       await cancelAt(working, savedSettings().options);
       await window.press('Generate');
       assert.match(await cancelled(), /^A mesh is being generated\./);

@@ -9,7 +9,7 @@ const session = (over: Partial<SessionView> = {}): SessionView => ({
   gameFolder: 'D:\\GarrysMod', lookedIn: [], maps: [map(1, 'gm_construct'), map(2, 'gm_flatgrass')], warnings: [], otherGames: [], ...over,
 });
 const summary: Summary = {
-  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, removedAreas: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null,
+  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, visibility: false, removedAreas: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null,
   props: [0, 0, 0], skipped: [], warnings: [], preview: [], bounds: [0, 0, 1, 1],
 };
 
@@ -179,12 +179,15 @@ describe('a job', () => {
 
 describe('options', () => {
   it('follow the preset, and give Custom after a change', () => {
+    expect(app.preset).toBe('gmod');
+    app.setPreset('meshOnly');
+    expect(app.options.visibility).toBe(false);
     app.setPreset('full');
-    expect(app.options.visibility).toBe(true);
+    expect(app.options.encounterSpots).toBe(true);
     app.setOption('deathDrop', 200);
     expect(app.preset).toBe('custom');
     app.resetOptions();
-    expect(app.preset).toBe('meshOnly');
+    expect(app.preset).toBe('gmod');
   });
   it('turn off what needs hiding spots along with them', () => {
     app.setPreset('full');
@@ -267,7 +270,7 @@ describe('before the settings are known', () => {
     await loading;
     await app.flush();
     expect(backend.saved).toEqual([]);
-    expect([app.starting, app.preset, app.theme]).toEqual([false, 'meshOnly', 'system']);
+    expect([app.starting, app.preset, app.theme]).toEqual([false, 'gmod', 'system']);
   });
   it('saves nothing after they could not be loaded', async () => {
     const { loading, fail } = slowly();

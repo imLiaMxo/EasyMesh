@@ -16,7 +16,7 @@ describe('presets', () => {
   });
 
   it('gives options that amount to the preset asked for', () => {
-    for (const preset of ['meshOnly', 'hidingSpots', 'full'] as const) {
+    for (const preset of ['gmod', 'meshOnly', 'full'] as const) {
       expect(presetOf(forPreset(preset))).toBe(preset);
     }
   });
@@ -40,8 +40,8 @@ describe('validate', () => {
     [{ stepHeight: 0 }, 'Must be above 0 and at most 16384, not 0.'],
     [{ threads: 257 }, 'Must be 0 to 256, not 257.'],
     [{ height: NaN }, 'Enter a number.'],
-    [{ sniperSpots: true }, 'Sniper spots need hiding spots.'],
-    [{ encounterSpots: true }, 'Encounter spots need hiding spots.'],
+    [{ sniperSpots: true, hidingSpots: false }, 'Sniper spots need hiding spots.'],
+    [{ encounterSpots: true, hidingSpots: false }, 'Encounter spots need hiding spots.'],
   ])('%j says %s', (changes, message) => {
     expect(problems(changes)).toEqual({ [Object.keys(changes)[0]!]: message });
   });

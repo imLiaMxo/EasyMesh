@@ -62,7 +62,6 @@ export const GROUPS: { title: string; note?: string; fields: Field[] }[] = [
       toggle('hidingSpots', 'Hiding spots'),
       { ...toggle('sniperSpots', 'Sniper spots'), needsHidingSpots: true } as Field,
       { ...toggle('encounterSpots', 'Encounter spots'), needsHidingSpots: true } as Field,
-      toggle('occupyTimes', 'Earliest occupy times'),
       toggle('visibility', 'Visibility between areas'),
     ],
   },

@@ -23,36 +23,27 @@
     "brushEntities": true,
     "dynamicProps": false,
     "looseProps": false,
-    "hidingSpots": false,
+    "hidingSpots": true,
     "sniperSpots": false,
     "encounterSpots": false,
-    "occupyTimes": false,
-    "visibility": false,
+    "visibility": true,
     "cleanTinyAreas": false,
     "ladders": false,
     "threads": 0
   },
   "cases": [
-    { "changes": {}, "preset": "meshOnly" },
-    { "changes": { "hidingSpots": true, "sniperSpots": true }, "preset": "hidingSpots" },
+    { "changes": {}, "preset": "gmod" },
+    { "changes": { "hidingSpots": false, "visibility": false }, "preset": "meshOnly" },
+    { "changes": { "sniperSpots": true, "encounterSpots": true }, "preset": "full" },
+    { "changes": { "hidingSpots": false }, "preset": "custom" },
+    { "changes": { "visibility": false }, "preset": "custom" },
+    { "changes": { "sniperSpots": true }, "preset": "custom" },
+    { "changes": { "encounterSpots": true }, "preset": "custom" },
     {
-      "changes": {
-        "hidingSpots": true,
-        "sniperSpots": true,
-        "encounterSpots": true,
-        "occupyTimes": true,
-        "visibility": true
-      },
-      "preset": "full"
-    },
-    { "changes": { "hidingSpots": true }, "preset": "custom" },
-    { "changes": { "visibility": true }, "preset": "custom" },
-    { "changes": { "occupyTimes": true }, "preset": "custom" },
-    {
-      "changes": { "hidingSpots": true, "sniperSpots": true, "encounterSpots": true },
+      "changes": { "sniperSpots": true, "encounterSpots": true, "visibility": false },
       "preset": "custom"
     },
-    { "changes": { "hidingSpots": true, "sniperSpots": true, "ladders": true }, "preset": "custom" },
+    { "changes": { "sniperSpots": true, "encounterSpots": true, "ladders": true }, "preset": "custom" },
     { "changes": { "spawnFallback": false }, "preset": "custom" },
     { "changes": { "seedAllWalkable": true }, "preset": "custom" },
     { "changes": { "slopeLimit": 0.65 }, "preset": "custom" },

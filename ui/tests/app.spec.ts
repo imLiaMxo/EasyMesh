@@ -45,6 +45,10 @@ test('idle, with nothing chosen and then with a map', async ({ page }) => {
   await expect(page.getByText('No map selected')).toBeVisible();
   await expect(page.getByText('Choose a map first.')).toBeVisible();
   await expect(generate(page)).toBeDisabled();
+  const presets = page.getByRole('radiogroup', { name: 'Preset' });
+  await expect(presets.getByRole('radio')).toHaveCount(3);
+  await expect(presets.locator('label')).toHaveText(['Same as GMod', 'Mesh only', 'Full']);
+  await expect(page.getByRole('radio', { name: 'Same as GMod' })).toBeChecked();
   await shoot(page, 'nothing-chosen');
 
   await option(page, 'gm_construct').click();
@@ -119,7 +123,7 @@ test('running, and cancelled', async ({ page }) => {
 
 test('done', async ({ page }) => {
   await open(page, '?state=done');
-  await expect(page.getByText(/^Done in 0:38 · [\d,]+ areas · [\d,]+ connections · 0 ladders$/)).toBeVisible();
+  await expect(page.getByText(/^Done in 0:38 · [\d,]+ areas · [\d,]+ connections · 0 ladders · 1,286 hiding spots · visibility computed$/)).toBeVisible();
   await expect(page.getByText('Previous file kept as rp_downtown_v4c_v2.nav.2026-12-25_1430.bak')).toBeVisible();
   await expect(page.getByText('Started from info_player_terrorist (the map has no info_player_start)')).toBeVisible();
   await expect.poll(() => coloursInPreview(page)).toBeGreaterThan(10);
@@ -192,7 +196,7 @@ test('advanced values', async ({ page }) => {
   await page.getByRole('button', { name: 'Reset to defaults' }).click();
   await shoot(page, 'advanced-end');
   await expect(page.getByLabel('Slope limit', { exact: true })).toHaveValue('0.7');
-  await expect(page.getByRole('radio', { name: 'Mesh only' })).toBeChecked();
+  await expect(page.getByRole('radio', { name: 'Same as GMod' })).toBeChecked();
   await expect(generate(page)).toBeEnabled();
 
   await page.getByRole('radio', { name: 'Full' }).check();
@@ -200,6 +204,35 @@ test('advanced values', async ({ page }) => {
   await page.getByLabel('Hiding spots', { exact: true }).uncheck();
   await expect(page.getByLabel('Encounter spots')).not.toBeChecked();
   await expect(page.getByLabel('Encounter spots')).toBeDisabled();
+});
+
+/** How many lines of text an element takes. */
+const linesOf = (page: Page, text: string) =>
+  page.getByText(text).evaluate((element) => Math.round(element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight)));
+
+test('the presets', async ({ page }) => {
+  await open(page);
+  await option(page, 'gm_construct').click();
+  for (const [width, height] of [[900, 640], [720, 520]] as const) {
+    await page.setViewportSize({ width, height });
+    for (const [name, meaning] of [
+      ['Same as GMod', "What GMod's nav_generate writes: the mesh, hiding spots and visibility."],
+      ['Mesh only', 'Areas and connections only. The quickest. GMod will say the mesh needs nav_analyze.'],
+      ['Full', 'Adds sniper spots and encounter spots, as GMod does with nav_quicksave 0. The slowest.'],
+    ] as const) {
+      await page.getByRole('radio', { name }).check();
+      await expect(page.getByText(meaning, { exact: true })).toBeVisible();
+      expect(await linesOf(page, meaning)).toBeLessThanOrEqual(width === 900 ? 1 : 2);
+      const tops = await page.getByRole('radio').evaluateAll((all) => all.map((radio) => radio.getBoundingClientRect().top));
+      expect(new Set(tops).size).toBe(1);
+      await shoot(page, `preset-${name.split(' ')[0]!.toLowerCase()}-${width}`);
+    }
+  }
+
+  // The result names only what was computed.
+  await page.getByRole('radio', { name: 'Mesh only' }).check();
+  await generate(page).click();
+  await expect(page.getByText(/^Done in .* · 0 ladders$/)).toBeVisible({ timeout: 15_000 });
 });
 
 test('where to save', async ({ page }) => {
