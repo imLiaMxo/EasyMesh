@@ -1,6 +1,7 @@
 //! Read-by-path access to game content, stacked from several sources.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bsp::Bsp;
 
@@ -120,20 +121,20 @@ fn check_size(source: &str, path: &ContentPath, size: u64, max: u64) -> Result<(
 }
 
 /// What a map can use: the files packed into it, which come first, and then
-/// `rest`. If the map's archive is damaged it is left out, and the second value
+/// `rest`, whose sources are shared and not opened again. If the map's archive is damaged it is left out, and the second value
 /// says so to the user.
-pub fn map_search_path(bsp: &Bsp, rest: SearchPath) -> (SearchPath, Option<String>) {
+pub fn map_search_path(bsp: &Bsp, rest: &SearchPath) -> (SearchPath, Option<String>) {
     let mut content = SearchPath::default();
     let warning = match ZipSource::new(bsp.pakfile.clone(), "map".to_owned()) {
         Ok(packed) => {
-            content.push(Box::new(packed));
+            content.sources.push(Arc::new(packed));
             None
         }
         Err(error) => Some(format!(
             "the files packed into the map could not be used: {error}"
         )),
     };
-    content.sources.extend(rest.sources);
+    content.sources.extend(rest.shared().cloned());
     (content, warning)
 }
 
@@ -171,16 +172,25 @@ fn list_index<'a>(
     paths.filter(is_listed).cloned().collect()
 }
 
-/// Sources in priority order.
-#[derive(Default)]
+/// Sources in priority order. A clone shares the sources but not the order, so
+/// adding to one does not affect the other.
+#[derive(Clone, Default)]
 pub struct SearchPath {
-    sources: Vec<Box<dyn Source>>,
+    sources: Vec<Arc<dyn Source>>,
 }
 
 impl SearchPath {
-    /// Adds a source below those already present: earlier sources win.
-    pub fn push(&mut self, source: Box<dyn Source>) {
-        self.sources.push(source);
+    /// Adds a source below those already present: earlier sources win. It is
+    /// given as a `Box<dyn Source>` or an `Arc<dyn Source>`.
+    pub fn push(&mut self, source: impl Into<Arc<dyn Source>>) {
+        self.sources.push(source.into());
+    }
+
+    /// Adds a source so that `index` others come before it, or below all of them
+    /// if there are fewer.
+    pub fn insert(&mut self, index: usize, source: impl Into<Arc<dyn Source>>) {
+        let index = index.min(self.sources.len());
+        self.sources.insert(index, source.into());
     }
 
     /// The file's bytes and the name of the source that had it. A source that
@@ -225,6 +235,11 @@ impl SearchPath {
 
     pub fn sources(&self) -> impl Iterator<Item = &dyn Source> {
         self.sources.iter().map(|source| source.as_ref())
+    }
+
+    /// Like [`SearchPath::sources`], in a form that can go into another path.
+    pub fn shared(&self) -> impl Iterator<Item = &Arc<dyn Source>> {
+        self.sources.iter()
     }
 }
 
@@ -314,6 +329,10 @@ mod tests {
     /// A source that fails for every path.
     struct Broken(&'static str);
 
+    fn broken(name: &'static str) -> Box<dyn Source> {
+        Box::new(Broken(name))
+    }
+
     impl Source for Broken {
         fn name(&self) -> &str {
             self.0
@@ -332,11 +351,11 @@ mod tests {
         }
     }
 
-    fn dir_with(file: &str, bytes: &[u8], name: &str) -> (tempfile::TempDir, Box<DirSource>) {
+    fn dir_with(file: &str, bytes: &[u8], name: &str) -> (tempfile::TempDir, Arc<dyn Source>) {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(file), bytes).unwrap();
         let source = DirSource::new(dir.path().to_path_buf(), name.to_string());
-        (dir, Box::new(source))
+        (dir, Arc::new(source))
     }
 
     #[test]
@@ -360,7 +379,7 @@ mod tests {
     fn a_broken_source_does_not_hide_a_later_good_one() {
         let (_dir, good) = dir_with("x.txt", b"good", "good");
         let mut search = SearchPath::default();
-        search.push(Box::new(Broken("broken")));
+        search.push(broken("broken"));
         search.push(good);
 
         let (bytes, name) = search.read(&path("x.txt")).unwrap().unwrap();
@@ -370,8 +389,8 @@ mod tests {
     #[test]
     fn the_first_error_is_reported_when_no_source_has_the_file() {
         let mut search = SearchPath::default();
-        search.push(Box::new(Broken("one")));
-        search.push(Box::new(Broken("two")));
+        search.push(broken("one"));
+        search.push(broken("two"));
 
         match search.read(&path("x.txt")) {
             Err(ContentError::Corrupt { source_name, .. }) => assert_eq!(source_name, "one"),
@@ -395,6 +414,52 @@ mod tests {
         );
     }
 
+    fn names(search: &SearchPath) -> Vec<&str> {
+        search.sources().map(|s| s.name()).collect()
+    }
+
+    #[test]
+    fn extending_a_clone_leaves_the_original_unchanged() {
+        let mut original = SearchPath::default();
+        original.push(broken("one"));
+        original.push(broken("two"));
+
+        let mut copy = original.clone();
+        copy.insert(1, broken("after the first"));
+        copy.insert(99, broken("last"));
+        for source in original.shared() {
+            copy.push(source.clone());
+        }
+        assert_eq!(
+            names(&copy),
+            ["one", "after the first", "two", "last", "one", "two"]
+        );
+        assert_eq!(names(&original), ["one", "two"]);
+        // They are the same sources, not opened again.
+        let first = |path: &SearchPath| path.shared().next().unwrap().clone();
+        assert!(Arc::ptr_eq(&first(&original), &first(&copy)));
+    }
+
+    #[test]
+    fn maps_can_share_the_rest_of_their_search_paths() {
+        let (_dir, game) = dir_with("game.txt", b"game", "game");
+        let mut rest = SearchPath::default();
+        rest.push(game);
+        let resolve = |contents: &[u8]| {
+            let map = MapBuilder::new().packed_file("a.txt", contents).build();
+            map_search_path(&Bsp::parse(&map).unwrap(), &rest).0
+        };
+        let (first, second) = (resolve(b"first"), resolve(b"second"));
+        let read = |search: &SearchPath, file| search.read(&path(file)).unwrap().unwrap().0;
+        assert_eq!(read(&first, "a.txt"), b"first");
+        assert_eq!(read(&second, "a.txt"), b"second");
+        for search in [&first, &second] {
+            assert_eq!(read(search, "game.txt"), b"game");
+            assert_eq!(names(search), ["map", "game"]);
+        }
+        assert_eq!(names(&rest), ["game"]);
+    }
+
     #[test]
     fn search_path_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
@@ -405,35 +470,38 @@ mod tests {
     fn the_map_s_own_files_come_first() {
         let packed = MapBuilder::new().packed_file("a.txt", b"map").build();
         let path = ContentPath::new("a.txt").unwrap();
-        let read = |bsp: &Bsp, rest: SearchPath| {
+        let read = |bsp: &Bsp, rest: &SearchPath| {
             let (content, warning) = map_search_path(bsp, rest);
             let found = content.read(&path).unwrap();
             (found.map(|(b, name)| (b, name.to_owned())), warning)
         };
         let game = || {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("a.txt"), b"game").unwrap();
+            let (dir, source) = dir_with("a.txt", b"game", "game");
             let mut rest = SearchPath::default();
-            let source = DirSource::new(dir.path().to_owned(), "game".to_owned());
-            rest.push(Box::new(source));
+            rest.push(source);
             (dir, rest)
         };
 
         let mut bsp = Bsp::parse(&packed).unwrap();
         let (_dir, rest) = game();
         let from_map = Some((b"map".to_vec(), "map".to_owned()));
-        assert_eq!(read(&bsp, rest), (from_map, None));
+        assert_eq!(read(&bsp, &rest), (from_map, None));
+
+        // The packed files are not copied for it.
+        let search = map_search_path(&bsp, &SearchPath::default());
+        assert_eq!(Arc::strong_count(&bsp.pakfile), 2);
+        drop(search);
 
         // Damage leaves the rest usable, and is reported.
-        bsp.pakfile = b"PK but not an archive".to_vec();
+        bsp.pakfile = b"PK but not an archive".as_slice().into();
         let (_dir, rest) = game();
-        let (found, warning) = read(&bsp, rest);
+        let (found, warning) = read(&bsp, &rest);
         let from_game = Some((b"game".to_vec(), "game".to_owned()));
         assert_eq!(found, from_game);
         assert!(warning.unwrap().contains("packed into the map"));
 
         // Having no packed files is not damage.
         let bsp = Bsp::parse(&MapBuilder::new().build()).unwrap();
-        assert_eq!(read(&bsp, SearchPath::default()), (None, None));
+        assert_eq!(read(&bsp, &SearchPath::default()), (None, None));
     }
 }

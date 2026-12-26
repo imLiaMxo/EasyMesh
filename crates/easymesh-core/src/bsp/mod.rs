@@ -1,5 +1,7 @@
 //! Reading Source engine `.bsp` maps.
 
+use std::sync::Arc;
+
 #[cfg(any(test, feature = "test-support"))]
 mod builder;
 mod entities;
@@ -52,7 +54,8 @@ pub struct Bsp {
     pub models: Vec<BspModel>,
     pub displacements: Vec<BspDisplacement>,
     /// The zip archive of files packed into the map, or empty if it has none.
-    pub pakfile: Vec<u8>,
+    /// Shared, since it can be most of the map.
+    pub pakfile: Arc<[u8]>,
     pub static_props: StaticProps,
 }
 
@@ -72,7 +75,7 @@ impl Bsp {
             models: geometry.models,
             displacements: geometry.displacements,
             // The engine never compresses this lump, only the files in it.
-            pakfile: lumps.raw(lumps::LUMP_PAKFILE).to_vec(),
+            pakfile: lumps.raw(lumps::LUMP_PAKFILE).into(),
             // Damage in there is no reason to do without the map.
             static_props: read_static_props(&lumps)
                 .unwrap_or_else(|error| unreadable_static_props(&lumps, &error)),

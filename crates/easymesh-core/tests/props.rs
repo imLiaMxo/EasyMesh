@@ -48,14 +48,18 @@ fn parse(map: MapBuilder) -> Bsp {
 }
 
 /// Loads a map with the files packed into it, then `rest`.
-fn load_with(bsp: &Bsp, rest: SearchPath, options: &SolidOptions) -> (World, LoadReport) {
+fn load_with(bsp: &Bsp, rest: &SearchPath, options: &SolidOptions) -> (World, LoadReport) {
     let (content, warning) = map_search_path(bsp, rest);
     assert_eq!(warning, None);
     World::from_bsp_with_content(bsp, &content, options)
 }
 
 fn load(map: MapBuilder) -> (World, LoadReport) {
-    load_with(&parse(map), SearchPath::default(), &SolidOptions::default())
+    load_with(
+        &parse(map),
+        &SearchPath::default(),
+        &SolidOptions::default(),
+    )
 }
 
 /// Like `load`, with fixed entity props and doors, which are off by default.
@@ -64,7 +68,7 @@ fn load_dynamic(map: MapBuilder) -> (World, LoadReport) {
         dynamic_props: true,
         ..SolidOptions::default()
     };
-    load_with(&parse(map), SearchPath::default(), &options)
+    load_with(&parse(map), &SearchPath::default(), &options)
 }
 
 /// A thin box moved along X, 10 above the floor.
@@ -171,7 +175,7 @@ fn every_prop_is_listed_by_model_kind_and_result() {
         loose_props: true,
         ..SolidOptions::default()
     };
-    let (_, report) = load_with(&parse(map), SearchPath::default(), &options);
+    let (_, report) = load_with(&parse(map), &SearchPath::default(), &options);
     let bbox = ModelResult::Loaded {
         pieces: 1,
         boxed: 0,
@@ -228,7 +232,7 @@ fn without_content_or_with_static_props_off_nothing_blocks() {
         static_props: false,
         ..SolidOptions::default()
     };
-    let (world, report) = load_with(&bsp, SearchPath::default(), &options);
+    let (world, report) = load_with(&bsp, &SearchPath::default(), &options);
     assert_eq!(wall_at(&world, 0.), None);
     assert_eq!(report, LoadReport::default());
     assert_wall(&load(map()).0, 0., -32.);
@@ -396,8 +400,8 @@ fn files_are_read_once_and_a_failing_source_is_reported() {
     }
     let reads = Arc::new(AtomicUsize::new(0));
     let mut content = SearchPath::default();
-    content.push(Box::new(Everything(reads.clone())));
-    let (_, report) = load_with(&parse(map), content, &SolidOptions::default());
+    content.push(Arc::new(Everything(reads.clone())) as Arc<dyn Source>);
+    let (_, report) = load_with(&parse(map), &content, &SolidOptions::default());
     assert_eq!(reads.load(Ordering::Relaxed), 3);
     assert_eq!(counts(&report), (10, 0, 0));
     let why = "models/broken.mdl: test is corrupt: bad entry".to_owned();
@@ -514,7 +518,7 @@ fn prop_physics_is_ignored_unless_loose_props_is_on_or_it_is_frozen() {
             ..SolidOptions::default()
         };
         let bsp = parse(pillar_room().entity(&pairs));
-        let (world, report) = load_with(&bsp, SearchPath::default(), &options);
+        let (world, report) = load_with(&bsp, &SearchPath::default(), &options);
         let blocks = wall_at(&world, 0.).is_some();
         assert_eq!(blocks, counts(&report) != (0, 0, 0));
         counts(&report)
@@ -611,12 +615,12 @@ fn the_map_s_own_packed_model_wins_over_game_content() {
     let game = || {
         let mut content = SearchPath::default();
         let source = DirSource::new(dir.path().to_owned(), "game".to_owned());
-        content.push(Box::new(source));
+        content.push(Arc::new(source) as Arc<dyn Source>);
         content
     };
     for (map, x) in [(flat_room(), -90.), (pillar_room(), -32.)] {
         let bsp = parse(map.static_prop(PILLAR, Vec3::ZERO, Vec3::ZERO, 6));
-        let (world, _) = load_with(&bsp, game(), &SolidOptions::default());
+        let (world, _) = load_with(&bsp, &game(), &SolidOptions::default());
         assert_wall(&world, 0., x);
     }
 }
@@ -627,7 +631,7 @@ fn props_that_could_not_be_read_are_a_warning() {
     let reason = "static prop lump version 99 is not supported".to_owned();
     bsp.static_props.unsupported = Some(reason.clone());
     let options = SolidOptions::default();
-    let (_, report) = load_with(&bsp, SearchPath::default(), &options);
+    let (_, report) = load_with(&bsp, &SearchPath::default(), &options);
     assert_eq!(report.warnings, [reason]);
 }
 
@@ -707,7 +711,7 @@ fn generating_around_a_pillar_prop_leaves_a_hole_in_the_mesh() {
     assert_eq!(plain.stats.areas, 1);
     assert!(is_floor_covered(&plain, 50., 50.));
 
-    let first = load_with(&bsp, SearchPath::default(), &options);
+    let first = load_with(&bsp, &SearchPath::default(), &options);
     let out = gen(&bsp, &first.0);
     assert!(out.stats.areas > 1);
     assert!(!is_floor_covered(&out, 50., 50.));
@@ -728,7 +732,7 @@ fn a_low_prop_can_be_stepped_onto() {
     let slab = vec![box_piece(vec3(-60., -60., 0.), vec3(60., 60., 16.))];
     let map = model(flat_room(), PILLAR, slab);
     let bsp = parse(map.static_prop(PILLAR, vec3(75., 75., 0.), Vec3::ZERO, 6));
-    let (world, _) = load_with(&bsp, SearchPath::default(), &SolidOptions::default());
+    let (world, _) = load_with(&bsp, &SearchPath::default(), &SolidOptions::default());
     let out = gen(&bsp, &world);
     let on_top = |a: &&NavArea| a.nw.z > 15.0 && a.se.z > 15.0;
     let top = out.mesh.areas.iter().find(on_top).expect("an area on top");
@@ -780,7 +784,7 @@ fn loading_twice_gives_the_same_world_and_report() {
     let bytes = map.build();
     let load = || {
         let bsp = Bsp::parse(&bytes).unwrap();
-        let (world, report) = load_with(&bsp, SearchPath::default(), &SolidOptions::default());
+        let (world, report) = load_with(&bsp, &SearchPath::default(), &SolidOptions::default());
         (digest(&gen(&bsp, &world)), report)
     };
     let first = load();

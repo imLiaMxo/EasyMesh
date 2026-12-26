@@ -52,7 +52,7 @@ fn lockdown_with_ladders_finds_twelve() {
 fn lockdown_reports_every_prop_as_missing_without_game_content() {
     let Some(bytes) = real_map() else { return };
     let bsp = Bsp::parse(&bytes).unwrap();
-    let (content, warning) = map_search_path(&bsp, SearchPath::default());
+    let (content, warning) = map_search_path(&bsp, &SearchPath::default());
     assert_eq!(warning, None);
     let placements = |report: &LoadReport| -> usize {
         let skipped: usize = report.skipped.iter().map(|(.., n)| n).sum();

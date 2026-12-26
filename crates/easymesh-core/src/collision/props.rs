@@ -551,7 +551,7 @@ mod tests {
     }
 
     fn load(bsp: &Bsp, limits: Limits) -> (World, LoadReport) {
-        let (content, warning) = map_search_path(bsp, SearchPath::default());
+        let (content, warning) = map_search_path(bsp, &SearchPath::default());
         assert_eq!(warning, None);
         let options = SolidOptions {
             dynamic_props: true,
@@ -740,11 +740,11 @@ mod tests {
 
         let failures = Arc::new(AtomicUsize::new(0));
         let mut rest = SearchPath::default();
-        rest.push(Box::new(Damaged(failures.clone())));
+        rest.push(Arc::new(Damaged(failures.clone())) as Arc<dyn Source>);
         if complete {
-            rest.push(Box::new(Complete));
+            rest.push(Arc::new(Complete) as Arc<dyn Source>);
         }
-        let (content, _) = map_search_path(&bsp, rest);
+        let (content, _) = map_search_path(&bsp, &rest);
         let (_, report) = World::from_bsp_with_content(&bsp, &content, &SolidOptions::default());
         (report, failures.load(Ordering::Relaxed))
     }

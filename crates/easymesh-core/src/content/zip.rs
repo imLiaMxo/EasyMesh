@@ -1,6 +1,7 @@
 //! The files packed inside a map: a zip archive in one of its lumps.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{check_size, list_index, ContentError, ContentPath, Source};
 use crate::bytes::{u16_at, u32_at};
@@ -28,7 +29,7 @@ const METHOD_LZMA: u16 = 14;
 /// entries, without the 64-bit extensions.
 pub struct ZipSource {
     name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     entries: BTreeMap<ContentPath, Entry>,
 }
 
@@ -47,7 +48,8 @@ impl ZipSource {
     ///
     /// Entries whose names are not content paths, such as directories, are left
     /// out. If a name appears twice, the first entry is used.
-    pub fn new(bytes: Vec<u8>, name: String) -> Result<ZipSource, ContentError> {
+    pub fn new(bytes: impl Into<Arc<[u8]>>, name: String) -> Result<ZipSource, ContentError> {
+        let bytes = bytes.into();
         let entries = if bytes.is_empty() {
             BTreeMap::new()
         } else {
@@ -207,7 +209,7 @@ mod tests {
         let map = files.iter().fold(MapBuilder::new(), |map, (name, bytes)| {
             map.packed_file(name, bytes)
         });
-        Bsp::parse(&map.build()).unwrap().pakfile
+        Bsp::parse(&map.build()).unwrap().pakfile.to_vec()
     }
 
     fn open(bytes: Vec<u8>) -> ZipSource {
@@ -375,7 +377,7 @@ mod tests {
     /// Reads everything in `bytes`, if it can be opened. For damaged archives,
     /// where only a panic is wrong.
     fn read_all(bytes: &[u8]) {
-        if let Ok(zip) = ZipSource::new(bytes.to_vec(), "map".to_owned()) {
+        if let Ok(zip) = ZipSource::new(bytes, "map".to_owned()) {
             for name in zip.entries.keys() {
                 let _ = zip.read(name);
             }
@@ -386,7 +388,7 @@ mod tests {
     fn every_truncation_of_an_archive_is_handled() {
         let bytes = with_lzma_entry(&lzma_payload(b"hello hello"), 11);
         for n in 1..bytes.len() {
-            let result = ZipSource::new(bytes[..n].to_vec(), "map".to_owned());
+            let result = ZipSource::new(&bytes[..n], "map".to_owned());
             assert!(
                 matches!(result, Err(ContentError::Corrupt { .. })),
                 "length {n}"

@@ -216,7 +216,7 @@ fn load_world(
             (SearchPath::default(), Vec::new())
         }
     };
-    let (content, map_warning) = map_search_path(bsp, game);
+    let (content, map_warning) = map_search_path(bsp, &game);
     map_warning
         .iter()
         .chain(&game_warnings)
