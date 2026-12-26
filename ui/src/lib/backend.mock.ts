@@ -10,7 +10,7 @@ import { boundsOf } from './preview';
 import type { App } from './state.svelte';
 import type { AreaRect, MapRow, Options, Progress, SaveTo, SessionView, Stage, Summary, Theme } from './types';
 
-const STATES = ['notfound', 'empty', 'error-nospawn', 'many', 'running', 'done'] as const;
+const STATES = ['notfound', 'empty', 'error-nospawn', 'many', 'running', 'done', 'loading', 'failed', 'badfile'] as const;
 type State = (typeof STATES)[number] | null;
 
 const GAME_FOLDER = 'D:\\SteamLibrary\\steamapps\\common\\GarrysMod';
@@ -19,6 +19,8 @@ const LOOKED_IN = [
   'C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod',
   'D:\\SteamLibrary\\steamapps\\common\\GarrysMod',
 ];
+
+const SOURCES = ['garrysmod', 'darkrp-city-pack', 'ttt-classics', 'gm_bigcity', 'Rockford (roleplay map)'];
 
 /** What a job goes through: stage, highest count, how many there are, and for how many ticks. */
 const STEPS: [Stage, number, number | null, number][] = [
@@ -47,6 +49,7 @@ export class MockBackend implements Backend {
   private session: SessionView;
   private running = false;
   private cancelled = false;
+  private stayed = false;
   /** Skips the wait, so that a page can open on the end of a job. */
   private hurry = false;
 
@@ -74,35 +77,47 @@ export class MockBackend implements Backend {
   }
 
   async load() {
-    if (this.state === null) {
-      for (let index = 0; index < 4; index++) {
-        this.send('sessionProgress', { name: ['garrysmod', 'darkrp-city-pack', 'ttt-classics', 'gm_bigcity'][index]!, index, total: 4 });
-        await wait(40);
-      }
-    }
+    if (this.state === 'failed') throw 'The settings folder could not be read. Access is denied.';
+    await this.openSources(this.state === null ? 4 : 0);
     const settings = { gameFolder: null, theme: this.theme, options: defaultOptions(), saveTo: 'gameMaps' as const };
     return { settings, session: this.session, notes: [] };
   }
 
   async setGameFolder() {
-    await wait(100);
+    await this.openSources(2);
     return (this.session = this.found());
   }
   async refresh() {
-    await wait(100);
+    await this.openSources(2);
     return this.session;
   }
+
+  /** Reports sources as they are opened. The first time in the loading state, it stays at the twelfth. */
+  private async openSources(count: number) {
+    this.cancelled = false;
+    const stay = this.state === 'loading' && !this.stayed;
+    this.stayed = true;
+    const total = stay ? 340 : count;
+    for (let index = 0; index < total && !this.cancelled; index++) {
+      this.send('sessionProgress', { name: SOURCES[index % SOURCES.length]!, index, total });
+      while (stay && index === 11 && !this.cancelled) await wait(TICK);
+      await wait(stay ? 10 : 40);
+    }
+    if (this.cancelled) throw { kind: 'cancelled', message: 'Cancelled.' };
+  }
+
   async pickGameFolder() {
     return GAME_FOLDER;
   }
   async pickMapFile() {
-    return 'C:\\Users\\Sam\\Downloads\\gm_boreas.bsp';
+    return `C:\\Users\\Sam\\Downloads\\${this.state === 'badfile' ? 'notes' : 'gm_boreas'}.bsp`;
   }
   async pickFolder() {
     return 'E:\\Server\\garrysmod\\maps';
   }
 
   async addMapFile(path: string): Promise<MapRow> {
+    if (this.state === 'badfile') throw `${path} is not a Source map.`;
     const name = path.slice(path.lastIndexOf('\\') + 1).replace(/\.bsp$/i, '');
     const known = this.session.maps.find((map) => map.name === name);
     if (known) return known;
@@ -161,7 +176,7 @@ export class MockBackend implements Backend {
     if (this.cancelled) {
       this.send('finished', { error: { kind: 'cancelled', message: 'Cancelled.' } });
     } else if (this.state === 'error-nospawn' && !options.seedAllWalkable) {
-      const message = 'The map has no spawn points of any type, so there is nowhere to start from.';
+      const message = 'The map has no spawn point to start from.';
       this.send('finished', { error: { kind: 'noSpawn', message } });
     } else {
       this.send('finished', { ok: summarise(path, options, mockMesh(this.areas), hurry ? 38.4 : (performance.now() - started) / 1000) });
@@ -189,6 +204,7 @@ function summarise(savedTo: string, options: Options, preview: AreaRect[], secon
     ladders: options.ladders ? 14 : 0,
     nodes: 58_214,
     hidingSpots: options.hidingSpots ? 1_286 : 0,
+    removedAreas: options.cleanTinyAreas ? 37 : 0,
     seconds,
     savedTo,
     backup: `${savedTo}.2026-12-25_1430.bak`,

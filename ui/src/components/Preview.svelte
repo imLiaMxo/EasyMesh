@@ -20,6 +20,8 @@
   let pointer = $state.raw<[number, number] | null>(null);
   let dragging = $state(false);
   let systemDark = $state(0);
+  /** Differs between monitors, so it changes when the window is moved to another. */
+  let ratio = $state(window.devicePixelRatio || 1);
 
   /** Too narrow for the whole legend beside the readout. */
   const narrow = $derived(width < 540);
@@ -43,6 +45,13 @@
     return () => dark.removeEventListener('change', changed);
   });
 
+  $effect(() => {
+    const same = matchMedia(`(resolution: ${ratio}dppx)`);
+    const changed = () => (ratio = window.devicePixelRatio || 1);
+    same.addEventListener('change', changed);
+    return () => same.removeEventListener('change', changed);
+  });
+
   // Several changes before the next frame make one drawing.
   $effect(() => {
     void theme;
@@ -50,12 +59,12 @@
     const [target, w, h] = [canvas, width, height];
     const [what, from] = [mesh, shownView];
     const area = hovered;
+    const density = ratio;
     if (!target || w === 0 || h === 0) return;
     const frame = requestAnimationFrame(() => {
-      const ratio = window.devicePixelRatio || 1;
-      const [pixelsX, pixelsY] = [Math.round(w * ratio), Math.round(h * ratio)];
+      const [pixelsX, pixelsY] = [Math.round(w * density), Math.round(h * density)];
       if (target.width !== pixelsX || target.height !== pixelsY) [target.width, target.height] = [pixelsX, pixelsY];
-      draw(target, what, from, ratio, area);
+      draw(target, what, from, density, area);
     });
     return () => cancelAnimationFrame(frame);
   });

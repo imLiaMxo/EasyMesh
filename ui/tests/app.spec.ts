@@ -2,14 +2,20 @@ import { expect, test, type Page } from '@playwright/test';
 
 const THEMES = ['light', 'dark'] as const;
 
-async function open(page: Page, query = '') {
-  const problems: string[] = [];
+const problems: string[] = [];
+
+test.beforeEach(({ page }) => {
+  problems.length = 0;
   page.on('pageerror', (error) => problems.push(error.message));
   page.on('console', (message) => message.type() === 'error' && problems.push(message.text()));
+});
+
+test.afterEach(() => expect(problems).toEqual([]));
+
+async function open(page: Page, query = '') {
   await page.goto(`/${query}`);
   await expect(page.getByText('Looking for')).toHaveCount(0);
   await expect(page.getByText(/^Reading /)).toHaveCount(0);
-  return problems;
 }
 
 /** Takes the picture in both themes. The page is told to change as Windows would tell it. */
@@ -35,7 +41,7 @@ const option = (page: Page, name: string) => page.getByRole('option', { name });
 const generate = (page: Page) => page.getByRole('button', { name: 'Generate', exact: true });
 
 test('idle, with nothing chosen and then with a map', async ({ page }) => {
-  const problems = await open(page);
+  await open(page);
   await expect(page.getByText('No map selected')).toBeVisible();
   await expect(page.getByText('Choose a map first.')).toBeVisible();
   await expect(generate(page)).toBeDisabled();
@@ -46,7 +52,6 @@ test('idle, with nothing chosen and then with a map', async ({ page }) => {
   await expect(page.getByTitle('garrysmod\\maps\\gm_construct.nav')).toBeVisible();
   await expect(generate(page)).toBeEnabled();
   await shoot(page, 'idle');
-  expect(problems).toEqual([]);
 });
 
 test('Garry’s Mod not found', async ({ page }) => {
@@ -74,10 +79,18 @@ test('no maps', async ({ page }) => {
 
 test('a map with no spawn points', async ({ page }) => {
   await open(page, '?state=error-nospawn');
-  await expect(page.getByText('The map has no spawn points of any type, so there is nowhere to start from.')).toBeVisible();
+  const message = 'The map has no spawn point to start from.';
+  await expect(page.getByRole('region', { name: 'Options and result' }).getByText(message)).toBeVisible();
+  await expect(page.getByRole('status')).toHaveText(message);
   await shoot(page, 'error-nospawn');
   await page.getByRole('button', { name: 'Generate from all walkable ground' }).click();
   await expect(page.getByText(/^Done in/)).toBeVisible({ timeout: 15_000 });
+
+  await page.getByRole('button', { name: 'Back to options' }).click();
+  await page.getByText('Advanced', { exact: true }).click();
+  await page.getByLabel('Remove tiny areas that connect to nothing').check();
+  await generate(page).click();
+  await expect(page.getByText('37 tiny areas removed')).toBeVisible({ timeout: 15_000 });
 });
 
 test('five thousand maps', async ({ page }) => {
@@ -246,4 +259,122 @@ test('fifty thousand areas pan and zoom without stalling', async ({ page }) => {
   });
   console.log(`median frame with 50,000 areas on screen: ${busy.toFixed(1)} ms`);
   expect(busy).toBeLessThan(100);
+});
+
+/** How many rows of the list can be seen, not just how many there are. */
+const rowsInSight = (page: Page) =>
+  list(page).evaluate((element) => {
+    const frame = element.getBoundingClientRect();
+    return [...element.querySelectorAll('[role=option]')].filter((row) => {
+      const { top, bottom } = row.getBoundingClientRect();
+      return bottom > frame.top && top < frame.bottom;
+    }).length;
+  });
+
+test('the list is still there after a refresh far down', async ({ page }) => {
+  await open(page, '?state=many');
+  await list(page).evaluate((element) => (element.scrollTop = 60_000));
+  await expect.poll(() => rowsInSight(page)).toBeGreaterThan(10);
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(list(page)).toBeVisible();
+  await expect.poll(() => rowsInSight(page)).toBeGreaterThan(10);
+
+  await list(page).focus();
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.getByText('Looking for')).toHaveCount(0);
+  await expect(option(page, 'd3_breen_01')).toBeInViewport();
+});
+
+test('the list is still there after a search without a match', async ({ page }) => {
+  await open(page, '?state=many');
+  await list(page).evaluate((element) => (element.scrollTop = 60_000));
+  await expect.poll(() => rowsInSight(page)).toBeGreaterThan(10);
+  await page.getByRole('searchbox').fill('zzzz');
+  await expect(page.getByText('No map name contains “zzzz”.')).toBeVisible();
+  await page.getByRole('searchbox').fill('gm');
+  await expect.poll(() => rowsInSight(page)).toBeGreaterThan(10);
+});
+
+test('the list shows that it has the focus', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'Refresh' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(list(page)).toBeFocused();
+  await expect(list(page)).toHaveCSS('outline-style', 'solid');
+  await shoot(page, 'list-focus');
+  await page.keyboard.press('ArrowDown');
+  await expect(option(page, 'gm_construct')).toHaveCSS('outline-style', 'solid');
+  await expect(option(page, 'gm_flatgrass')).toHaveAttribute('aria-posinset', '2');
+  await expect(option(page, 'gm_flatgrass')).toHaveAttribute('aria-setsize', '300');
+  await list(page).evaluate((element) => (element.scrollTop = 4000));
+  await expect(list(page)).not.toHaveAttribute('aria-activedescendant');
+  await expect(list(page)).toHaveCSS('outline-style', 'solid');
+});
+
+test('loading, and cancelled', async ({ page }) => {
+  await page.goto('/?state=loading');
+  await expect(page.getByText(/^Reading .+ · 12 of 340$/)).toBeVisible();
+  await expect(page.getByRole('radio', { name: 'Full' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Theme' })).toBeDisabled();
+  await shoot(page, 'loading');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('region', { name: 'Map' })).toContainText('Loading was cancelled.');
+  await expect(page.getByText("Garry's Mod was not found.")).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Browse…' })).toBeEnabled();
+  await shoot(page, 'loading-cancelled');
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(option(page, 'gm_construct')).toBeVisible();
+});
+
+test('a start that fails', async ({ page }) => {
+  await open(page, '?state=failed');
+  await expect(page.getByRole('alert')).toContainText('The settings folder could not be read.');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByText("Garry's Mod was not found.")).toHaveCount(0);
+  await shoot(page, 'failed');
+});
+
+test('a file that is not a map', async ({ page }) => {
+  await open(page, '?state=badfile');
+  await page.getByRole('button', { name: 'Browse…' }).click();
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText('C:\\Users\\Sam\\Downloads\\notes.bsp is not a Source map.');
+  await expect(alert).toBeVisible();
+  await page.mouse.move(700, 500);
+  await shoot(page, 'badfile');
+  await page.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(alert).toHaveCount(0);
+});
+
+test('the preview follows the pixel ratio', async ({ page }) => {
+  // Chromium changes the ratio here without the event that a real move between
+  // monitors sends, so the test keeps the queries and sends it.
+  await page.addInitScript(() => {
+    const matchMedia = window.matchMedia.bind(window);
+    const queries: MediaQueryList[] = [];
+    window.matchMedia = (text) => {
+      const query = matchMedia(text);
+      if (text.includes('resolution')) queries.push(query);
+      return query;
+    };
+    window.addEventListener('test:moved', () => queries.at(-1)?.dispatchEvent(new Event('change')));
+  });
+  await open(page, '?state=done');
+  const pixels = () => page.locator('canvas').evaluate((canvas: HTMLCanvasElement) => canvas.width / canvas.clientWidth);
+  await expect.poll(pixels).toBe(2);
+  const session = await page.context().newCDPSession(page);
+  await session.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
+  await page.evaluate(() => window.dispatchEvent(new Event('test:moved')));
+  await expect.poll(pixels).toBe(1);
+});
+
+test('a second click on Cancel does not start another job', async ({ page }) => {
+  await open(page, '?state=running');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(generate(page)).toBeEnabled();
+  await generate(page).dispatchEvent('click', { detail: 2 });
+  await expect(generate(page)).toBeVisible();
 });

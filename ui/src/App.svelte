@@ -35,13 +35,23 @@
     });
   });
 
-  const spoken = $derived(
-    app.running ? (app.progress ? STAGE_NAMES[app.progress.stage] : 'Starting') : app.phase === 'done' ? 'Done' : app.notice,
-  );
+  const spoken = $derived.by(() => {
+    if (app.running) return app.progress ? STAGE_NAMES[app.progress.stage] : 'Starting';
+    if (app.phase === 'done') return 'Done';
+    return app.error?.message ?? (app.loadCancelled ? 'Loading was cancelled.' : app.notice);
+  });
 </script>
+
+<svelte:window onpagehide={() => void app.flush()} />
 
 <div class="window">
   <Header {app} />
+  {#if app.trouble}
+    <div class="trouble">
+      <p role="alert">{app.trouble}</p>
+      <button class="text" onclick={() => (app.trouble = '')}>Dismiss</button>
+    </div>
+  {/if}
   <main>
     <section class="maps" aria-label="Map">
       <MapPicker {app}>
@@ -64,7 +74,7 @@
         <Result {app} />
       {:else}
         <div class="options">
-          <fieldset disabled={app.running}>
+          <fieldset disabled={app.running || app.starting}>
             <Presets {app} />
             <Advanced {app} />
             <SaveTo {app} />
@@ -83,6 +93,21 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+  }
+
+  .trouble {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    padding: 5px 15px 5px var(--indent);
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .trouble p {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    user-select: text;
   }
 
   main {

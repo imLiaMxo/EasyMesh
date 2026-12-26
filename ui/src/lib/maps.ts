@@ -1,6 +1,6 @@
 import type { MapRow } from './types';
 
-export type ListRow = { kind: 'group'; title: string } | { kind: 'map'; map: MapRow };
+export type ListRow = { kind: 'group'; title: string } | { kind: 'map'; map: MapRow; /** Its place among the maps, from 1. */ place: number };
 
 export function filterMaps(maps: MapRow[], text: string): MapRow[] {
   const wanted = text.trim().toLowerCase();
@@ -15,9 +15,10 @@ export function buildRows(maps: MapRow[]): ListRow[] {
     if (group) group.push(map);
     else groups.set(map.group, [map]);
   }
+  let place = 0;
   return [...groups].flatMap(([title, members]): ListRow[] => [
     { kind: 'group', title },
-    ...members.map((map): ListRow => ({ kind: 'map', map })),
+    ...members.map((map): ListRow => ({ kind: 'map', map, place: ++place })),
   ]);
 }
 

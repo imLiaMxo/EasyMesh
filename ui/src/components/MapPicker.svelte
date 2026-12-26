@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte';
+  import { count } from '../lib/format';
   import { buildRows, filterMaps, nextMap, windowOf } from '../lib/maps';
   import type { App } from '../lib/state.svelte';
   import Details from './Details.svelte';
@@ -18,15 +19,22 @@
 
   const rows = $derived(buildRows(filterMaps(app.maps, filter)));
   const range = $derived(windowOf(rows.length, ROW, scrollTop, height));
-  const missing = $derived(!app.loading && app.session.gameFolder === null);
+  const mapCount = $derived(rows.filter((row) => row.kind === 'map').length);
+  const missing = $derived(app.opened && !app.loading && app.session.gameFolder === null);
+  const activeRow = $derived(rows.findIndex((row) => row.kind === 'map' && row.map.id === active));
+  const activeDrawn = $derived(activeRow >= range.start && activeRow < range.end);
+  const activeInSight = $derived(activeRow >= 0 && (activeRow + 1) * ROW > scrollTop && activeRow * ROW < scrollTop + height);
 
-  // Whatever selects a map, the arrow keys go on from it and it is in sight.
+  // Whatever selects a map, the arrow keys go on from it and it is in sight. The
+  // list goes away while maps are read or none match, and comes back at its top.
   $effect(() => {
     const id = app.selected?.id ?? null;
-    const ready = height > 0;
+    const shown = list;
     untrack(() => {
       active = id;
-      if (ready && id !== null) reveal(id);
+      if (!shown) return;
+      if (id !== null) reveal(id);
+      scrollTop = shown.scrollTop;
     });
   });
 
@@ -39,7 +47,7 @@
     // The first map of a group brings its heading along.
     const top = (rows[at - 1]?.kind === 'group' ? at - 1 : at) * ROW;
     if (top < list.scrollTop) list.scrollTop = top;
-    else if ((at + 1) * ROW > list.scrollTop + height) list.scrollTop = (at + 1) * ROW - height;
+    else if ((at + 1) * ROW > list.scrollTop + list.clientHeight) list.scrollTop = (at + 1) * ROW - list.clientHeight;
   }
 
   function move(step: number) {
@@ -98,8 +106,8 @@
     onkeydown={onSearchKey}
   />
   <div class="buttons">
-    <button class="text" disabled={app.running || app.loading} onclick={() => app.browse()}>Browse…</button>
-    <button class="text" disabled={app.running || app.loading} onclick={() => app.refresh()}>Refresh</button>
+    <button class="text" disabled={app.busy} onclick={() => app.browse()}>Browse…</button>
+    <button class="text" disabled={app.busy} onclick={() => app.refresh()}>Refresh</button>
   </div>
 </div>
 
@@ -108,13 +116,19 @@
 {#if app.loading}
   <p class="message muted">
     {#if app.opening}
-      Reading {app.opening.name} ({Math.min(app.opening.index + 1, app.opening.total)} of {app.opening.total})
+      Reading {app.opening.name} · {count(Math.min(app.opening.index + 1, app.opening.total))} of {count(app.opening.total)}
     {:else}
       Looking for Garry's Mod
     {/if}
   </p>
+  <div class="cancel">
+    <button class="text" disabled={app.cancelling} onclick={() => app.cancel()}>{app.cancelling ? 'Cancelling' : 'Cancel'}</button>
+  </div>
 {:else if app.maps.length === 0}
-  {#if !missing}
+  {#if !app.opened}
+    <p class="message">{app.loadCancelled ? 'Loading was cancelled.' : 'The maps could not be read.'}</p>
+    <p class="message second muted">Use Refresh to try again, or Browse to open a map file.</p>
+  {:else if !missing}
     <p class="message">No maps were found.</p>
     <p class="message second muted">Maps in the game's folder, addons and workshop are listed here. Use Browse to open a map file.</p>
   {/if}
@@ -123,11 +137,11 @@
 {:else}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
-    class={['list', { locked: app.running }]}
+    class={['list', { locked: app.running, unmarked: !activeInSight }]}
     role="listbox"
     aria-label="Maps"
     aria-disabled={app.running}
-    aria-activedescendant={active === null ? undefined : `map-${active}`}
+    aria-activedescendant={activeDrawn ? `map-${active}` : undefined}
     tabindex="0"
     bind:this={list}
     bind:clientHeight={height}
@@ -145,6 +159,8 @@
             id="map-{row.map.id}"
             role="option"
             tabindex="-1"
+            aria-setsize={mapCount}
+            aria-posinset={row.place}
             aria-selected={row.map.id === app.selected?.id}
             style:top={topOf(i)}
             onclick={() => app.select(row.map.id)}
@@ -185,6 +201,10 @@
     overflow-wrap: anywhere;
   }
 
+  .cancel {
+    padding: 2px 12px;
+  }
+
   .message.second {
     padding-top: 4px;
   }
@@ -199,6 +219,12 @@
 
   .list:focus-visible {
     outline: none;
+  }
+
+  /* The ring is around the row the keys are on, or the list while that is not in sight. */
+  .list.unmarked:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .list.locked {

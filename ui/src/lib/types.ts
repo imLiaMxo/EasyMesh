@@ -124,6 +124,8 @@ export interface Summary {
   ladders: number;
   nodes: number;
   hidingSpots: number;
+  /** Tiny areas that `cleanTinyAreas` took out. Not part of `areas`. */
+  removedAreas: number;
   seconds: number;
   savedTo: string;
   /** Path or name of the previous file's copy. */

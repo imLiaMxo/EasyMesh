@@ -20,14 +20,24 @@ export type Phase = 'idle' | 'running' | 'done' | 'error';
 const EMPTY: SessionView = { gameFolder: null, lookedIn: [], maps: [], warnings: [], otherGames: [] };
 const SAVE_DELAY = 300;
 
-const messageOf = (failure: unknown) =>
-  typeof failure === 'string' ? failure : failure instanceof Error ? failure.message : 'Something failed without saying why.';
+/** Failures arrive as a sentence, or with one in `message`. */
+function messageOf(failure: unknown): string {
+  if (typeof failure === 'string') return failure;
+  const message = (failure as { message?: unknown } | null)?.message;
+  return typeof message === 'string' ? message : 'Something failed without saying why.';
+}
+
+const wasCancelled = (failure: unknown) => (failure as { kind?: unknown } | null)?.kind === 'cancelled';
 
 /** Everything the window shows, and everything it can be asked to do. */
 export class App {
   /** True while the game's folders are being read. */
   loading = $state(true);
   opening = $state<SessionProgress | null>(null);
+  /** False until the game's folders have been read once. */
+  opened = $state(false);
+  /** True if there is nothing to show because the first reading was cancelled. */
+  loadCancelled = $state(false);
   session = $state.raw<SessionView>(EMPTY);
 
   theme = $state<Theme>('system');
@@ -44,17 +54,23 @@ export class App {
   startedAt = $state(0);
   summary = $state.raw<Summary | null>(null);
   error = $state.raw<JobError | null>(null);
+  /** What went wrong with the last thing that was asked for. */
+  trouble = $state('');
   /** A sentence beside the Generate button about the last run. */
   notice = $state('');
 
   private notes = $state.raw<string[]>([]);
-  private trouble = $state.raw<string[]>([]);
+  private settingsLoaded = $state(false);
 
   readonly preset: Preset = $derived(presetOf(this.options));
   readonly problems: Problems = $derived(validate(this.options));
   readonly maps: MapRow[] = $derived(this.session.maps);
   readonly running: boolean = $derived(this.phase === 'running');
-  readonly warnings: string[] = $derived([...this.trouble, ...this.notes, ...this.session.warnings]);
+  /** True while a job runs or folders are read. Only one of them happens at a time. */
+  readonly busy: boolean = $derived(this.running || this.loading);
+  /** True while the settings are on their way. Changing them now would be for nothing. */
+  readonly starting: boolean = $derived(this.loading && !this.settingsLoaded);
+  readonly warnings: string[] = $derived([...this.notes, ...this.session.warnings]);
   /** Why nothing can be generated now, or null. */
   readonly blocked: string | null = $derived.by(() => {
     if (this.loading) return 'Reading the game’s folders.';
@@ -66,7 +82,10 @@ export class App {
 
   private settingsFolder: string | null = null;
   /** Files opened with Browse, by the id they were given. */
-  private opened = new Map<number, string>();
+  private openedFiles = new Map<number, string>();
+  /** What is saved in place of options that are not valid. */
+  private validOptions = defaultOptions();
+  private listening: Promise<unknown> | undefined;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private pathRequest = 0;
 
@@ -74,19 +93,24 @@ export class App {
 
   async load() {
     await this.reading(async () => {
-      await Promise.all([
-        this.backend.on('progress', (progress) => this.onProgress(progress)),
-        this.backend.on('finished', (finished) => this.onFinished(finished)),
-        this.backend.on('sessionProgress', (progress) => (this.opening = progress)),
-      ]);
+      await (this.listening ??= this.listen());
       const { settings, session, notes } = await this.backend.load();
       this.settingsFolder = settings.gameFolder;
       this.theme = settings.theme;
-      this.options = roundOptions(settings.options);
+      this.options = this.validOptions = roundOptions(settings.options);
       this.saveTo = settings.saveTo;
       this.notes = notes;
-      this.session = session;
+      this.settingsLoaded = true;
+      await this.replaceSession(session);
     });
+  }
+
+  private listen() {
+    return Promise.all([
+      this.backend.on('progress', (progress) => this.onProgress(progress)),
+      this.backend.on('finished', (finished) => this.onFinished(finished)),
+      this.backend.on('sessionProgress', (progress) => (this.opening = progress)),
+    ]);
   }
 
   // Maps
@@ -95,29 +119,32 @@ export class App {
     if (this.running) return;
     const map = this.maps.find((m) => m.id === id);
     if (!map) return;
+    this.trouble = '';
     if (map.id !== this.selected?.id) this.backToOptions();
     this.selected = map;
     await this.updateSavePath();
   }
 
   async browse() {
-    if (this.running) return;
+    if (this.busy) return;
     await this.trying(async () => {
       const path = await this.backend.pickMapFile();
-      if (path) await this.openFile(path);
+      if (path && !this.busy) await this.openFile(path);
     });
   }
 
   async refresh() {
-    if (this.running) return;
+    if (this.busy) return;
+    if (!this.settingsLoaded) return this.load();
     await this.reading(async () => this.replaceSession(await this.backend.refresh()));
   }
 
   async changeGameFolder() {
-    if (this.running) return;
+    if (this.busy) return;
     await this.trying(async () => {
       const path = await this.backend.pickGameFolder();
-      if (!path) return;
+      // Something may have started while the dialog was open.
+      if (!path || this.busy) return;
       const previous = this.session.gameFolder;
       await this.reading(async () => {
         const chosen = await this.backend.setGameFolder(path);
@@ -127,8 +154,8 @@ export class App {
           await this.replaceSession(chosen);
           return;
         }
-        this.trouble = [`${path} is not a Garry's Mod folder.`];
         await this.replaceSession(previous === null ? chosen : await this.backend.setGameFolder(previous));
+        this.trouble = `${path} is not a Garry's Mod folder.`;
       });
     });
   }
@@ -156,6 +183,7 @@ export class App {
   }
 
   async setSaveTo(saveTo: SaveTo) {
+    this.trouble = '';
     this.saveTo = saveTo;
     this.saveSoon();
     await this.updateSavePath();
@@ -164,7 +192,7 @@ export class App {
   async chooseSaveFolder() {
     await this.trying(async () => {
       const folder = await this.backend.pickFolder();
-      if (folder) await this.setSaveTo({ folder });
+      if (folder && !this.running) await this.setSaveTo({ folder });
     });
   }
 
@@ -187,17 +215,20 @@ export class App {
   }
 
   async generateFromAllGround() {
+    if (this.blocked !== null) return;
     this.setOption('seedAllWalkable', true);
     await this.generate();
   }
 
+  /** Stops the job, or the reading of the folders. Either says itself when it has stopped. */
   async cancel() {
-    if (!this.running || this.cancelling) return;
+    if (!this.busy || this.cancelling) return;
     this.cancelling = true;
     try {
       await this.backend.cancel();
-    } catch {
+    } catch (failure) {
       this.cancelling = false;
+      this.trouble = messageOf(failure);
     }
   }
 
@@ -218,17 +249,16 @@ export class App {
     if (this.saveTimer === undefined) return;
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
-    if (Object.keys(this.problems).length > 0) return;
     const settings: Settings = {
       gameFolder: this.settingsFolder,
       theme: this.theme,
-      options: this.options,
+      options: this.validOptions,
       saveTo: this.saveTo,
     };
     try {
       await this.backend.saveSettings(settings);
     } catch (failure) {
-      this.trouble = [`The settings could not be saved: ${messageOf(failure)}`];
+      this.trouble = `The settings could not be saved: ${messageOf(failure)}`;
     }
   }
 
@@ -257,25 +287,36 @@ export class App {
   private changeOptions(options: Options) {
     if (this.running) return;
     this.options = options;
+    if (Object.keys(this.problems).length === 0) this.validOptions = options;
     this.notice = '';
     this.saveSoon();
   }
 
   private saveSoon() {
+    // Before they are loaded, what is on screen is the defaults and not the person's own.
+    if (!this.settingsLoaded) return;
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => void this.flush(), SAVE_DELAY);
   }
 
   private async updateSavePath() {
     const request = ++this.pathRequest;
-    const path = this.selected ? await this.backend.savePath(this.selected.id, this.saveTo).catch(() => null) : null;
+    let path: string | null = null;
+    let trouble = '';
+    try {
+      if (this.selected) path = await this.backend.savePath(this.selected.id, this.saveTo);
+    } catch (failure) {
+      trouble = messageOf(failure);
+    }
     // A later choice may have been answered first.
-    if (request === this.pathRequest) this.savePath = path;
+    if (request !== this.pathRequest) return;
+    this.savePath = path;
+    if (trouble) this.trouble = trouble;
   }
 
   private async openFile(path: string) {
     const map = await this.backend.addMapFile(path);
-    this.opened.set(map.id, path);
+    this.openedFiles.set(map.id, path);
     this.session = { ...this.session, maps: [map, ...this.maps.filter((m) => m.id !== map.id)] };
     await this.select(map.id);
   }
@@ -283,14 +324,15 @@ export class App {
   /** Takes a new list of maps, whose ids may differ, and finds the selected one in it. */
   private async replaceSession(session: SessionView) {
     const was = this.selected;
-    const file = was ? this.opened.get(was.id) : undefined;
-    this.opened.clear();
+    const file = was ? this.openedFiles.get(was.id) : undefined;
+    this.openedFiles.clear();
     this.session = session;
+    this.opened = true;
     this.selected = null;
     const same = was && session.maps.find((m) => m.name === was.name && m.group === was.group);
     if (same) {
       this.selected = same;
-      if (file !== undefined) this.opened.set(same.id, file);
+      if (file !== undefined) this.openedFiles.set(same.id, file);
       await this.updateSavePath();
     } else {
       this.savePath = null;
@@ -301,18 +343,28 @@ export class App {
 
   private async reading(work: () => Promise<void>) {
     this.loading = true;
+    this.loadCancelled = false;
+    this.cancelling = false;
     this.opening = null;
-    await this.trying(work);
+    await this.trying(async () => {
+      try {
+        await work();
+      } catch (failure) {
+        if (!wasCancelled(failure)) throw failure;
+        this.loadCancelled = !this.opened;
+      }
+    });
     this.loading = false;
+    this.cancelling = false;
     this.opening = null;
   }
 
   private async trying(work: () => Promise<void>) {
-    this.trouble = [];
+    this.trouble = '';
     try {
       await work();
     } catch (failure) {
-      this.trouble = [messageOf(failure)];
+      this.trouble = messageOf(failure);
     }
   }
 }

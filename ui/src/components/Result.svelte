@@ -35,7 +35,7 @@
   <div class="lines error">
     <p>{app.error.message}</p>
     {#if canUseAllGround}
-      <button onclick={() => app.generateFromAllGround()}>Generate from all walkable ground</button>
+      <button disabled={app.blocked !== null} onclick={() => app.generateFromAllGround()}>Generate from all walkable ground</button>
     {/if}
   </div>
 {:else if summary}
@@ -49,13 +49,14 @@
     <div class="rest">
       {#if summary.backup}<p>Previous file kept as {fileNameOf(summary.backup)}</p>{/if}
       {#if summary.startedFrom}<p>Started from {summary.startedFrom} (the map has no info_player_start)</p>{/if}
+      {#if summary.removedAreas > 0}<p>{count(summary.removedAreas, 'tiny area')} removed</p>{/if}
       <p>{solidProps(summary.props)}</p>
       {#if summary.skipped.length > 0}
         <Details line={skipped(summary.skipped)}>
           <table>
             <thead><tr><th>Model</th><th>Reason</th><th class="number">Count</th></tr></thead>
             <tbody>
-              {#each summary.skipped as { model, reason, count: n } (model + reason)}
+              {#each summary.skipped as { model, reason, count: n }, i (i)}
                 <tr><td>{model}</td><td>{reason}</td><td class="number">{count(n)}</td></tr>
               {/each}
             </tbody>

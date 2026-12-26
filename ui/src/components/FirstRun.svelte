@@ -8,12 +8,12 @@
 <div class="missing">
   <h2>Garry's Mod was not found.</h2>
   <p>Choose the GarrysMod folder inside your Steam library.</p>
-  <button onclick={() => app.changeGameFolder()}>Choose folder…</button>
+  <button disabled={app.busy} onclick={() => app.changeGameFolder()}>Choose folder…</button>
   {#if app.session.lookedIn.length > 0}
     <div class="places">
       <Details line="Where I looked">
         <ul>
-          {#each app.session.lookedIn as place (place)}<li>{#each place.split(/(?<=[\\/])/) as part, i (i)}{part}<wbr />{/each}</li>{/each}
+          {#each app.session.lookedIn as place, at (at)}<li>{#each place.split(/(?<=[\\/])/) as part, i (i)}{part}<wbr />{/each}</li>{/each}
         </ul>
       </Details>
     </div>

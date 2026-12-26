@@ -9,7 +9,7 @@ const session = (over: Partial<SessionView> = {}): SessionView => ({
   gameFolder: 'D:\\GarrysMod', lookedIn: [], maps: [map(1, 'gm_construct'), map(2, 'gm_flatgrass')], warnings: [], otherGames: [], ...over,
 });
 const summary: Summary = {
-  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null,
+  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, removedAreas: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null,
   props: [0, 0, 0], skipped: [], warnings: [], preview: [], bounds: [0, 0, 1, 1],
 };
 
@@ -69,7 +69,9 @@ describe('starting', () => {
     app = new App(backend);
     await app.load();
     expect(app.loading).toBe(false);
-    expect(app.warnings).toContain('The settings folder could not be read.');
+    expect(app.trouble).toBe('The settings folder could not be read.');
+    expect(app.warnings).toEqual([]);
+    expect(app.opened).toBe(false);
   });
   it('shows notes about settings with the warnings', async () => {
     backend.loaded = { ...backend.loaded, notes: ['a'], session: session({ warnings: ['b'] }) };
@@ -190,14 +192,10 @@ describe('options', () => {
     expect([app.options.sniperSpots, app.options.encounterSpots]).toEqual([false, false]);
     expect(app.problems).toEqual({});
   });
-  it('are saved, unless one is not valid', async () => {
+  it('are saved', async () => {
     app.setOption('height', 72);
     await app.flush();
     expect(backend.saved.at(-1)?.options.height).toBe(72);
-    const saves = backend.saved.length;
-    app.setOption('height', NaN);
-    await app.flush();
-    expect(backend.saved).toHaveLength(saves);
   });
   it('cycle the theme and remember it', async () => {
     const seen = [1, 2, 3].map(() => { app.cycleTheme(); return app.theme; });
@@ -232,7 +230,7 @@ describe('folders and files', () => {
     await app.changeGameFolder();
     expect(backend.folders).toEqual(['C:\\Windows', 'D:\\GarrysMod']);
     expect(app.maps).toHaveLength(2);
-    expect(app.warnings[0]).toBe("C:\\Windows is not a Garry's Mod folder.");
+    expect(app.trouble).toBe("C:\\Windows is not a Garry's Mod folder.");
   });
   it('saves to a chosen folder', async () => {
     await app.select(1);
@@ -240,5 +238,132 @@ describe('folders and files', () => {
     await app.chooseSaveFolder();
     expect(app.saveTo).toEqual({ folder: 'E:\\navs' });
     expect(app.savePath).toBe('E:\\navs\\1.nav');
+  });
+});
+
+describe('before the settings are known', () => {
+  /** Lets the test decide when loading ends. */
+  function slowly() {
+    let end!: (loaded: Loaded) => void;
+    let fail!: (why: unknown) => void;
+    backend.load = () => new Promise((done, failed) => { end = done; fail = failed; });
+    app = new App(backend);
+    const loading = app.load();
+    return { loading, end: () => end(backend.loaded), fail: (why: unknown) => fail(why) };
+  }
+  const touchEverything = async () => {
+    app.cycleTheme();
+    app.setPreset('full');
+    await app.setSaveTo('besideMap');
+    await app.flush();
+  };
+
+  it('saves nothing while they load', async () => {
+    const { loading, end } = slowly();
+    await Promise.resolve();
+    expect(app.starting).toBe(true);
+    await touchEverything();
+    end();
+    await loading;
+    await app.flush();
+    expect(backend.saved).toEqual([]);
+    expect([app.starting, app.preset, app.theme]).toEqual([false, 'meshOnly', 'system']);
+  });
+  it('saves nothing after they could not be loaded', async () => {
+    const { loading, fail } = slowly();
+    await Promise.resolve();
+    await Promise.resolve();
+    fail('No.');
+    await loading;
+    await touchEverything();
+    expect(backend.saved).toEqual([]);
+  });
+  it('loads them when a refresh is asked for after that', async () => {
+    const load = backend.load;
+    backend.load = async () => { throw 'No.'; };
+    app = new App(backend);
+    await app.load();
+    backend.load = load;
+    backend.loaded.settings.theme = 'dark';
+    await app.refresh();
+    expect([app.theme, app.opened, app.trouble]).toEqual(['dark', true, '']);
+    app.cycleTheme();
+    await app.flush();
+    expect(backend.saved).toHaveLength(1);
+  });
+});
+
+describe('cancelling while the maps are read', () => {
+  const cancelled = { kind: 'cancelled', message: 'Cancelled.' };
+
+  it('says so when there was nothing before', async () => {
+    let fail!: (why: unknown) => void;
+    backend.load = () => new Promise((_, failed) => { fail = failed; });
+    app = new App(backend);
+    const loading = app.load();
+    await app.cancel();
+    await app.cancel();
+    expect(backend.cancels).toBe(1);
+    expect(app.cancelling).toBe(true);
+    fail(cancelled);
+    await loading;
+    expect([app.loading, app.cancelling, app.opened, app.trouble]).toEqual([false, false, false, '']);
+    expect(app.loadCancelled).toBe(true);
+  });
+  it('keeps the maps there were', async () => {
+    await app.select(2);
+    for (const again of [() => app.refresh(), () => app.changeGameFolder()]) {
+      backend.picked = 'E:\\Other';
+      backend.refresh = backend.setGameFolder = async () => { throw cancelled; };
+      await again();
+      expect(app.maps).toHaveLength(2);
+      expect(app.selected?.id).toBe(2);
+      expect([app.trouble, app.loadCancelled]).toEqual(['', false]);
+    }
+  });
+});
+
+describe('what goes wrong is said', () => {
+  it('when a file cannot be opened', async () => {
+    backend.picked = 'C:\\notes.bsp';
+    backend.addMapFile = async () => { throw { kind: 'failed', message: 'That is not a map.' }; };
+    await app.browse();
+    expect(app.trouble).toBe('That is not a map.');
+    await app.select(1);
+    expect(app.trouble).toBe('');
+  });
+  it('when there is no telling where to save', async () => {
+    backend.savePath = async () => { throw 'The drive is gone.'; };
+    await app.select(1);
+    expect(app.trouble).toBe('The drive is gone.');
+    expect(app.savePath).toBeNull();
+  });
+  it('when cancelling fails', async () => {
+    await app.select(1);
+    await app.generate();
+    backend.cancel = async () => { throw 'No answer.'; };
+    await app.cancel();
+    expect([app.trouble, app.cancelling]).toEqual(['No answer.', false]);
+  });
+});
+
+it('saves the rest beside an option that is not valid, with the last good options', async () => {
+  app.setOption('height', 72);
+  app.setOption('height', NaN);
+  app.cycleTheme();
+  await app.flush();
+  expect(backend.saved).toHaveLength(1);
+  expect(backend.saved[0]).toMatchObject({ theme: 'light', options: { height: 72 } });
+});
+
+describe('a job that starts while a dialog is open', () => {
+  it.each(['browse', 'changeGameFolder', 'chooseSaveFolder'] as const)('makes %s do nothing', async (action) => {
+    await app.select(1);
+    const pick = async () => { await app.generate(); return 'E:\\x.bsp'; };
+    backend.pickMapFile = backend.pickGameFolder = backend.pickFolder = pick;
+    await app[action]();
+    expect(app.selected?.id).toBe(1);
+    expect(backend.folders).toEqual([]);
+    expect(app.saveTo).toBe('gameMaps');
   });
 });

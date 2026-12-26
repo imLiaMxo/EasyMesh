@@ -1,4 +1,5 @@
-// What the Advanced section shows, in order.
+// What the Advanced section shows, in order. Generation does not read the jump
+// height, so that one is only in the settings file.
 
 import type { NumberKey, SwitchKey } from './options';
 
@@ -40,7 +41,6 @@ export const GROUPS: { title: string; note?: string; fields: Field[] }[] = [
       number('height', 'Height'),
       number('crouchHeight', 'Height when crouched'),
       number('stepHeight', 'Step height'),
-      number('jumpHeight', 'Jump height'),
       number('jumpCrouchHeight', 'Crouch-jump height'),
       number('deathDrop', 'Deadly drop'),
     ],

@@ -14,14 +14,14 @@
     {#if app.session.gameFolder}
       <span class="muted label">Game folder</span>
       <PathText text={app.session.gameFolder} />
-    {:else if !app.loading}
+    {:else if app.opened && !app.loading}
       <span class="muted">No game folder</span>
     {/if}
     {#if app.session.gameFolder}
-      <button class="text" disabled={app.running || app.loading} onclick={() => app.changeGameFolder()}>Change</button>
+      <button class="text" disabled={app.busy} onclick={() => app.changeGameFolder()}>Change</button>
     {/if}
   </div>
-  <button class="text" title="Switch between System, Light and Dark" onclick={() => app.cycleTheme()}>
+  <button class="text" disabled={app.starting} title="Switch between System, Light and Dark" onclick={() => app.cycleTheme()}>
     Theme: {THEMES[app.theme]}
   </button>
 </header>

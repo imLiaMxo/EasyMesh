@@ -25,7 +25,7 @@
   {#if app.savePath}
     <PathText text={app.savePath} />
   {:else}
-    <p class="muted">{app.selected ? 'This map has no such folder.' : 'The path is shown once a map is chosen.'}</p>
+    <p class="muted">{app.selected ? 'There is no path for this choice.' : 'The path is shown once a map is chosen.'}</p>
   {/if}
   <p class="small muted">A file that is already there is kept as a dated copy.</p>
 </div>

@@ -13,6 +13,11 @@
     return () => clearInterval(timer);
   });
 
+  // Generate and Cancel take each other's place, so the second click of a double
+  // click could undo the first.
+  const start = (event: MouseEvent) => event.detail < 2 && app.generate();
+  const stop = (event: MouseEvent) => event.detail < 2 && app.cancel();
+
   const line = $derived.by(() => {
     const parts = app.progress ? [STAGE_NAMES[app.progress.stage], progressCount(app.progress)] : ['Starting'];
     return [...parts, duration((now - app.startedAt) / 1000)].filter(Boolean).join(' · ');
@@ -33,15 +38,14 @@
       <div style:width={share === null ? null : `${share * 100}%`}></div>
     </div>
     <span class="line">{line}</span>
-    <!-- A double click on Generate must not land here as well. -->
-    <button disabled={app.cancelling} onclick={(e) => e.detail < 2 && app.cancel()}>{app.cancelling ? 'Cancelling' : 'Cancel'}</button>
+    <button disabled={app.cancelling} onclick={stop}>{app.cancelling ? 'Cancelling' : 'Cancel'}</button>
   {:else if app.phase === 'idle'}
     <span class="line muted">{app.blocked ?? app.notice}</span>
-    <button class="primary" disabled={app.blocked !== null} onclick={() => app.generate()}>Generate</button>
+    <button class="primary" disabled={app.blocked !== null} onclick={start}>Generate</button>
   {:else}
     <button class="text back" onclick={() => app.backToOptions()}>Back to options</button>
-    <span class="line"></span>
-    <button disabled={app.blocked !== null} onclick={() => app.generate()}>Generate again</button>
+    <span class="line muted">{app.blocked ?? ''}</span>
+    <button disabled={app.blocked !== null} onclick={start}>Generate again</button>
   {/if}
 </footer>
 
