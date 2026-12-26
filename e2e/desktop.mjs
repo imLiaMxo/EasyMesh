@@ -47,7 +47,8 @@ export function startDesktop() {
   const tell = async (...command) => {
     child.stdin.write(`${command.join('\t')}\n`);
     const { value } = await answers.next();
-    if (value !== 'ok') throw new Error(`${command[0]}: ${value}`);
+    if (!/^ok\b/.test(value)) throw new Error(`${command[0]}: ${value}`);
+    return value.slice(3);
   };
   return {
     tell,

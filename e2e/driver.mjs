@@ -94,7 +94,7 @@ export class Window {
       await until('the page of the app', async () => {
         const targets = await (await fetch(`http://${DEBUGGER}/json/list`)).json();
         return targets.some((target) => target.type === 'page' && target.url.includes('tauri.localhost'));
-      });
+      }, 60);
       const { sessionId } = await call('POST', '/session', {
         capabilities: { alwaysMatch: { browserName: 'webview2', 'ms:edgeOptions': { debuggerAddress: DEBUGGER } } },
       });

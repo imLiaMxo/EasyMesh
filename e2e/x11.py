@@ -101,6 +101,10 @@ def type_in(title, text):
     time.sleep(0.2)
     for char in text:
         press(ord(char))
+        if char == "/":
+            # The dialog reads the folder and completes what is typed. If it does so
+            # between two letters, the result is neither.
+            time.sleep(0.3)
     time.sleep(0.5)
     press(RETURN)
 

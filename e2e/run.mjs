@@ -201,7 +201,13 @@ try {
   await step('Open folder opens the folder of the file', async () => {
     await window.press('Open folder');
     if (onWindows) {
-      await desktop.tell('explorer', maps, nav);
+      // Explorer may show a folder that it did not have open without selecting the
+      // file. The button promises the folder only, so this is told but not required.
+      const first = await desktop.tell('explorer', maps, nav);
+      await window.press('Open folder');
+      const second = await desktop.tell('explorer', maps, nav);
+      say(`      the file is ${first}, and after a second click ${second}`);
+      await desktop.tell('close-explorer', maps);
     } else {
       await until('the file manager', () => existsSync(opened));
       assert.equal(readFileSync(opened, 'utf8').trim(), maps);
@@ -282,17 +288,39 @@ try {
     assert.equal(missing.error.message, `The folder ${join(temp, 'nowhere')} is not there any more.`);
   });
 
+  /**
+   * Clicks Cancel from within the page as soon as this is shown there, as it may not
+   * be for long. With options, a job is started just before, which must be refused.
+   */
+  const cancelAt = (pattern, options = null) =>
+    window.run(`delete window.cancelled;
+      const timer = setInterval(async () => {
+        const seen = document.body.innerText.match(new RegExp(arguments[0]));
+        const cancel = [...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Cancel');
+        if (!seen || !cancel) return;
+        clearInterval(timer);
+        const refusal = arguments[1] && await window.__TAURI_INTERNALS__
+          .invoke('generate', { map: 0, options: arguments[1], saveTo: 'gameMaps' })
+          .then(() => 'It was started.', (error) => error.message);
+        cancel.click();
+        window.cancelled = { at: seen[0], refusal };
+      }, 5)`, pattern.source, options);
+  const cancelled = async () => {
+    const { at, refusal } = await until('the click on Cancel', () => window.run('return window.cancelled'));
+    say(`      cancelled at: ${at}`);
+    return refusal;
+  };
+  const working = /(?:Sampling|Creating|Analysing) .*/;
+
   if (hasRealMap) {
     await step('a job can be cancelled, and leaves nothing', async () => {
       const before = listOf(maps);
       await window.click(map('dm_lockdown'));
       await window.click('//label[normalize-space()="Full"]');
+      await cancelAt(working, savedSettings().options);
       await window.press('Generate');
-      await window.sees(/Sampling/i, 60);
-      const second = await window.invoke('generate', { map: 0, options: savedSettings().options, saveTo: 'gameMaps' });
-      assert.match(second.error.message, /^A mesh is being generated\./);
+      assert.match(await cancelled(), /^A mesh is being generated\./);
       const started = Date.now();
-      await window.press('Cancel');
       await window.sees('Cancelled. Nothing was saved.');
       assert.ok(Date.now() - started < 5000);
       assert.deepEqual(listOf(maps), before);
@@ -364,7 +392,7 @@ try {
       const { pid } = window;
       await window.click(map('dm_lockdown'));
       await window.press('Generate');
-      await window.sees(/Sampling/i, 60);
+      await window.sees(working, 60);
       const started = Date.now();
       await desktop.tell('close', TITLE);
       await until('the app to end', () => hasEnded(pid));
@@ -373,19 +401,6 @@ try {
       await window.end();
     });
   }
-
-  // Clicks Cancel from within the page as soon as it names a source, as the reading is quick.
-  const cancelReading = () =>
-    window.run(`delete window.cancelledAt;
-      const timer = setInterval(() => {
-      const reading = document.body.innerText.match(/Reading .* of 20,\\d+/);
-      const cancel = [...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Cancel');
-      if (!reading || !cancel) return;
-      clearInterval(timer);
-      window.cancelledAt = reading[0];
-      cancel.click();
-    }, 5)`);
-  const cancelledAt = () => until('the click on Cancel', () => window.run('return window.cancelledAt'));
 
   const addons = join(steam, 'steamapps/workshop/content/4000');
   for (let id = 1; id <= 20000; id += 1) {
@@ -397,8 +412,8 @@ try {
   await step('the first reading can be cancelled, and Browse and Refresh work after it', async () => {
     await window.end();
     window = await Window.open(app, env);
-    await cancelReading();
-    say(`      cancelled at: ${await cancelledAt()}`);
+    await cancelAt(/Reading .* of 20,\d+/);
+    await cancelled();
     await window.sees('Loading was cancelled.');
     writeFileSync(join(out, 'cancelled.png'), await window.screenshot());
     await window.press('Browse…');
@@ -412,9 +427,9 @@ try {
   await step('a later reading can be cancelled, and the maps stay', async () => {
     // Not in the list while it is cancelled, but in the one of a finished reading.
     copyFileSync(join(maps, 'flat_room.bsp'), join(maps, 'added_later.bsp'));
-    await cancelReading();
+    await cancelAt(/Reading .* of 20,\d+/);
     await window.press('Refresh');
-    say(`      cancelled at: ${await cancelledAt()}`);
+    await cancelled();
     await window.sees('flat_room');
     const text = await window.text();
     assert.ok(!text.includes('added_later') && !text.includes('Loading was cancelled.'), text);

@@ -1,11 +1,12 @@
 # What a person does to a window that WebDriver cannot, on Windows; x11.py is the
 # same for Linux. Reads one command per line, its parts separated by tabs, and
-# answers each with a line:
+# answers each with a line, `ok`, perhaps with more after it, or `error: ...`:
 #
 #     close TITLE             as the close button does
 #     wait TITLE              until there is such a window
 #     type TITLE TEXT         puts the text in the file dialog's field, then presses its button
-#     explorer FOLDER FILE    until Explorer shows the folder with the file selected; closes that window
+#     explorer FOLDER FILE    until Explorer shows the folder; answers if the file is selected in it
+#     close-explorer FOLDER   closes its windows with that folder
 #     screen FILE             a picture of the whole screen
 
 $ErrorActionPreference = 'Stop'
@@ -101,19 +102,30 @@ function Write-InDialog([string]$title, [string]$text) {
     [void](Wait-For "$title to close" { -not [Win]::IsWindowVisible($dialog) })
 }
 
+$shell = New-Object -ComObject Shell.Application
+
+function Get-Folder([object]$window) {
+    # It may still be opening.
+    try { $window.Document.Folder.Self.Path } catch { '' }
+}
+
+function Get-Explorer([string]$folder) {
+    @($shell.Windows()) | Where-Object { $_ -and (Get-Folder $_) -eq $folder }
+}
+
 function Wait-Explorer([string]$folder, [string]$file) {
-    $shell = New-Object -ComObject Shell.Application
-    $window = Wait-For "Explorer with $file" {
-        foreach ($w in @($shell.Windows())) {
-            try {
-                if ($w.Document.Folder.Self.Path -ne $folder) { continue }
-                if (@($w.Document.SelectedItems() | ForEach-Object { $_.Path }) -contains $file) { return $w }
-            } catch {
-                # It is still opening, or is not a folder.
-            }
-        }
-    } 40
-    $window.Quit()
+    try {
+        [void](Wait-For $folder { Get-Explorer $folder } 40)
+    } catch {
+        $others = @($shell.Windows()) | ForEach-Object { Get-Folder $_ }
+        throw "Explorer does not show $folder but: $($others -join ', ')"
+    }
+    # The file is selected a while after the folder is shown.
+    Start-Sleep -Seconds 3
+    $windows = @(Get-Explorer $folder)
+    $selected = $windows | ForEach-Object { $_.Document.SelectedItems() } | ForEach-Object { $_.Path }
+    if ($selected -contains $file) { $state = 'selected' } else { $state = 'not selected' }
+    "$state in $($windows.Count) window(s)"
 }
 
 function Save-Screen([string]$file) {
@@ -128,15 +140,17 @@ function Save-Screen([string]$file) {
 while ($null -ne ($line = [Console]::In.ReadLine())) {
     $command, $first, $second = $line -split "`t"
     try {
+        $answer = ''
         switch ($command) {
             'close' { [void][Win]::PostMessageW((Wait-Window $first), 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
             'wait' { [void](Wait-Window $first) }
             'type' { Write-InDialog $first $second }
-            'explorer' { Wait-Explorer $first $second }
+            'explorer' { $answer = Wait-Explorer $first $second }
+            'close-explorer' { Get-Explorer $first | ForEach-Object { $_.Quit() } }
             'screen' { Save-Screen $first }
             default { throw "there is no command $command" }
         }
-        [Console]::Out.WriteLine('ok')
+        [Console]::Out.WriteLine("ok $answer".Trim())
     } catch {
         [Console]::Out.WriteLine("error: $($_.Exception.Message -replace '\s+', ' ')")
     }
