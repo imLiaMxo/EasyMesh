@@ -54,7 +54,8 @@ pub enum SkipReason {
     #[error("no usable collision pieces")]
     NoUsablePieces,
     /// The model or collision file is there, but the folder or archive that has
-    /// it could not deliver it. Holds which file and why.
+    /// it could not deliver it, or failed so often before that it was not asked.
+    /// Holds which file and why.
     #[error("{0}")]
     ContentUnreadable(String),
     #[error("its position, angles or scale are not usable")]

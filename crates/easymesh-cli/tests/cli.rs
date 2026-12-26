@@ -583,12 +583,12 @@ fn damaged_models_are_counted_and_warned_about() {
 }
 
 /// The data of the archive is gone, so no model in it can be read, and after
-/// enough failures the rest are not tried.
+/// enough failures it is not asked for the rest.
 #[test]
-fn props_left_out_at_a_limit_are_counted_and_warned_about() {
+fn a_source_that_keeps_failing_is_named_in_a_warning() {
     let mut map = flat_room();
     let mut files = Vec::new();
-    for i in 0..70 {
+    for i in 0..10 {
         let path = format!("models/easymesh_test/gone{i:02}.mdl");
         map = static_prop(map, &path);
         files.push((path, vec![1; 8]));
@@ -603,21 +603,44 @@ fn props_left_out_at_a_limit_are_counted_and_warned_about() {
     let (stdout, stderr) = generate(&dir, &["--game", GAME]);
     assert_eq!(
         stdout[2..],
-        [
-            "skipped: 64 props across 64 models (run \"easymesh-cli props\" for the list)",
-            "left out: 6 props (limits reached; see warnings)",
-        ]
+        ["skipped: 10 props across 10 models (run \"easymesh-cli props\" for the list)",]
     );
-    let warning = "warning: 6 props were left out, because 64 files with models could not be \
-                   read and no more were tried";
-    assert_eq!(stderr, [warning]);
+    let warning = "warning: garrysmod_dir.vpk was not asked for more files after 8 failed reads; \
+                   the first was: ";
+    assert!(stderr[0].starts_with(warning), "{stderr:?}");
+    assert_eq!(stderr.len(), 1);
     let listed = succeed(&dir, &["props", "room.bsp", "--game", GAME]);
     assert_eq!(
         listed.lines().last(),
-        Some("70 models, 70 placements: 0 ok, 64 skipped, 6 left out")
+        Some("10 models, 10 placements: 0 ok, 10 skipped, 0 left out")
     );
-    assert!(listed.contains("\tleft out (see warnings)\t"), "{listed}");
     assert!(listed.contains("\tcould not be read: "), "{listed}");
+}
+
+/// The limit is on how many files are looked for, found or not.
+#[test]
+fn props_left_out_at_a_limit_are_counted_and_warned_about() {
+    let map = (0..16_390).fold(flat_room(), |map, i| {
+        static_prop(map, &format!("models/easymesh_test/{i}.mdl"))
+    });
+    let dir = dir_with(map);
+    let (stdout, stderr) = generate(&dir, &["--no-game"]);
+    assert_eq!(
+        stdout[2..],
+        [
+            "skipped: 16384 props across 16384 models (run \"easymesh-cli props\" for the list)",
+            "left out: 6 props (limits reached; see warnings)",
+        ]
+    );
+    let warning = "warning: 6 props were left out, because the props of this map need more model \
+                   files than is allowed";
+    assert_eq!(stderr.last().map(String::as_str), Some(warning));
+    let listed = succeed(&dir, &["props", "room.bsp", "--no-game"]);
+    assert_eq!(
+        listed.lines().last(),
+        Some("16390 models, 16390 placements: 0 ok, 16384 skipped, 6 left out")
+    );
+    assert!(listed.contains("\tleft out (see warnings)\t"));
 }
 
 #[test]
