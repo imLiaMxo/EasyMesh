@@ -9,6 +9,8 @@ import { appPid, hasEnded, killTree, onWindows } from './desktop.mjs';
 const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
 const PORT = Number(process.env.E2E_PORT ?? 4444);
 const SERVER = `http://127.0.0.1:${PORT}`;
+/** Where WebView2 can be watched and worked. */
+const DEBUGGER = `127.0.0.1:${PORT + 1}`;
 
 async function call(method, path, body) {
   const response = await fetch(`${SERVER}${path}`, {
@@ -44,20 +46,23 @@ export async function until(what, ask, seconds = 20) {
   throw new Error(`waited ${seconds} s for: ${what}${last ? ` (${last.message})` : ''}`);
 }
 
-/** Starts tauri-driver. The app gets its environment from it. */
-export async function startDriver(env, nativeDriver) {
-  const installed = join(homedir(), '.cargo/bin', onWindows ? 'tauri-driver.exe' : 'tauri-driver');
-  const args = ['--port', String(PORT), '--native-port', String(PORT + 1)];
-  if (nativeDriver) args.push('--native-driver', nativeDriver);
+/** Starts what drives the web view. */
+export async function startDriver(env, log) {
+  const installed = join(homedir(), '.cargo/bin/tauri-driver');
+  const linux = existsSync(installed) ? installed : 'tauri-driver';
+  const [program, ...args] = onWindows
+    ? [process.env.E2E_NATIVE_DRIVER ?? 'msedgedriver.exe', `--port=${PORT}`, `--log-path=${log}`]
+    : [linux, '--port', String(PORT), '--native-port', String(PORT + 1)];
   // Its own process group, so that the native driver under it ends with it.
-  const driver = spawn(existsSync(installed) ? installed : 'tauri-driver', args, {
+  const driver = spawn(program, args, {
+    // tauri-driver gives its environment to the app.
     env: { ...process.env, ...env },
     stdio: ['ignore', 'inherit', 'inherit'],
     detached: !onWindows,
   });
   const stop = () => killTree(driver.pid);
   try {
-    await until('tauri-driver', () => call('GET', '/status'));
+    await until('the driver', () => call('GET', '/status'));
   } catch (error) {
     stop();
     throw error;
@@ -67,11 +72,38 @@ export async function startDriver(env, nativeDriver) {
 
 /** The app in its window. */
 export class Window {
-  static async open(application) {
+  static async open(application, env) {
+    if (onWindows) return Window.attach(application, env);
     const { sessionId } = await call('POST', '/session', {
       capabilities: { alwaysMatch: { 'tauri:options': { application } } },
     });
     return new Window(sessionId, appPid());
+  }
+
+  /**
+   * Starts the app and connects to it. The driver could start it, as on Linux, but
+   * then tells WebView2 how to be reached in the environment only, which WebView2
+   * does not heed in an app that runs as administrator, as all do on GitHub.
+   */
+  static async attach(application, env) {
+    const app = spawn(application, [], {
+      env: { ...process.env, ...env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT + 1}` },
+      stdio: 'ignore',
+    });
+    try {
+      await until('the page of the app', async () => {
+        const targets = await (await fetch(`http://${DEBUGGER}/json/list`)).json();
+        return targets.some((target) => target.type === 'page' && target.url.includes('tauri.localhost'));
+      });
+      const { sessionId } = await call('POST', '/session', {
+        capabilities: { alwaysMatch: { browserName: 'webview2', 'ms:edgeOptions': { debuggerAddress: DEBUGGER } } },
+      });
+      return new Window(sessionId, app.pid);
+    } catch (error) {
+      error.message += app.exitCode === null ? '; the app runs' : `; the app ended with ${app.exitCode}`;
+      error.pid = app.pid;
+      throw error;
+    }
   }
 
   constructor(id, pid) {

@@ -7,7 +7,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hasEnded, onWindows, startDesktop } from './desktop.mjs';
+import { hasEnded, killTree, onWindows, startDesktop, webViewCommands } from './desktop.mjs';
 import { Window, startDriver, until } from './driver.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -92,10 +92,37 @@ const themeButton = '//button[starts-with(normalize-space(), "Theme:")]';
 const info = (nav) => execFileSync(cli, ['info', nav], quiet);
 const listOf = (folder) => readdirSync(folder).sort();
 
+/** Writes down what there is to see when something went wrong. */
+async function tellFailure(name, error) {
+  say(`\n${error.stack}\n`);
+  if (window) {
+    say(`The window shows:\n${await window.text().catch((e) => e.message)}\n`);
+    await window.screenshot().then((png) => writeFileSync(join(out, `${name}.png`), png)).catch(() => {});
+  }
+  // The other picture will do if this fails.
+  await desktop.screen(join(out, `${name}-screen.png`)).catch(() => {});
+  if (error.pid) {
+    say(`The web view of the app:\n${webViewCommands()}`);
+    killTree(error.pid);
+  }
+}
+
+// For CI, where a run takes long: says all that is wrong, not only what is first.
+const keepGoing = process.argv.includes('--keep-going');
 let passed = 0;
+let failed = 0;
 async function step(what, work) {
   const started = Date.now();
-  await work();
+  try {
+    await work();
+  } catch (error) {
+    // Without a window there is nothing to go on with.
+    if (!keepGoing || !window) throw error;
+    failed += 1;
+    say(`FAILED  ${what}`);
+    await tellFailure(`failure-${failed}`, error);
+    return;
+  }
   passed += 1;
   say(`ok ${passed}  ${what} (${((Date.now() - started) / 1000).toFixed(1)} s)`);
 }
@@ -110,9 +137,9 @@ let stopDriver;
 let window;
 
 try {
-  stopDriver = await startDriver(env, process.env.E2E_NATIVE_DRIVER);
+  stopDriver = await startDriver(env, join(out, 'driver.log'));
   await step('the header shows the game folder and the list its maps', async () => {
-    window = await Window.open(app);
+    window = await Window.open(app, env);
     await window.sees('flat_room');
     await watchPolicy(window);
     const text = await window.text();
@@ -312,7 +339,7 @@ try {
     await window.click(themeButton);
     await until('the theme to be saved', () => savedSettings().theme === 'light');
     await window.end();
-    window = await Window.open(app);
+    window = await Window.open(app, env);
     await window.sees('Theme: Light');
     await window.sees('flat_room');
   });
@@ -331,7 +358,8 @@ try {
 
   if (hasRealMap) {
     await step('closing the window during a job stops it, and leaves nothing', async () => {
-      window = await Window.open(app);
+      await window.end();
+      window = await Window.open(app, env);
       const before = listOf(maps);
       const { pid } = window;
       await window.click(map('dm_lockdown'));
@@ -367,7 +395,8 @@ try {
   }
 
   await step('the first reading can be cancelled, and Browse and Refresh work after it', async () => {
-    window = await Window.open(app);
+    await window.end();
+    window = await Window.open(app, env);
     await cancelReading();
     say(`      cancelled at: ${await cancelledAt()}`);
     await window.sees('Loading was cancelled.');
@@ -396,15 +425,10 @@ try {
     await window.sees('Saved to');
   });
 
+  if (failed > 0) throw new Error(`${failed} steps failed, ${passed} passed`);
   say(`\n${passed} steps passed. Screenshots are in ${out}`);
 } catch (error) {
-  if (window) {
-    say(`\nThe window shows:\n${await window.text().catch((e) => e.message)}\n`);
-    await window.screenshot().then((png) => writeFileSync(join(out, 'failure.png'), png)).catch(() => {});
-    // The other picture will do if this fails.
-    await desktop.screen(join(out, 'failure-screen.png')).catch(() => {});
-  }
-  appendFileSync(join(out, 'log.txt'), `${error.stack}\n`);
+  await tellFailure('failure', error);
   throw error;
 } finally {
   await window?.end();

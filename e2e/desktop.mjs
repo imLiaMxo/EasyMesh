@@ -8,14 +8,13 @@ export const onWindows = process.platform === 'win32';
 
 const output = { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' };
 
-/** The process of the app that was started last. */
-export function appPid() {
-  if (!onWindows) return Number(execFileSync('pgrep', ['-n', '-x', 'easymesh'], output));
-  const list = execFileSync('tasklist', ['/FI', 'IMAGENAME eq easymesh.exe', '/FO', 'CSV', '/NH'], output);
-  const pids = [...list.matchAll(/^"easymesh\.exe","(\d+)"/gim)].map((m) => Number(m[1]));
-  if (pids.length !== 1) throw new Error(`the app runs ${pids.length} times`);
-  return pids[0];
-}
+/** The process of the app that was started last, on Linux. */
+export const appPid = () => Number(execFileSync('pgrep', ['-n', '-x', 'easymesh'], output));
+
+/** How the web view of the app was started, on Windows. */
+export const webViewCommands = () =>
+  execFileSync('powershell.exe', ['-NoProfile', '-Command',
+    `Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object { $_.CommandLine }`], output);
 
 export function hasEnded(pid) {
   if (!onWindows) return !existsSync(`/proc/${pid}`) || readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
