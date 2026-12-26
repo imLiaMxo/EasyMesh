@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use super::{list_index, ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use super::{check_size, list_index, ContentError, ContentPath, Source};
 use crate::bytes::{u16_at, u32_at};
 
 const SIGNATURE: u32 = 0x55AA_1234;
@@ -138,17 +138,12 @@ impl Source for VpkSource {
         self.entries.contains_key(path)
     }
 
-    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+    fn read_limited(&self, path: &ContentPath, max: u64) -> Result<Option<Vec<u8>>, ContentError> {
         let Some(entry) = self.entries.get(path) else {
             return Ok(None);
         };
         let size = entry.preload.len() as u64 + u64::from(entry.length);
-        if size > MAX_CONTENT_FILE {
-            return Err(ContentError::TooLarge {
-                source_name: self.name.clone(),
-                path: path.as_str().to_owned(),
-            });
-        }
+        check_size(&self.name, path, size, max)?;
         let (data_file, start) = self.locate(entry)?;
         // A file that is all preload has no need of its archive.
         if entry.length == 0 {
@@ -406,6 +401,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use super::super::MAX_CONTENT_FILE;
     use super::*;
 
     const FILES: &[(&str, &[u8])] = &[
@@ -693,6 +689,17 @@ mod tests {
             );
             assert_eq!(read(&vpk, "b.txt"), b"other");
         }
+    }
+
+    /// The archive with its data is missing, which would show if it were opened.
+    #[test]
+    fn entry_over_the_limit_is_refused_without_opening_its_archive() {
+        let dir = written(&[("a.txt", b"hello")], Some(1));
+        fs::remove_file(dir.path().join("test_000.vpk")).unwrap();
+        let vpk = open(dir.path());
+        let read = |max| vpk.read_limited(&path("a.txt"), max).unwrap_err();
+        assert!(matches!(read(4), ContentError::TooLarge { .. }));
+        assert!(!matches!(read(5), ContentError::TooLarge { .. }));
     }
 
     #[test]

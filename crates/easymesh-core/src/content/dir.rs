@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::{has_extension, list_directory, ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use super::{check_size, has_extension, list_directory, ContentError, ContentPath, Source};
 
 /// Content in a folder, matched ignoring ASCII case on any filesystem.
 ///
@@ -15,21 +15,15 @@ pub struct DirSource {
     name: String,
     /// Canonical, or `None` if there is no such folder.
     root: Option<PathBuf>,
-    max_file: u64,
 }
 
 impl DirSource {
     /// Game folders are optional: a root that cannot be found gives a source
     /// that contains nothing.
     pub fn new(root: PathBuf, name: String) -> DirSource {
-        DirSource::with_max_file(root, name, MAX_CONTENT_FILE)
-    }
-
-    fn with_max_file(root: PathBuf, name: String, max_file: u64) -> DirSource {
         DirSource {
             name,
             root: fs::canonicalize(root).ok(),
-            max_file,
         }
     }
 
@@ -73,13 +67,6 @@ impl DirSource {
         let metadata = absent_as_none(fs::metadata(&real))?;
         Ok(metadata.filter(|m| m.is_file()).map(|m| (real, m.len())))
     }
-
-    fn too_large(&self, path: &ContentPath) -> ContentError {
-        ContentError::TooLarge {
-            source_name: self.name.clone(),
-            path: path.as_str().to_string(),
-        }
-    }
 }
 
 impl Source for DirSource {
@@ -91,22 +78,18 @@ impl Source for DirSource {
         matches!(self.file(path), Ok(Some(_)))
     }
 
-    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+    fn read_limited(&self, path: &ContentPath, max: u64) -> Result<Option<Vec<u8>>, ContentError> {
         let Some((real, length)) = self.file(path)? else {
             return Ok(None);
         };
-        if length > self.max_file {
-            return Err(self.too_large(path));
-        }
+        check_size(&self.name, path, length, max)?;
         let Some(file) = absent_as_none(File::open(real))? else {
             return Ok(None);
         };
         // The file may have grown since its size was taken.
         let mut bytes = Vec::new();
-        file.take(self.max_file + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > self.max_file {
-            return Err(self.too_large(path));
-        }
+        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+        check_size(&self.name, path, bytes.len() as u64, max)?;
         Ok(Some(bytes))
     }
 
@@ -284,14 +267,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "four", b"1234");
         put(dir.path(), "five", b"12345");
-        let source = DirSource::with_max_file(dir.path().to_path_buf(), "test".to_string(), 4);
-        assert_eq!(source.read(&path("four")).unwrap().unwrap(), b"1234");
-        match source.read(&path("five")) {
+        let source = source(dir.path());
+        let read = |name| source.read_limited(&path(name), 4);
+        assert_eq!(read("four").unwrap().unwrap(), b"1234");
+        match read("five") {
             Err(ContentError::TooLarge { source_name, path }) => {
                 assert_eq!((source_name.as_str(), path.as_str()), ("test", "five"));
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// The file takes no space on disk but has a terabyte to read, which would
+    /// show. Elsewhere such a file might really be given the space.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dir_source_refuses_by_size_without_reading() {
+        const SIZE: u64 = 1 << 40;
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::create(dir.path().join("huge")).unwrap();
+        file.set_len(SIZE).unwrap();
+        let result = source(dir.path()).read_limited(&path("huge"), SIZE - 1);
+        assert!(matches!(result, Err(ContentError::TooLarge { .. })));
     }
 
     #[cfg(unix)]

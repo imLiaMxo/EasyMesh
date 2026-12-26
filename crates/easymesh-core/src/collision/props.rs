@@ -670,7 +670,11 @@ mod tests {
             path.as_str().contains("broken")
         }
 
-        fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+        fn read_limited(
+            &self,
+            path: &ContentPath,
+            _: u64,
+        ) -> Result<Option<Vec<u8>>, ContentError> {
             if !self.contains(path) {
                 return Ok(None);
             }
@@ -698,7 +702,11 @@ mod tests {
             true
         }
 
-        fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+        fn read_limited(
+            &self,
+            path: &ContentPath,
+            _: u64,
+        ) -> Result<Option<Vec<u8>>, ContentError> {
             Ok(Some(if path.as_str().ends_with(".phy") {
                 write_phy(5, &[pieces()])
             } else {

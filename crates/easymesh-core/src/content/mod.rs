@@ -95,11 +95,28 @@ pub trait Source: Send + Sync {
     /// Short name for reports, such as `garrysmod_dir.vpk` or `map`.
     fn name(&self) -> &str;
     fn contains(&self, path: &ContentPath) -> bool;
-    /// The file's bytes, or `Ok(None)` if this source does not have it.
-    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError>;
+    /// The file's bytes, or `Ok(None)` if this source does not have it. A file
+    /// that says it has more than `max` bytes is refused as
+    /// [`ContentError::TooLarge`] before any of it is allocated or unpacked.
+    fn read_limited(&self, path: &ContentPath, max: u64) -> Result<Option<Vec<u8>>, ContentError>;
+    /// [`Source::read_limited`], for files of up to [`MAX_CONTENT_FILE`].
+    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+        self.read_limited(path, MAX_CONTENT_FILE)
+    }
     /// Files directly inside the directory `prefix` (such as `maps/`) with the
     /// given extension (without the dot), sorted.
     fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath>;
+}
+
+/// Refuses a file of `size` bytes if that is more than `max`.
+fn check_size(source: &str, path: &ContentPath, size: u64, max: u64) -> Result<(), ContentError> {
+    if size > max {
+        return Err(ContentError::TooLarge {
+            source_name: source.to_owned(),
+            path: path.as_str().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// What a map can use: the files packed into it, which come first, and then
@@ -169,10 +186,17 @@ impl SearchPath {
     /// The file's bytes and the name of the source that had it. A source that
     /// fails does not hide a later one; the first failure is returned only if
     /// no source can supply the file.
-    pub fn read(&self, path: &ContentPath) -> Result<Option<(Vec<u8>, &str)>, ContentError> {
+    ///
+    /// Files that say they have more than `max` bytes are refused as in
+    /// [`Source::read_limited`].
+    pub fn read_limited(
+        &self,
+        path: &ContentPath,
+        max: u64,
+    ) -> Result<Option<(Vec<u8>, &str)>, ContentError> {
         let mut first_error = None;
         for source in &self.sources {
-            match source.read(path) {
+            match source.read_limited(path, max) {
                 Ok(Some(bytes)) => return Ok(Some((bytes, source.name()))),
                 Ok(None) => {}
                 Err(error) => {
@@ -184,6 +208,11 @@ impl SearchPath {
             Some(error) => Err(error),
             None => Ok(None),
         }
+    }
+
+    /// [`SearchPath::read_limited`], for files of up to [`MAX_CONTENT_FILE`].
+    pub fn read(&self, path: &ContentPath) -> Result<Option<(Vec<u8>, &str)>, ContentError> {
+        self.read_limited(path, MAX_CONTENT_FILE)
     }
 
     /// The name of the first source that contains the file.
@@ -292,7 +321,7 @@ mod tests {
         fn contains(&self, _: &ContentPath) -> bool {
             false
         }
-        fn read(&self, _: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+        fn read_limited(&self, _: &ContentPath, _: u64) -> Result<Option<Vec<u8>>, ContentError> {
             Err(ContentError::Corrupt {
                 source_name: self.0.to_string(),
                 what: "test",
@@ -348,6 +377,22 @@ mod tests {
             Err(ContentError::Corrupt { source_name, .. }) => assert_eq!(source_name, "one"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_limit_reaches_every_source() {
+        let (_a, first) = dir_with("x.txt", b"12345", "first");
+        let (_b, second) = dir_with("x.txt", b"1234", "second");
+        let mut search = SearchPath::default();
+        search.push(first);
+        search.push(second);
+
+        let read = |max| search.read_limited(&path("x.txt"), max);
+        assert_eq!(read(5).unwrap().unwrap().1, "first");
+        assert_eq!(read(4).unwrap().unwrap().1, "second");
+        assert!(
+            matches!(read(3), Err(ContentError::TooLarge { source_name, .. }) if source_name == "first")
+        );
     }
 
     #[test]

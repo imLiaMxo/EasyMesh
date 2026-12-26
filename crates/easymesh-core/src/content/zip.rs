@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{list_index, ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use super::{check_size, list_index, ContentError, ContentPath, Source};
 use crate::bytes::{u16_at, u32_at};
 use crate::lzma;
 
@@ -101,16 +101,11 @@ impl Source for ZipSource {
         self.entries.contains_key(path)
     }
 
-    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+    fn read_limited(&self, path: &ContentPath, max: u64) -> Result<Option<Vec<u8>>, ContentError> {
         let Some(entry) = self.entries.get(path) else {
             return Ok(None);
         };
-        if u64::from(entry.size) > MAX_CONTENT_FILE {
-            return Err(ContentError::TooLarge {
-                source_name: self.name.clone(),
-                path: path.as_str().to_owned(),
-            });
-        }
+        check_size(&self.name, path, entry.size.into(), max)?;
         let contents = self.unpack(entry).map_err(|what| ContentError::Corrupt {
             source_name: self.name.clone(),
             what,
@@ -192,6 +187,7 @@ fn unpack_lzma(packed: &[u8], size: u32) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_CONTENT_FILE;
     use super::*;
     use crate::bsp::{Bsp, MapBuilder};
     use crate::testmaps::real_map;
@@ -365,6 +361,15 @@ mod tests {
             );
             assert_eq!(read(&zip, "b.txt"), b"other");
         }
+    }
+
+    /// The stream is damaged, which would show if any of it were unpacked.
+    #[test]
+    fn entry_over_the_limit_is_refused_without_unpacking_it() {
+        let zip = open(with_lzma_entry(&[0xff; 20], 100));
+        let read = |max| zip.read_limited(&path("a.txt"), max);
+        assert!(matches!(read(99), Err(ContentError::TooLarge { .. })));
+        assert!(matches!(read(100), Err(ContentError::Corrupt { .. })));
     }
 
     /// Reads everything in `bytes`, if it can be opened. For damaged archives,

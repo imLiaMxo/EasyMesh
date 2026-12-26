@@ -366,7 +366,7 @@ impl Source for Everything {
         true
     }
 
-    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+    fn read_limited(&self, path: &ContentPath, _: u64) -> Result<Option<Vec<u8>>, ContentError> {
         self.0.fetch_add(1, Ordering::Relaxed);
         if path.as_str().contains("broken") {
             return Err(ContentError::Corrupt {

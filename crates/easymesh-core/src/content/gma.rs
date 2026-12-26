@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use lzma_rs::error::Error as LzmaError;
 
-use super::{list_index, ContentError, ContentPath, Source, MAX_CONTENT_FILE};
+use super::{check_size, list_index, ContentError, ContentPath, Source};
 
 const MAGIC: &[u8; 4] = b"GMAD";
 
@@ -162,17 +162,12 @@ impl Source for GmaSource {
         self.entries.contains_key(path)
     }
 
-    fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
+    fn read_limited(&self, path: &ContentPath, max: u64) -> Result<Option<Vec<u8>>, ContentError> {
         const PAST_END: &str = "a file's data runs past the end of the archive";
         let Some(&Entry { offset, size }) = self.entries.get(path) else {
             return Ok(None);
         };
-        if size > MAX_CONTENT_FILE {
-            return Err(ContentError::TooLarge {
-                source_name: self.name.clone(),
-                path: path.as_str().to_owned(),
-            });
-        }
+        check_size(&self.name, path, size, max)?;
         // Saturated offsets are past the end of anything.
         let end = offset.saturating_add(size);
         let contents = match &self.data {
@@ -468,6 +463,7 @@ pub fn write_gma_with(file: &Path, title: &str, files: &[(&str, &[u8])], version
 mod tests {
     use std::fs;
 
+    use super::super::MAX_CONTENT_FILE;
     use super::*;
 
     const FILES: &[(&str, &[u8])] = &[
@@ -755,6 +751,19 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    /// The file is gone, which would show if it were opened again.
+    #[test]
+    fn entry_over_the_limit_is_refused_without_opening_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.gma");
+        write_gma(&file, "title", &[("a.txt", b"hello")]);
+        let source = GmaSource::open(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        let read = |max| source.read_limited(&path("a.txt"), max).unwrap_err();
+        assert!(matches!(read(4), ContentError::TooLarge { .. }));
+        assert!(matches!(read(5), ContentError::Io(_)));
     }
 
     #[test]
