@@ -10,7 +10,7 @@ use crate::props::{LoadReport, Placement, PropKind, PropSolid, StaticProp};
 use brush::{Brush, BrushSide};
 use disp::DispMesh;
 use entities::{classify, classify_prop, EntitySolidity, PropRole};
-use index::Index;
+use index::{Candidates, Index, Sweep};
 use props::{Limits, PropLoader};
 
 pub mod brush;
@@ -18,6 +18,8 @@ pub mod disp;
 mod entities;
 mod index;
 mod props;
+#[cfg(test)]
+mod sweep_tests;
 
 pub use entities::WalkClass;
 
@@ -305,15 +307,23 @@ impl World {
             *mins -= INDEX_PADDING;
             *maxs += INDEX_PADDING;
         }
-        let world = World {
+        let mut world = World {
             brushes,
             world_brushes,
             meshes,
             triangles,
             entity_bounds,
             bounds,
-            index: Index::new(&boxes),
+            index: Index::new(&[], |_| true),
         };
+        world.index = Index::new(&boxes, |id| match world.primitive(id as usize) {
+            Primitive::Brush(b) => {
+                let (mins, maxs) = boxes[id as usize];
+                b.brush.has_sides_within(mins, maxs)
+            }
+            // Its test always covers the axes.
+            Primitive::Triangle(_) => true,
+        });
         Ok((world, report))
     }
 
@@ -329,14 +339,25 @@ impl World {
         mask: u32,
         filter: TraceFilter,
     ) -> Trace {
-        // Something this close already stops the box.
-        let margin = Vec3::splat(DIST_EPSILON);
-        let candidates = self.index.candidates(
-            start.min(end) + mins - margin,
-            start.max(end) + maxs + margin,
-            |id| self.blocks(id as usize, mask, filter),
-        );
+        let (low, high) = box_around_sweep(start, end, mins, maxs);
+        let wanted = |id| self.blocks(id as usize, mask, filter);
+        let candidates = match Sweep::new(start, end, mins, maxs) {
+            Some(sweep) => self.index.candidates_along(&sweep, low, high, wanted),
+            None => self.index.candidates(low, high, wanted),
+        };
+        self.trace_candidates(&candidates, start, end, mins, maxs)
+    }
 
+    /// What the box does among `candidates`, which have to include everything
+    /// that it can hit or start in.
+    fn trace_candidates(
+        &self,
+        candidates: &Candidates,
+        start: Vec3,
+        end: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+    ) -> Trace {
         let mut trace = Trace::miss(end);
         for &id in candidates.as_slice() {
             match self.primitive(id as usize) {
@@ -428,6 +449,16 @@ impl World {
             }
         }
     }
+}
+
+/// The box around all that the box `mins..maxs` can touch on its way.
+fn box_around_sweep(start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> (Vec3, Vec3) {
+    // Something this close already stops the box.
+    let margin = Vec3::splat(DIST_EPSILON);
+    (
+        start.min(end) + mins - margin,
+        start.max(end) + maxs + margin,
+    )
 }
 
 /// The box around `boxes`, or `None` if there are none.
@@ -730,20 +761,20 @@ mod tests {
     }
 
     /// Fixed-seed pseudo-random numbers.
-    struct Lcg(u32);
+    pub(super) struct Lcg(pub u32);
 
     impl Lcg {
-        fn between(&mut self, low: f32, high: f32) -> f32 {
+        pub fn between(&mut self, low: f32, high: f32) -> f32 {
             self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             low + (high - low) * ((self.0 >> 8) as f32 / (1 << 24) as f32)
         }
 
-        fn point(&mut self, low: Vec3, high: Vec3) -> Vec3 {
+        pub fn point(&mut self, low: Vec3, high: Vec3) -> Vec3 {
             Vec3::from_array(std::array::from_fn(|i| self.between(low[i], high[i])))
         }
 
         /// `count` boxes, given by corners, around the origin.
-        fn boxes(&mut self, count: usize, reach: f32) -> Vec<(Vec3, Vec3)> {
+        pub fn boxes(&mut self, count: usize, reach: f32) -> Vec<(Vec3, Vec3)> {
             let mut one = || {
                 let mins = self.point(Vec3::splat(-reach), Vec3::splat(reach));
                 (mins, mins + self.point(Vec3::splat(4.), Vec3::splat(96.)))

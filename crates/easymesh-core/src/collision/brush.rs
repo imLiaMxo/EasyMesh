@@ -135,6 +135,17 @@ impl Brush {
         (self.mins.is_finite() && self.maxs.is_finite()).then_some(self)
     }
 
+    /// Whether the brush has a side along each axis, in both directions, that is
+    /// not outside the box `mins..maxs`. If not, moving boxes may be stopped far
+    /// from it, by slanted planes that go on past its edges.
+    pub(super) fn has_sides_within(&self, mins: Vec3, maxs: Vec3) -> bool {
+        AXES.into_iter().all(|axis| {
+            let limit = support(mins, maxs, axis);
+            let mut sides = self.sides.iter();
+            sides.any(|s| s.normal == axis && s.dist <= limit)
+        })
+    }
+
     /// Moves the box `mins..maxs` from `start` to `end` and records in `trace`
     /// where it hits this brush, unless `trace` already holds an earlier hit.
     /// `start_solid` and `all_solid` are only ever set, never cleared.

@@ -24,7 +24,7 @@ const MIN_THICKNESS: f32 = 0.01;
 /// How much later than the end of the overlap, as a fraction of the sweep, a
 /// hit still counts. Without it a box with no thickness would hit nothing,
 /// because it enters and leaves at the same moment.
-const OVERLAP_SLOP: f32 = 0.001;
+pub(super) const OVERLAP_SLOP: f32 = 0.001;
 
 impl DispMesh {
     /// `None` if boxes pass through the displacement, either because the map
