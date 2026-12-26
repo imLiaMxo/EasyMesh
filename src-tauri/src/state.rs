@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use easymesh_app::{JobError, Progress, Session, SessionView, Settings, Summary};
+use easymesh_app::{JobError, Progress, Session, SessionView, Settings, Stage, Summary};
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -20,6 +20,9 @@ pub struct Shell {
     pub load_error: Mutex<Option<JobError>>,
     /// The last job with this session, for a page that is loaded again.
     pub job: Mutex<Option<JobView>>,
+    /// Where the last mesh was saved. The window can show it for longer than `job`
+    /// has it.
+    pub saved_to: Mutex<Option<String>>,
     pub slot: Slot,
 }
 
@@ -70,6 +73,13 @@ impl Shell {
         if let Some(job) = &mut *lock(&self.job) {
             change(job);
         }
+    }
+
+    /// What the job that runs is doing. `None` if there is none.
+    pub fn running_stage(&self) -> Option<Stage> {
+        let job = lock(&self.job);
+        let running = job.as_ref().filter(|job| job.finished.is_none())?;
+        running.progress.map(|progress| progress.stage)
     }
 }
 
@@ -301,6 +311,7 @@ mod tests {
 
         shell.replace_session(empty());
         assert_eq!(json!(shell.as_it_stands())["session"]["maps"], json!([]));
+        assert_eq!(shell.running_stage(), None);
         // Without a job there is nothing to update.
         shell.update_job(|_| panic!("there is no job"));
         *lock(&shell.job) = Some(JobView {
@@ -313,7 +324,17 @@ mod tests {
             job(),
             json!({ "map": 3, "progress": null, "finished": null })
         );
+        assert_eq!(shell.running_stage(), None);
+        let saving = Progress {
+            stage: Stage::Saving,
+            current: 0,
+            total: None,
+            seconds: 1.0,
+        };
+        shell.update_job(|job| job.progress = Some(saving));
+        assert_eq!(shell.running_stage(), Some(Stage::Saving));
         shell.update_job(|job| job.finished = Some(Finished::Error(JobError::NoAreas)));
+        assert_eq!(shell.running_stage(), None);
         assert_eq!(job()["finished"]["error"]["kind"], "noAreas");
         // Its map may have another number in the next session.
         shell.replace_session(empty());

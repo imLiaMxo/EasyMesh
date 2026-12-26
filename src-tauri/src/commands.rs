@@ -18,6 +18,7 @@ use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::state::{lock, stamp_now, Busy, Finished, JobView, Loaded, Shell, Work};
+use crate::window::use_theme;
 
 type Answer<T> = Result<T, JobError>;
 
@@ -111,6 +112,7 @@ pub async fn load(app: AppHandle) -> Answer<Loaded> {
                     Ok(dir) => easymesh_app::load_settings(&dir),
                     Err(error) => (Settings::default(), vec![error.to_string()]),
                 };
+                use_theme(&app, settings.theme);
                 *lock(&shell.settings) = settings.clone();
                 *lock(&shell.notes) = notes;
                 open_session(&app, &settings, cancel)
@@ -227,6 +229,7 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Answer<()> {
     let shell = app.state::<Shell>();
     // Held while writing, so that two saves are not mixed.
     let mut kept = lock(&shell.settings);
+    use_theme(&app, settings.theme);
     *kept = settings;
     easymesh_app::save_settings(&dir, &kept).map_err(|e| JobError::Failed(e.to_string()))
 }
@@ -273,6 +276,9 @@ pub async fn generate(app: AppHandle, map: u32, options: Options, save_to: SaveT
                 },
             )
         });
+        if let Ok(summary) = &result {
+            *lock(&shell.saved_to) = Some(summary.saved_to.clone());
+        }
         let finished =
             result.map_or_else(Finished::Error, |summary| Finished::Ok(Box::new(summary)));
         // Before the slot is free, or this could be taken for the end of the next job.
@@ -297,9 +303,20 @@ pub async fn cancel(shell: State<'_, Shell>) -> Answer<()> {
     Ok(())
 }
 
-/// Shows a file in the file manager, or at least the folder that it is in.
+/// The page may only have the folder of the last mesh opened, whatever it asks for.
+fn check_saved(shell: &Shell, path: &Path) -> Answer<()> {
+    match &*lock(&shell.saved_to) {
+        Some(saved) if Path::new(saved) == path => Ok(()),
+        _ => Err(JobError::Failed(
+            "Only the folder of the last mesh that was saved can be opened.".to_owned(),
+        )),
+    }
+}
+
+/// Shows the last mesh in the file manager, or at least the folder that it is in.
 #[tauri::command]
 pub async fn open_folder(app: AppHandle, path: PathBuf) -> Answer<()> {
+    check_saved(&app.state::<Shell>(), &path)?;
     if app.opener().reveal_item_in_dir(&path).is_ok() {
         return Ok(());
     }
@@ -326,6 +343,27 @@ mod tests {
             serde_json::to_value(Finished::Error(JobError::Cancelled)).unwrap(),
             json!({ "error": { "kind": "cancelled", "message": "Cancelled. Nothing was saved." } })
         );
+    }
+
+    #[test]
+    fn only_the_folder_of_the_last_mesh_is_opened() {
+        let shell = Shell::default();
+        let refused = Err(JobError::Failed(
+            "Only the folder of the last mesh that was saved can be opened.".to_owned(),
+        ));
+        let path = std::env::temp_dir().join("a.nav");
+        assert_eq!(check_saved(&shell, &path), refused);
+        *lock(&shell.saved_to) = Some(path.display().to_string());
+        assert_eq!(check_saved(&shell, &path), Ok(()));
+        for other in [
+            std::env::temp_dir(),
+            path.with_file_name("b.nav"),
+            path.join("a.nav"),
+            PathBuf::from("a.nav"),
+            PathBuf::new(),
+        ] {
+            assert_eq!(check_saved(&shell, &other), refused, "{other:?}");
+        }
     }
 
     #[test]

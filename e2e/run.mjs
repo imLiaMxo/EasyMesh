@@ -180,6 +180,26 @@ try {
     assert.notEqual(background, 'rgba(0, 0, 0, 0)');
   });
 
+  await step('text in the search field can be typed, replaced and pasted', async () => {
+    const field = '//input[@type="search"]';
+    const holds = () => window.run('return document.querySelector("input[type=search]").value');
+    const names = () => window.run('return [...document.querySelectorAll("[role=option] .name")].map((e) => e.textContent)');
+    await window.keys(field, 'flat');
+    assert.equal(await holds(), 'flat');
+    await until('the list to be searched', async () => String(await names()) === 'flat_room');
+    await window.keys(field, 'Ctrl+a', 'spawn');
+    assert.equal(await holds(), 'spawn');
+    await until('the list to be searched again', async () => String(await names()) === 'no_spawn');
+    // Cut, then paste twice.
+    await window.keys(field, 'Ctrl+a', 'Ctrl+x');
+    assert.equal(await holds(), '');
+    await window.keys(field, 'Ctrl+v', 'Ctrl+v');
+    assert.equal(await holds(), 'spawnspawn');
+    await window.keys(field, 'Ctrl+a', '\uE003');
+    assert.equal(await holds(), '');
+    await window.sees('flat_room');
+  });
+
   // What the command-line tool makes of the same map.
   const expected = join(temp, 'expected.nav');
   const cliMakes = (name, options) =>
@@ -205,7 +225,7 @@ try {
     await window.press('Generate');
     await window.sees('Saved to');
     const text = await window.text();
-    assert.match(text, new RegExp(`Done in .* · ${areas} areas? · 0 connections · 0 ladders$`, 'm'));
+    assert.match(text, new RegExp(`Done in .* · ${areas} areas? · 0 connections$`, 'm'));
     await seesSavedPath(nav);
     assert.deepEqual(readFileSync(nav), readFileSync(expected));
     assert.match(info(nav), new RegExp(`^areas ${areas}$`, 'm'));
@@ -243,7 +263,7 @@ try {
     await window.press('Back to options');
     await window.click(preset('Same as GMod'));
     await window.press('Generate');
-    await window.sees(/Done in .* · 0 ladders · [1-9]\d* hiding spots? · visibility computed/);
+    await window.sees(/Done in .* · 0 connections · [1-9]\d* hiding spots? · visibility computed/);
     const saved = await until('the preset to be saved', () => savedSettings().options.visibility && savedSettings().options);
     assert.deepEqual([saved.hidingSpots, saved.sniperSpots, saved.encounterSpots], [true, false, false]);
   });
@@ -255,6 +275,7 @@ try {
     assert.ok(!existsSync(join(maps, 'no_spawn.nav')));
     await window.press('Generate from all walkable ground');
     await window.sees('Saved to');
+    await window.sees('Started from all walkable ground. This stays on under Advanced, Start from.');
     assert.ok(existsSync(join(maps, 'no_spawn.nav')));
     await until('the option to be saved', () => savedSettings().options.seedAllWalkable === true);
     await window.press('Back to options');
@@ -279,6 +300,12 @@ try {
     await desktop.tell('type', 'Choose where to save nav meshes', chosen);
     await window.sees(join(chosen, 'other_room.nav'));
     await until('the folder to be saved', () => savedSettings().saveTo.folder === chosen);
+    await window.press('Generate');
+    await window.sees('Saved to');
+    rmSync(chosen, { recursive: true });
+    await window.press('Open folder');
+    await window.sees(`The folder ${chosen} is not there any more.`);
+    await window.press('Back to options');
     await window.press('Change');
     await desktop.tell('type', 'Choose the GarrysMod folder', elsewhere);
     await window.sees(`${elsewhere} is not a Garry's Mod folder.`);
@@ -325,8 +352,10 @@ try {
       const { error } = await window.invoke('add_map_file', { path: join(temp, name) });
       assert.equal(error.message, `${join(temp, name)} ${why}`);
     }
-    const missing = await window.invoke('open_folder', { path: join(temp, 'nowhere/a.nav') });
-    assert.equal(missing.error.message, `The folder ${join(temp, 'nowhere')} is not there any more.`);
+    for (const path of [elsewhere, join(maps, 'flat_room.bsp')]) {
+      const other = await window.invoke('open_folder', { path });
+      assert.equal(other.error.message, 'Only the folder of the last mesh that was saved can be opened.');
+    }
   });
 
   /**
@@ -460,9 +489,13 @@ try {
 
   await step('the theme is kept over a restart', async () => {
     const names = [];
-    for (let i = 0; i < 3; i += 1) {
+    // The window is told too, for its title bar. The web view asks it for the theme.
+    const isDark = () => window.run('return matchMedia("(prefers-color-scheme: dark)").matches');
+    const ofSystem = await isDark();
+    for (const dark of [false, true, ofSystem]) {
       await window.click(themeButton);
       names.push(await window.run('return document.documentElement.dataset.theme'));
+      await until(`the window to be ${dark ? 'dark' : 'light'}`, async () => (await isDark()) === dark);
     }
     assert.deepEqual(names, ['light', 'dark', 'system']);
     await window.click(themeButton);

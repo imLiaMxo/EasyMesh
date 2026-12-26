@@ -132,6 +132,16 @@ export class Window {
     });
   }
 
+  /** Presses keys in a field. `Ctrl+` before a key holds that down; other text is typed. */
+  async keys(xpath, ...keys) {
+    const element = await this.find(xpath);
+    for (const key of keys) {
+      // As WebDriver writes Control, and that all keys are let go.
+      const text = key.startsWith('Ctrl+') ? `\uE009${key.slice(5)}\uE000` : key;
+      await call('POST', `/session/${this.id}/element/${element}/value`, { text });
+    }
+  }
+
   press(name) {
     return this.click(`//button[normalize-space()=${JSON.stringify(name)}]`);
   }

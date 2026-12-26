@@ -6,11 +6,16 @@
 mod closing;
 mod commands;
 mod state;
+mod window;
 
 use tauri::WindowEvent;
 
 fn main() {
-    tauri::Builder::default()
+    // Asked first, since Tauri has a message of its own for this.
+    if let Err(error) = tauri::webview_version() {
+        window::give_up(&error);
+    }
+    let ended = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state::Shell::default())
@@ -34,6 +39,13 @@ fn main() {
                 closing::finish(window);
             }
         })
-        .run(tauri::generate_context!())
-        .expect("the window could not be opened");
+        .setup(|app| {
+            // An error from here would end the app without a word.
+            window::open(app).unwrap_or_else(|error| window::give_up(&error));
+            Ok(())
+        })
+        .run(tauri::generate_context!());
+    if let Err(error) = ended {
+        window::give_up(&error);
+    }
 }

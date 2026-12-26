@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use easymesh_app::Stage;
 use tauri::{Manager, Window};
 
 use crate::state::Shell;
@@ -15,7 +16,8 @@ const SAVE_SETTINGS: &str = "window.dispatchEvent(new Event('pagehide'))";
 /// How long the page has to answer, and its settings to arrive after that.
 const PAGE: Duration = Duration::from_millis(500);
 const SETTINGS: Duration = Duration::from_millis(150);
-/// How long the work has to stop.
+/// How long the work has to stop. Saving cannot be stopped, so it has all the time that
+/// it takes: the file could be large and the disk slow.
 const WORK: Duration = Duration::from_secs(10);
 
 /// Hides the window, saves its settings and stops the work, so that no half written
@@ -35,10 +37,32 @@ pub fn finish(window: &Window) {
                 thread::sleep(SETTINGS);
             }
         }
-        let end = Instant::now() + WORK;
-        while !shell.slot.is_free() && Instant::now() < end {
+        let start = Instant::now();
+        while !shell.slot.is_free() && may_go_on(shell.running_stage(), start.elapsed()) {
             thread::sleep(Duration::from_millis(20));
         }
         let _ = window.destroy();
     });
+}
+
+/// Whether to wait any longer for work that is at `stage` after having `waited`.
+fn may_go_on(stage: Option<Stage>, waited: Duration) -> bool {
+    stage == Some(Stage::Saving) || waited < WORK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_saving_is_waited_for_without_an_end() {
+        let hour = Duration::from_secs(3600);
+        for stage in [None, Some(Stage::Sampling), Some(Stage::Analyzing)] {
+            assert!(may_go_on(stage, Duration::ZERO));
+            assert!(may_go_on(stage, WORK - Duration::from_millis(1)));
+            assert!(!may_go_on(stage, WORK));
+        }
+        assert!(may_go_on(Some(Stage::Saving), WORK));
+        assert!(may_go_on(Some(Stage::Saving), hour));
+    }
 }

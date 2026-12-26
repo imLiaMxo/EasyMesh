@@ -10,12 +10,14 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "EasyMesh",
         "width": 900,
         "height": 640,
         "minWidth": 720,
         "minHeight": 520,
-        "center": true
+        "center": true,
+        "browserAcceleratorKeys": false
       }
     ],
     "security": {
