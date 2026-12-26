@@ -1,0 +1,17 @@
+[package]
+name = "easymesh-app"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+easymesh-core = { path = "../easymesh-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+easymesh-core = { path = "../easymesh-core", features = ["test-support"] }
+glam = "0.29"
+tempfile = "3"
