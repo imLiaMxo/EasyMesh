@@ -606,7 +606,7 @@ fn a_source_that_keeps_failing_is_named_in_a_warning() {
         ["skipped: 10 props across 10 models (run \"easymesh-cli props\" for the list)",]
     );
     let warning = "warning: garrysmod_dir.vpk was not asked for more files after 8 failed reads; \
-                   the first was: ";
+                   the first was: could not read game content: garrysmod_000.vpk: ";
     assert!(stderr[0].starts_with(warning), "{stderr:?}");
     assert_eq!(stderr.len(), 1);
     let listed = succeed(&dir, &["props", "room.bsp", "--game", GAME]);

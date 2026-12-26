@@ -6,9 +6,9 @@
 //! layout (versions 1 and 2) and is not yet verified against real files.
 //! Checksums and the version 2 sections after the data are not read.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{self, BTreeMap};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::{check_size, list_index, ContentError, ContentPath, Source};
@@ -31,12 +31,18 @@ const IN_DIRECTORY_FILE: u16 = 0x7FFF;
 /// How the name of a directory file with numbered archives ends.
 const DIRECTORY_SUFFIX: &str = "_dir.vpk";
 
-/// The tree is read into memory whole. Those of real games are a few megabytes.
-const MAX_TREE_SIZE: u32 = 256 * 1024 * 1024;
+/// The tree is read into memory whole. Those of real games are up to some tens of
+/// megabytes.
+const MAX_TREE_SIZE: u32 = 128 * 1024 * 1024;
 
-/// Bounds the index, whose entries take more memory than in the tree. Real
-/// archives have some tens of thousands of files.
-const MAX_ENTRIES: usize = 4_000_000;
+/// Files listed, including those left out of the index, whose entries take more
+/// memory than in the tree. Real archives have up to a few hundred thousand.
+const MAX_ENTRIES: usize = 1_000_000;
+
+/// Total length of the indexed paths. In the tree, files share the names of their
+/// directory and extension, so a small tree could make for a huge index. A million
+/// real paths would come to about this.
+const MAX_INDEX_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Longest extension, directory or file name in the tree. A content path can
 /// be no longer, and the cap ends the search for a missing NUL early.
@@ -66,12 +72,12 @@ struct Entry {
 
 /// Why an archive's header or tree cannot be used.
 enum OpenError {
-    Io(std::io::Error),
+    Io(io::Error),
     Corrupt(&'static str),
 }
 
-impl From<std::io::Error> for OpenError {
-    fn from(error: std::io::Error) -> OpenError {
+impl From<io::Error> for OpenError {
+    fn from(error: io::Error) -> OpenError {
         OpenError::Io(error)
     }
 }
@@ -149,16 +155,21 @@ impl Source for VpkSource {
         if entry.length == 0 {
             return Ok(Some(entry.preload.to_vec()));
         }
-        let mut file = File::open(data_file)?;
+        // Says which of the files it is: often one of many is missing.
+        let named = |error: io::Error| {
+            let file = data_file.file_name().unwrap_or_default();
+            io::Error::new(error.kind(), format!("{}: {error}", file.to_string_lossy()))
+        };
+        let mut file = File::open(&data_file).map_err(named)?;
         // Checked before anything of the claimed size is allocated.
-        if start + u64::from(entry.length) > file.metadata()?.len() {
+        if start + u64::from(entry.length) > file.metadata().map_err(named)?.len() {
             return Err(self.corrupt("a file's data runs past the end of its archive"));
         }
         let mut contents = vec![0; size as usize];
         let (preload, data) = contents.split_at_mut(entry.preload.len());
         preload.copy_from_slice(&entry.preload);
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(data)?;
+        file.seek(SeekFrom::Start(start)).map_err(named)?;
+        file.read_exact(data).map_err(named)?;
         Ok(Some(contents))
     }
 
@@ -212,7 +223,8 @@ fn read_index(dir_file: &Path) -> Result<(u64, BTreeMap<ContentPath, Entry>), Op
     let mut tree = vec![0; tree_size as usize];
     file.seek(SeekFrom::Start(header_size as u64))?;
     file.read_exact(&mut tree)?;
-    Ok((data_start, parse_tree(&tree, MAX_ENTRIES)?))
+    let entries = parse_tree(&tree, MAX_ENTRIES, MAX_INDEX_PATH_BYTES)?;
+    Ok((data_start, entries))
 }
 
 /// Indexes a tree: names nested by extension, then directory, then file name,
@@ -220,9 +232,11 @@ fn read_index(dir_file: &Path) -> Result<(u64, BTreeMap<ContentPath, Entry>), Op
 fn parse_tree(
     mut tree: &[u8],
     max_entries: usize,
+    max_path_bytes: usize,
 ) -> Result<BTreeMap<ContentPath, Entry>, &'static str> {
     let mut entries = BTreeMap::new();
     let mut count = 0;
+    let mut path_bytes = 0;
     loop {
         let extension = take_string(&mut tree)?;
         if extension.is_empty() {
@@ -244,7 +258,13 @@ fn parse_tree(
                 }
                 let entry = take_entry(&mut tree)?;
                 if let Some(path) = content_path(directory, file, extension) {
-                    entries.entry(path).or_insert(entry);
+                    if let btree_map::Entry::Vacant(slot) = entries.entry(path) {
+                        path_bytes += slot.key().as_str().len();
+                        if path_bytes > max_path_bytes {
+                            return Err("the file names are too long in total");
+                        }
+                        slot.insert(entry);
+                    }
                 }
             }
         }
@@ -659,7 +679,11 @@ mod tests {
         let vpk = open(dir.path());
         assert!(vpk.contains(&path("a.txt")));
         let result = vpk.read(&path("a.txt"));
-        assert!(matches!(result, Err(ContentError::Io(_))), "{result:?}");
+        let Err(ContentError::Io(error)) = result else {
+            panic!("unexpected: {result:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().starts_with("test_000.vpk: "), "{error}");
         assert_eq!(read(&vpk, "b.txt"), b"other");
     }
 
@@ -780,11 +804,27 @@ mod tests {
         let entry = [&b"a\0"[..], &blank_entry(0xFFFF)].concat();
         // Cut short after the third entry, which is never reached.
         let tree = [&b"txt\0 \0"[..], &entry, &entry, &entry].concat();
-        let too_many = parse_tree(&tree, 2).err();
+        let too_many = parse_tree(&tree, 2, MAX_INDEX_PATH_BYTES).err();
         assert_eq!(too_many, Some("the tree has too many entries"));
-        let cut_short = parse_tree(&tree, 3).err();
+        let cut_short = parse_tree(&tree, 3, MAX_INDEX_PATH_BYTES).err();
         assert_ne!(cut_short, too_many);
-        assert_eq!(MAX_ENTRIES, 4_000_000);
+        assert_eq!(MAX_ENTRIES, 1_000_000);
+    }
+
+    #[test]
+    fn the_total_length_of_the_paths_is_capped() {
+        // A name that is not a content path and a repeat take no room in the index.
+        let names = [&b"a\0"[..], b"a:b\0", b"a\0", b"b\0"];
+        let files = names.map(|name| [name, &blank_entry(0xFFFF)].concat());
+        let tree = [b"txt\0maps\0", &files.concat()[..], b"\0\0\0"].concat();
+        // Two of `maps/a.txt`.
+        assert_eq!(parse_tree(&tree, 4, 20).ok().unwrap().len(), 2);
+        assert_eq!(
+            parse_tree(&tree, 4, 19).err(),
+            Some("the file names are too long in total")
+        );
+        assert_eq!(MAX_INDEX_PATH_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_TREE_SIZE, 128 * 1024 * 1024);
     }
 
     /// Reads everything in `bytes`, if it can be opened. For damaged archives,
