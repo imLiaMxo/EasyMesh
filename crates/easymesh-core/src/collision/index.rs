@@ -208,8 +208,23 @@ impl Index {
         self.search(mins, maxs, |a, b| sweep.touches(a, b), wanted)
     }
 
-    /// The wanted boxes that touch `mins..maxs` and, if they are tight, `near`
-    /// agrees to. It has to agree to every box around one that it agrees to.
+    /// Whether `test` is true for any of `candidates`, or of `candidates_along` if
+    /// there is a `sweep`. They come in no particular order, up to the first for
+    /// which it is.
+    pub fn any(
+        &self,
+        sweep: Option<&Sweep>,
+        mins: Vec3,
+        maxs: Vec3,
+        test: impl FnMut(u32) -> bool,
+    ) -> bool {
+        match sweep {
+            Some(sweep) => self.visit(mins, maxs, |a, b| sweep.touches(a, b), test),
+            None => self.visit(mins, maxs, |_, _| true, test),
+        }
+    }
+
+    /// Those that `visit` finds and that are wanted, sorted.
     fn search(
         &self,
         mins: Vec3,
@@ -218,6 +233,26 @@ impl Index {
         wanted: impl Fn(u32) -> bool,
     ) -> Candidates {
         let mut found = Candidates::default();
+        self.visit(mins, maxs, near, |id| {
+            if wanted(id) {
+                found.push(id);
+            }
+            false
+        });
+        found.sort();
+        found
+    }
+
+    /// Calls `found` for the boxes that touch `mins..maxs` and, if they are tight,
+    /// that `near` agrees to, until it returns true. Returns whether it did.
+    /// `near` has to agree to every box around one that it agrees to.
+    fn visit(
+        &self,
+        mins: Vec3,
+        maxs: Vec3,
+        near: impl Fn(Vec3, Vec3) -> bool,
+        mut found: impl FnMut(u32) -> bool,
+    ) -> bool {
         // Second children still to visit, at most one per level.
         let mut pending = [0; MAX_DEPTH];
         let mut pending_count = 0;
@@ -237,9 +272,9 @@ impl Index {
                         for item in &self.items[range.start as usize..range.end as usize] {
                             if item.overlaps(mins, maxs)
                                 && (!item.tight || near(item.mins, item.maxs))
-                                && wanted(item.id)
+                                && found(item.id)
                             {
-                                found.push(item.id);
+                                return true;
                             }
                         }
                     }
@@ -251,8 +286,7 @@ impl Index {
             pending_count -= 1;
             at = pending[pending_count];
         }
-        found.sort();
-        found
+        false
     }
 
     /// Adds the node for a range of `items`, which must not be empty, and

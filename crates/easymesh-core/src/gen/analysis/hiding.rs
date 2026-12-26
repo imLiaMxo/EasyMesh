@@ -177,8 +177,7 @@ fn is_in_cover(world: &World, spot: Vec3, opts: &GenOptions) -> bool {
     let from = spot + Vec3::Z * half_height;
     let is_blocked = |offset: Vec3| {
         let mask = MASK_NPCSOLID_BRUSHONLY;
-        let trace = world.trace_line(from, from + offset, mask, TraceFilter::None);
-        trace.fraction != 1.0
+        world.line_hits(from, from + offset, mask, TraceFilter::None)
     };
     if is_blocked(Vec3::Z * 20.0) {
         return true;
@@ -287,8 +286,7 @@ fn farthest_corner_sq(area: &Area, height: f32, eye: Vec3) -> f32 {
 
 fn can_be_shot(world: &World, eye: Vec3, target: Vec3) -> bool {
     let mask = CONTENTS_SOLID | CONTENTS_MOVEABLE | CONTENTS_PLAYERCLIP;
-    let trace = world.trace_line(eye, target, mask, TraceFilter::None);
-    trace.fraction == 1.0 && !trace.start_solid
+    !world.line_blocked(eye, target, mask, TraceFilter::None)
 }
 
 #[cfg(test)]

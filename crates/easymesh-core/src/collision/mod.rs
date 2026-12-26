@@ -360,32 +360,81 @@ impl World {
     ) -> Trace {
         let mut trace = Trace::miss(end);
         for &id in candidates.as_slice() {
-            match self.primitive(id as usize) {
-                Primitive::Brush(SolidBrush { brush, owner }) => {
-                    let before = trace.fraction;
-                    brush.sweep(start, end, mins, maxs, &mut trace);
-                    if trace.fraction < before {
-                        trace.entity = owner.map(|o| o.entity);
-                    }
-                }
-                Primitive::Triangle(DispTriangle { mesh, triangle }) => {
-                    self.meshes[mesh as usize].sweep(
-                        triangle as usize,
-                        start,
-                        end,
-                        mins,
-                        maxs,
-                        &mut trace,
-                    );
-                }
-            }
+            self.sweep_against(id as usize, start, end, mins, maxs, &mut trace);
         }
         trace
+    }
+
+    /// Records in `trace` what the box does at `id`, which must come from the
+    /// index.
+    fn sweep_against(
+        &self,
+        id: usize,
+        start: Vec3,
+        end: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+        trace: &mut Trace,
+    ) {
+        match self.primitive(id) {
+            Primitive::Brush(SolidBrush { brush, owner }) => {
+                let before = trace.fraction;
+                brush.sweep(start, end, mins, maxs, trace);
+                if trace.fraction < before {
+                    trace.entity = owner.map(|o| o.entity);
+                }
+            }
+            Primitive::Triangle(DispTriangle { mesh, triangle }) => {
+                let mesh = &self.meshes[mesh as usize];
+                mesh.sweep(triangle as usize, start, end, mins, maxs, trace);
+            }
+        }
     }
 
     /// Like `trace_hull` for a single point.
     pub fn trace_line(&self, start: Vec3, end: Vec3, mask: u32, filter: TraceFilter) -> Trace {
         self.trace_hull(start, end, Vec3::ZERO, Vec3::ZERO, mask, filter)
+    }
+
+    /// Whether `trace_line` would hit something, that is, whether its `fraction`
+    /// is less than 1. This is faster, as it stops at the first solid that does.
+    ///
+    /// Like there, starting inside a solid and leaving it is not a hit.
+    pub fn line_hits(&self, start: Vec3, end: Vec3, mask: u32, filter: TraceFilter) -> bool {
+        self.any_on_line(start, end, mask, filter, |t| t.fraction < 1.0)
+    }
+
+    /// Like `line_hits`, but also true if the line starts inside something.
+    pub fn line_blocked(&self, start: Vec3, end: Vec3, mask: u32, filter: TraceFilter) -> bool {
+        self.any_on_line(start, end, mask, filter, |t| {
+            t.fraction < 1.0 || t.start_solid
+        })
+    }
+
+    /// Whether `test` is true for a trace against any one solid. That is the same
+    /// as for a trace against all of them if `test` only looks at `start_solid`,
+    /// which is set if any of them sets it, and at whether `fraction` is less than
+    /// 1, as it is the smallest of theirs.
+    fn any_on_line(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mask: u32,
+        filter: TraceFilter,
+        test: impl Fn(&Trace) -> bool,
+    ) -> bool {
+        let point = Vec3::ZERO;
+        let (low, high) = box_around_sweep(start, end, point, point);
+        let sweep = Sweep::new(start, end, point, point);
+        self.index.any(sweep.as_ref(), low, high, |id| {
+            let id = id as usize;
+            if !self.blocks(id, mask, filter) {
+                return false;
+            }
+            let mut trace = Trace::miss(end);
+            self.sweep_against(id, start, end, point, point, &mut trace);
+            test(&trace)
+        })
     }
 
     /// The world's own brushes, not those of props or entities, that have any of

@@ -217,8 +217,8 @@ impl Search<'_> {
         }
         let target = spot + Vec3::Z * self.half_height;
         let mask = MASK_NPCSOLID_BRUSHONLY;
-        let trace = self.world.trace_line(eye, target, mask, TraceFilter::None);
-        trace.fraction == 1.0
+        let world = self.world;
+        !world.line_hits(eye, target, mask, TraceFilter::None)
     }
 }
 

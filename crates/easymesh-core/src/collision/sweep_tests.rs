@@ -126,6 +126,8 @@ struct Tally {
     /// Whether they hit, started solid and stayed solid, and were stopped by a
     /// displacement or an entity.
     outcomes: HashSet<[bool; 5]>,
+    /// Whether lines hit, and started solid.
+    answers: HashSet<(bool, bool)>,
 }
 
 impl Tally {
@@ -140,6 +142,19 @@ impl Tally {
         let (expected, all) = world.trace_hull_by_box(case);
         let found = world.trace_hull(start, end, mins, maxs, mask, filter);
         assert_eq!(bits(&found), bits(&expected), "{case:?}");
+
+        // The two ways to ask only whether a line is free.
+        let (line, _) = world.trace_hull_by_box(&Case {
+            hull: (Vec3::ZERO, Vec3::ZERO),
+            ..*case
+        });
+        let hits = line.fraction < 1.0;
+        let answers = [
+            world.line_hits(start, end, mask, filter),
+            world.line_blocked(start, end, mask, filter),
+        ];
+        assert_eq!(answers, [hits, hits || line.start_solid], "{case:?}");
+        self.answers.insert((hits, line.start_solid));
 
         self.traces += 1;
         self.tried_by_box += all.as_slice().len();
@@ -419,6 +434,7 @@ fn traces_of_a_real_map_are_the_same_as_by_box() {
         loose_brushes(&world),
         world.brushes.len(),
     );
+    assert_eq!(tally.answers.len(), 4);
     // What all of this is for.
     assert!(tally.tried * 4 < tally.tried_by_box);
 }
