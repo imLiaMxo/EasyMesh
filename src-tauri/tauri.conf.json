@@ -31,6 +31,7 @@
     "copyright": "Copyright (c) 2026 Liam Maundrill",
     "license": "MIT",
     "licenseFile": "../LICENSE",
+    "resources": { "../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt" },
     "shortDescription": "Makes Garry's Mod nav meshes from Source engine maps",
     "icon": [
       "icons/32x32.png",
