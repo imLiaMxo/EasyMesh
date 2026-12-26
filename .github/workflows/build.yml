@@ -89,7 +89,11 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build the app and its installer
-        run: npm --prefix ui exec tauri build
+        shell: bash
+        run: |
+          # The cache can hold the installer of another version.
+          rm -rf src-tauri/target/release/bundle
+          npm --prefix ui exec tauri build
 
       - name: Gather the files
         shell: bash
