@@ -641,3 +641,34 @@ Reasons are printed in plain words (`model not found`, `collision file not found
 - `easymesh-cli.exe where` finds the Garry's Mod folder and libraries.
 - `easymesh-cli.exe props <a map with props>` shows most models as `ok`; any `unreadable` reasons are worth sending back, since the collision reader could only be tested on files built here.
 - A generated nav on a map with props leaves holes where the props are, and NPCs path around them.
+
+## Carried forward from execution and review
+
+**Changed during the build (the design document is updated)**
+- Entity props (`prop_dynamic`, `prop_physics` and prop doors) are off by default. Valve's generator collides with static props only; `--dynamic-props` and `--loose-props` turn the others on.
+- Bounding-box solids are axis-aligned for static props as for entity props (unconfirmed for static props).
+- Read failures are counted per content source: a source is dropped for the rest of a map after 8 failed reads, with a warning that names it.
+
+**For the app plan's first tasks**
+- Source metadata for the map list: kind (game folder, download, game archive, folder addon, workshop item with id, engine, other game with app id), path and title for each source, in step with the search path.
+- Progress and cancel for building the search path and for loading props.
+- Move the "picked folder plus detected libraries" logic from the command-line tool into the library; consider accepting the inner `garrysmod` folder when the user picks that.
+- `DirSource::list` swallows I/O errors: a permission problem would show an empty map list without explanation.
+- Cache directory listings in `DirSource`; build the search path once per session on a worker thread and reuse it.
+- Show the `.phy` file's source in the props list when it differs from the model's; split `main.rs` of the command-line tool into modules.
+
+**Needs the owner's real install**
+- `easymesh-cli where` finds the game; `easymesh-cli props <map>` shows models as `ok`. Anything reported unreadable is worth sending back: the VPK, workshop addon and model collision readers have only seen files built here, plus the collision data inside one real map.
+- GMod's real content order (the `path` console command): this plan puts the game's own archives ahead of addons.
+- Whether game or addon folders are linked to another drive (links leading outside a folder are refused, so such models read as not found).
+- The mover and door spawnflag values against GMod's own entity definitions.
+
+**Known limits**
+- A deliberately hostile map can hold prop loading for about a minute before the read limit stops it.
+- Legacy compressed workshop downloads (`.bin`) are not opened; `garrysmod/cache/workshop` is searched instead (unverified).
+- Static prop lumps with 80-byte records (other engine branches) are reported as unsupported.
+- Only the first solid of a model is used; in the engine a multi-solid `prop_dynamic` collides through bone followers.
+- The engine's stair test does see entity props; EasyMesh with the entity switches off does not.
+
+**Test gaps worth closing when the code is next touched**
+- Larger maps in the area-building differential test; `TraceFilter::Ground` in the brute-force agreement test; a CRLF case for the KeyValues reader; walking the collision file's ledge tree once real files have been seen.
