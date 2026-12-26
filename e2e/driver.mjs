@@ -11,12 +11,15 @@ const PORT = Number(process.env.E2E_PORT ?? 4444);
 const SERVER = `http://127.0.0.1:${PORT}`;
 /** Where WebView2 can be watched and worked. */
 const DEBUGGER = `127.0.0.1:${PORT + 1}`;
+/** Longer than any answer takes, so that a driver that hangs is an error. */
+const TIMEOUT = 120_000;
 
 async function call(method, path, body) {
   const response = await fetch(`${SERVER}${path}`, {
     method,
     headers: { 'content-type': 'application/json' },
     body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(TIMEOUT),
   });
   const text = await response.text();
   let value;
@@ -92,7 +95,7 @@ export class Window {
     });
     try {
       await until('the page of the app', async () => {
-        const targets = await (await fetch(`http://${DEBUGGER}/json/list`)).json();
+        const targets = await (await fetch(`http://${DEBUGGER}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
         return targets.some((target) => target.type === 'page' && target.url.includes('tauri.localhost'));
       }, 60);
       const { sessionId } = await call('POST', '/session', {
@@ -157,6 +160,11 @@ export class Window {
           .then((ok) => done({ ok }), (error) => done({ error }));`,
       args: [command, args],
     });
+  }
+
+  /** Loads the page again, as F5 in a browser would. The app goes on. */
+  async reload() {
+    await call('POST', `/session/${this.id}/refresh`, {});
   }
 
   async screenshot() {

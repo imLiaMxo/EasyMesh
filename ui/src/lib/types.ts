@@ -72,9 +72,21 @@ export interface SessionView {
 
 export interface Loaded {
   settings: Settings;
-  session: SessionView;
   /** What was ignored in the settings file. */
   notes: string[];
+  /** Null if the game's folders were never read. */
+  session: SessionView | null;
+  /** Why the game's folders could not be read the last time, if so. */
+  error: JobError | null;
+  /** The last job since the folders were read. There is one if the page was loaded again. */
+  job: JobView | null;
+}
+
+/** How a job stands. */
+export interface JobView {
+  map: number;
+  progress: Progress | null;
+  finished: Finished | null;
 }
 
 /** One content source being opened. `index` counts from 0. */

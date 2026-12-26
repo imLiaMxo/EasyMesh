@@ -12,10 +12,10 @@
   const canUseAllGround = $derived(app.error?.kind === 'noSpawn' || app.error?.kind === 'spawnWithoutGround');
 
   function counts(summary: Summary) {
-    const parts = [count(summary.areas, 'area'), count(summary.connections, 'connection'), count(summary.ladders, 'ladder')];
+    const parts = [`Done in ${duration(summary.seconds)}`, count(summary.areas, 'area'), count(summary.connections, 'connection'), count(summary.ladders, 'ladder')];
     if (summary.hidingSpots > 0) parts.push(count(summary.hidingSpots, 'hiding spot'));
     if (summary.visibility) parts.push('visibility computed');
-    return parts.join(' · ');
+    return parts;
   }
 
   /** `Solid props: 812 static, 22 dynamic`, naming only the kinds there are. */
@@ -41,7 +41,7 @@
   </div>
 {:else if summary}
   <div class="lines">
-    <p>Done in {duration(summary.seconds)} · {counts(summary)}</p>
+    <p>{#each counts(summary) as part, i (i)}{i > 0 ? ' · ' : ''}<span class="part">{part}</span>{/each}</p>
     <div class="saved">
       <span class="label">Saved to</span>
       <PathText text={summary.savedTo} />
@@ -93,6 +93,11 @@
 
   .error button {
     margin-top: 12px;
+  }
+
+  /* A line ends between two of these, not within one. */
+  .part {
+    white-space: nowrap;
   }
 
   .saved {

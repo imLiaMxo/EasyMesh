@@ -18,6 +18,7 @@ export interface BackendEvents {
 
 /** Everything the window asks of the rest of the app. Failures reject. */
 export interface Backend {
+  /** Gives the settings even if the maps could not be read. */
   load(): Promise<Loaded>;
   setGameFolder(path: string | null): Promise<SessionView>;
   refresh(): Promise<SessionView>;

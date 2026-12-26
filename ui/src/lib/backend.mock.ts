@@ -8,9 +8,9 @@ import { mockMesh } from './mock-mesh';
 import { defaultOptions } from './options';
 import { boundsOf } from './preview';
 import type { App } from './state.svelte';
-import type { AreaRect, MapRow, Options, Progress, SaveTo, SessionView, Stage, Summary, Theme } from './types';
+import type { AreaRect, JobError, Loaded, MapRow, Options, Progress, SaveTo, SessionView, Stage, Summary, Theme } from './types';
 
-const STATES = ['notfound', 'empty', 'error-nospawn', 'many', 'running', 'done', 'loading', 'failed', 'badfile'] as const;
+const STATES = ['notfound', 'empty', 'error-nospawn', 'many', 'running', 'done', 'loading', 'failed', 'badfile', 'nofolder'] as const;
 type State = (typeof STATES)[number] | null;
 
 const GAME_FOLDER = 'D:\\SteamLibrary\\steamapps\\common\\GarrysMod';
@@ -68,7 +68,7 @@ export class MockBackend implements Backend {
 
   /** Brings the window to the state that was asked for. */
   async play(app: App) {
-    if (this.state !== 'running' && this.state !== 'done' && this.state !== 'error-nospawn') return;
+    if (!this.state || !['running', 'done', 'error-nospawn', 'nofolder'].includes(this.state)) return;
     const map = app.maps.find((m) => m.name === 'rp_downtown_v4c_v2');
     if (!map) return;
     this.hurry = true;
@@ -76,11 +76,16 @@ export class MockBackend implements Backend {
     await app.generate();
   }
 
-  async load() {
-    if (this.state === 'failed') throw 'The settings folder could not be read. Access is denied.';
-    await this.openSources(this.state === null ? 4 : 0);
+  async load(): Promise<Loaded> {
     const settings = { gameFolder: null, theme: this.theme, options: defaultOptions(), saveTo: 'gameMaps' as const };
-    return { settings, session: this.session, notes: [] };
+    const loaded = { settings, notes: [], job: null };
+    try {
+      if (this.state === 'failed') throw { kind: 'failed', message: 'The Steam folder could not be read. Access is denied.' };
+      await this.openSources(this.state === null ? 4 : 0);
+    } catch (error) {
+      return { ...loaded, session: null, error: error as JobError };
+    }
+    return { ...loaded, session: this.session, error: null };
   }
 
   async setGameFolder() {
@@ -144,7 +149,9 @@ export class MockBackend implements Backend {
   async cancel() {
     this.cancelled = true;
   }
-  async openFolder() {}
+  async openFolder(path: string) {
+    if (this.state === 'nofolder') throw { kind: 'failed', message: `The folder ${path.slice(0, path.lastIndexOf('\\'))} is not there any more.` };
+  }
 
   async on<K extends keyof BackendEvents>(event: K, listener: (payload: BackendEvents[K]) => void) {
     this.listeners[event].push(listener);

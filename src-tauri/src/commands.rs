@@ -6,39 +6,26 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use easymesh_app::{
     is_game_folder, run_job, JobError, LoadControl, LoadStep, MapRow, NoLoadControl, Options,
-    SaveTo, Session, SessionView, Settings, Summary,
+    SaveTo, Session, SessionView, Settings,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::state::{lock, stamp_now, Shell, Work};
+use crate::state::{lock, stamp_now, Busy, Finished, JobView, Loaded, Shell, Work};
 
 type Answer<T> = Result<T, JobError>;
-
-#[derive(Serialize)]
-pub struct Loaded {
-    settings: Settings,
-    session: SessionView,
-    notes: Vec<String>,
-}
 
 #[derive(Clone, Serialize)]
 struct SessionProgress<'a> {
     name: &'a str,
     index: usize,
     total: usize,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Finished {
-    Ok(Box<Summary>),
-    Error(JobError),
 }
 
 fn failed(what: &str, why: impl std::fmt::Display) -> JobError {
@@ -72,61 +59,108 @@ impl LoadControl for Watch<'_> {
     }
 }
 
-/// Reads the game's folders. The previous session stays if this fails.
-async fn open_session(app: AppHandle, settings: Settings) -> Answer<SessionView> {
-    let busy = app.state::<Shell>().slot.start(Work::Load)?;
-    let opening = tauri::async_runtime::spawn_blocking(move || {
-        busy.run(|cancel| {
-            let session = Session::open(&settings, &mut Watch { app: &app, cancel })?;
-            let view = session.view();
-            *lock(&app.state::<Shell>().session) = Some(session);
-            Ok(view)
-        })
-    });
-    opening
+/// Does work that waits for the disk, on a thread for that.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Answer<T> + Send + 'static,
+) -> Answer<T> {
+    tauri::async_runtime::spawn_blocking(work)
         .await
         .unwrap_or_else(|e| Err(failed("The maps could not be read", e)))
 }
 
+/// Does work that ends in a new session, and keeps why it failed.
+fn read_folders<T>(
+    app: &AppHandle,
+    busy: Busy,
+    work: impl FnOnce(&AtomicBool) -> Answer<T>,
+) -> Answer<T> {
+    let result = busy.run(work);
+    *lock(&app.state::<Shell>().load_error) = result.as_ref().err().cloned();
+    result
+}
+
+/// Reads the game's folders. The previous session stays if this fails.
+fn open_session(app: &AppHandle, settings: &Settings, cancel: &AtomicBool) -> Answer<SessionView> {
+    let session = Session::open(settings, &mut Watch { app, cancel })?;
+    let view = session.view();
+    app.state::<Shell>().replace_session(session);
+    Ok(view)
+}
+
+/// What a page needs at its start. The first reads the settings and the game's
+/// folders. One that was loaded again, although the window keeps the keys for that
+/// from it, finds the work that runs: a job as it stands, or the reading of the
+/// folders, whose end it waits for.
 #[tauri::command]
 pub async fn load(app: AppHandle) -> Answer<Loaded> {
-    let (settings, notes) = easymesh_app::load_settings(&config_dir(&app)?);
-    *lock(&app.state::<Shell>().settings) = settings.clone();
-    let session = open_session(app, settings.clone()).await?;
-    Ok(Loaded {
-        settings,
-        session,
-        notes,
+    let shell = app.state::<Shell>();
+    let had_job = lock(&shell.job).is_some();
+    // Taken before anything else, so that it can be cancelled from the start.
+    let busy = if had_job {
+        None
+    } else {
+        shell.slot.start(Work::Load).ok()
+    };
+    let app = app.clone();
+    blocking(move || {
+        let shell = app.state::<Shell>();
+        if let Some(busy) = busy {
+            // The answer has the error in it, beside the settings.
+            let _ = read_folders(&app, busy, |cancel| {
+                let (settings, notes) = match config_dir(&app) {
+                    Ok(dir) => easymesh_app::load_settings(&dir),
+                    Err(error) => (Settings::default(), vec![error.to_string()]),
+                };
+                *lock(&shell.settings) = settings.clone();
+                *lock(&shell.notes) = notes;
+                open_session(&app, &settings, cancel)
+            });
+        }
+        while shell.slot.is_loading() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(shell.as_it_stands())
     })
+    .await
 }
 
 /// Without a path, the game is looked for again.
 #[tauri::command]
 pub async fn set_game_folder(app: AppHandle, path: Option<PathBuf>) -> Answer<SessionView> {
-    if let Some(folder) = path.as_ref().filter(|folder| !is_game_folder(folder)) {
-        return Err(JobError::Failed(format!(
-            "{} is not a Garry's Mod folder.",
-            folder.display()
-        )));
-    }
-    let mut settings = lock(&app.state::<Shell>().settings).clone();
-    settings.game_folder = path.clone();
-    let view = open_session(app.clone(), settings).await?;
-    let shell = app.state::<Shell>();
-    // The other settings may have changed meanwhile.
-    let mut settings = lock(&shell.settings);
-    settings.game_folder = path;
-    // The folder is in use either way. The window saves it too, and says if it cannot.
-    if let Ok(dir) = config_dir(&app) {
-        let _ = easymesh_app::save_settings(&dir, &settings);
-    }
-    Ok(view)
+    let busy = app.state::<Shell>().slot.start(Work::Load)?;
+    blocking(move || {
+        let shell = app.state::<Shell>();
+        read_folders(&app, busy, |cancel| {
+            if let Some(folder) = path.as_ref().filter(|folder| !is_game_folder(folder)) {
+                return Err(JobError::Failed(format!(
+                    "{} is not a Garry's Mod folder.",
+                    folder.display()
+                )));
+            }
+            let mut settings = lock(&shell.settings).clone();
+            settings.game_folder = path.clone();
+            let view = open_session(&app, &settings, cancel)?;
+            // The other settings may have changed meanwhile.
+            let mut settings = lock(&shell.settings);
+            settings.game_folder = path;
+            // The folder is in use either way. The window saves it too, and says if it cannot.
+            if let Ok(dir) = config_dir(&app) {
+                let _ = easymesh_app::save_settings(&dir, &settings);
+            }
+            Ok(view)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn refresh(app: AppHandle) -> Answer<SessionView> {
-    let settings = lock(&app.state::<Shell>().settings).clone();
-    open_session(app, settings).await
+    let busy = app.state::<Shell>().slot.start(Work::Load)?;
+    blocking(move || {
+        let settings = lock(&app.state::<Shell>().settings).clone();
+        read_folders(&app, busy, |cancel| open_session(&app, &settings, cancel))
+    })
+    .await
 }
 
 fn dialog(window: &WebviewWindow, title: &str) -> FileDialogBuilder<tauri::Wry> {
@@ -155,8 +189,24 @@ pub async fn pick_folder(window: WebviewWindow) -> Answer<Option<PathBuf>> {
     chosen(dialog(&window, "Choose where to save nav meshes").blocking_pick_folder())
 }
 
+/// The dialog lets any path be typed.
+fn check_map_file(path: &Path) -> Answer<()> {
+    let is_map = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bsp"));
+    let why = if !path.is_file() {
+        "is not there, or is not a file"
+    } else if !is_map {
+        "is not a map. The names of map files end in .bsp"
+    } else {
+        return Ok(());
+    };
+    Err(JobError::Failed(format!("{} {why}.", path.display())))
+}
+
 #[tauri::command]
 pub async fn add_map_file(shell: State<'_, Shell>, path: PathBuf) -> Answer<MapRow> {
+    check_map_file(&path)?;
     let mut session = lock(&shell.session);
     // A map can also be opened after the reading of the game's folders was
     // cancelled. It then has no content but its own, as when there is no game.
@@ -201,8 +251,14 @@ pub async fn generate(app: AppHandle, map: u32, options: Options, save_to: SaveT
     let session = lock(&shell.session)
         .clone()
         .ok_or_else(|| JobError::Failed("The maps have not been read yet.".to_owned()))?;
+    *lock(&shell.job) = Some(JobView {
+        map,
+        progress: None,
+        finished: None,
+    });
     let window = app.clone();
     let job = move || {
+        let shell = window.state::<Shell>();
         let result = busy.run(|cancel| {
             run_job(
                 &session,
@@ -212,19 +268,26 @@ pub async fn generate(app: AppHandle, map: u32, options: Options, save_to: SaveT
                 &stamp_now(),
                 cancel,
                 &mut |progress| {
+                    shell.update_job(|job| job.progress = Some(progress));
                     let _ = window.emit("progress", progress);
                 },
             )
         });
         let finished =
             result.map_or_else(Finished::Error, |summary| Finished::Ok(Box::new(summary)));
+        // Before the slot is free, or this could be taken for the end of the next job.
+        shell.update_job(|job| job.finished = Some(finished.clone()));
+        drop(busy);
         let _ = window.emit("finished", finished);
     };
     thread::Builder::new()
         .name("job".to_owned())
         .spawn(job)
         .map(drop)
-        .map_err(|e| failed("The job could not be started", e))
+        .map_err(|e| {
+            *lock(&shell.job) = None;
+            failed("The job could not be started", e)
+        })
 }
 
 /// Stops the job or the reading of the game's folders, whichever runs.
@@ -263,5 +326,32 @@ mod tests {
             serde_json::to_value(Finished::Error(JobError::Cancelled)).unwrap(),
             json!({ "error": { "kind": "cancelled", "message": "Cancelled. Nothing was saved." } })
         );
+    }
+
+    #[test]
+    fn only_map_files_that_are_there_are_added() {
+        let folder = std::env::temp_dir().join(format!("easymesh-shell-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("folder.bsp")).unwrap();
+        for name in ["a.bsp", "B.BSP", "notes.txt", "bsp"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        let why = |name: &str| {
+            let path = folder.join(name);
+            let message = check_map_file(&path).err()?.to_string();
+            Some(message.replace(&path.display().to_string(), "It"))
+        };
+        let missing = "It is not there, or is not a file.";
+        let other = "It is not a map. The names of map files end in .bsp.";
+        for (name, expected) in [
+            ("a.bsp", None),
+            ("B.BSP", None),
+            ("none.bsp", Some(missing)),
+            ("folder.bsp", Some(missing)),
+            ("notes.txt", Some(other)),
+            ("bsp", Some(other)),
+        ] {
+            assert_eq!(why(name).as_deref(), expected, "{name}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

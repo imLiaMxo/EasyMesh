@@ -3,6 +3,7 @@ import { defaultOptions, forPreset, presetOf, roundOptions, validate, type Probl
 import type {
   Finished,
   JobError,
+  JobView,
   MapRow,
   Options,
   Preset,
@@ -88,21 +89,38 @@ export class App {
   private listening: Promise<unknown> | undefined;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private pathRequest = 0;
+  /** The end of a job that was heard of before the job itself. */
+  private early: Finished | null = null;
 
   constructor(private readonly backend: Backend) {}
 
+  /** Also finds the way back to what runs already, if the page was loaded again. */
   async load() {
+    this.early = null;
     await this.reading(async () => {
       await (this.listening ??= this.listen());
-      const { settings, session, notes } = await this.backend.load();
+      const { settings, notes, session, error, job } = await this.backend.load();
       this.settingsFolder = settings.gameFolder;
       this.theme = settings.theme;
       this.options = this.validOptions = roundOptions(settings.options);
       this.saveTo = settings.saveTo;
       this.notes = notes;
       this.settingsLoaded = true;
-      await this.replaceSession(session);
+      if (session) await this.replaceSession(session);
+      if (job) await this.follow(job);
+      else if (error) throw error;
     });
+  }
+
+  /** Shows a job that this page did not start. */
+  private async follow({ map, progress, finished }: JobView) {
+    this.selected = this.maps.find((m) => m.id === map) ?? null;
+    this.phase = 'running';
+    this.startedAt = performance.now();
+    if (progress) this.onProgress(progress);
+    const end = finished ?? this.early;
+    if (end) this.onFinished(end);
+    await this.updateSavePath();
   }
 
   private listen() {
@@ -269,7 +287,10 @@ export class App {
   }
 
   private onFinished(finished: Finished) {
-    if (!this.running) return;
+    if (!this.running) {
+      if (this.loading) this.early = finished;
+      return;
+    }
     this.cancelling = false;
     this.progress = null;
     if ('ok' in finished) {

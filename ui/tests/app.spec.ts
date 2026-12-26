@@ -364,7 +364,7 @@ test('loading, and cancelled', async ({ page }) => {
 
 test('a start that fails', async ({ page }) => {
   await open(page, '?state=failed');
-  await expect(page.getByRole('alert')).toContainText('The settings folder could not be read.');
+  await expect(page.getByRole('alert')).toContainText('The Steam folder could not be read.');
   await expect(page.getByRole('alert')).toBeVisible();
   await expect(page.getByText("Garry's Mod was not found.")).toHaveCount(0);
   await shoot(page, 'failed');
@@ -402,6 +402,55 @@ test('the preview follows the pixel ratio', async ({ page }) => {
   await session.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
   await page.evaluate(() => window.dispatchEvent(new Event('test:moved')));
   await expect.poll(pixels).toBe(1);
+});
+
+/** Whether the page keeps the browser from doing what it does by itself. */
+const isStopped = (page: Page, selector: string, type: 'keydown' | 'contextmenu', init: object = {}) =>
+  page.locator(selector).first().evaluate(
+    (element, [type, init]) => {
+      const Kind = type === 'keydown' ? KeyboardEvent : MouseEvent;
+      return !element.dispatchEvent(new Kind(type as string, { bubbles: true, cancelable: true, ...(init as object) }));
+    },
+    [type, init] as const,
+  );
+
+test('the keys that reload a page read the maps again instead', async ({ page }) => {
+  await open(page);
+  await option(page, 'gm_construct').click();
+  await page.evaluate(() => ((window as { stays?: boolean }).stays = true));
+  for (const init of [{ key: 'F5' }, { key: 'r', ctrlKey: true }, { key: 'R', ctrlKey: true, shiftKey: true }]) {
+    expect(await isStopped(page, 'body', 'keydown', init)).toBe(true);
+    await expect(page.getByRole('button', { name: 'Refresh' })).toBeDisabled();
+    // Also while that goes on, when they do nothing.
+    expect(await isStopped(page, 'body', 'keydown', init)).toBe(true);
+    await expect(option(page, 'gm_construct')).toHaveAttribute('aria-selected', 'true');
+  }
+  expect(await isStopped(page, 'body', 'keydown', { key: 'r' })).toBe(false);
+  await page.getByRole('searchbox').press('F5');
+  await expect(page.getByRole('button', { name: 'Refresh' })).toBeDisabled();
+  expect(await page.evaluate(() => (window as { stays?: boolean }).stays)).toBe(true);
+
+  await open(page, '?state=running');
+  expect(await isStopped(page, 'body', 'keydown', { key: 'F5' })).toBe(true);
+  await expect(page.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+});
+
+test('the menu of the page is only there to edit text', async ({ page }) => {
+  await open(page);
+  await expect(option(page, 'gm_construct')).toBeVisible();
+  for (const selector of ['body', 'h1', '[role=option]', 'input[type=radio]']) {
+    expect(await isStopped(page, selector, 'contextmenu')).toBe(true);
+  }
+  expect(await isStopped(page, 'input[type=search]', 'contextmenu')).toBe(false);
+});
+
+test('a folder that cannot be opened is said', async ({ page }) => {
+  await open(page, '?state=nofolder');
+  await page.getByRole('button', { name: 'Open folder' }).click();
+  await expect(page.getByRole('alert')).toContainText('garrysmod\\maps is not there any more.');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByText(/^Done in/)).toBeVisible();
+  await shoot(page, 'nofolder');
 });
 
 test('a second click on Cancel does not start another job', async ({ page }) => {

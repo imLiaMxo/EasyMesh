@@ -21,6 +21,10 @@ const realMap = join(root, '.reference/maps/dm_lockdown.bsp');
 const TITLE = 'EasyMesh';
 const IDENTIFIER = 'io.github.imliamxo.easymesh';
 
+// Far from UTC, to see that the names of backups have the local time. The app gets it
+// too. On Windows it is a setting of the machine, which the workflow makes.
+if (!onWindows) process.env.TZ = 'Asia/Kolkata';
+
 const quiet = { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' };
 const cargo = (...args) => execFileSync('cargo', [...args], { ...quiet, stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -45,52 +49,29 @@ const say = (line) => {
   appendFileSync(join(out, 'log.txt'), `${line}\n`);
 };
 
-const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'easymesh-e2e-')));
-const steam = join(temp, 'steam');
-const game = join(steam, 'steamapps/common/GarrysMod');
-const maps = join(game, 'garrysmod/maps');
-const elsewhere = join(temp, 'elsewhere');
 // Windows itself says where the settings go, whatever APPDATA is. So there the
 // real folders are used, but only if they are not there yet.
-const config = onWindows ? process.env.APPDATA : join(temp, 'config');
-const settingsFile = join(config, IDENTIFIER, 'settings.json');
-const ownFolders = onWindows ? [join(config, IDENTIFIER), join(process.env.LOCALAPPDATA, IDENTIFIER)] : [];
+const ownFolders = onWindows ? [join(process.env.APPDATA, IDENTIFIER), join(process.env.LOCALAPPDATA, IDENTIFIER)] : [];
 for (const folder of ownFolders) {
   if (existsSync(folder)) throw new Error(`EasyMesh has been used here. Move ${folder} away first.`);
 }
-const opened = join(temp, 'opened.txt');
 
-execFileSync(join(root, `target/${profile}/examples/write_fake_steam${exe}`), [steam]);
-mkdirSync(elsewhere);
-const chosen = join(temp, 'chosen');
-mkdirSync(chosen);
-copyFileSync(join(maps, 'flat_room.bsp'), join(elsewhere, 'other_room.bsp'));
-const hasRealMap = existsSync(realMap);
-if (hasRealMap) copyFileSync(realMap, join(maps, 'dm_lockdown.bsp'));
-
-const env = { EASYMESH_STEAM_ROOTS: steam };
-if (!onWindows) {
-  // What the app would open a folder with.
-  const bin = join(temp, 'bin');
-  mkdirSync(bin);
-  writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\necho "$1" >> "${opened}"\n`);
-  chmodSync(join(bin, 'xdg-open'), 0o755);
-  Object.assign(env, {
-    XDG_CONFIG_HOME: config,
-    XDG_DATA_HOME: join(temp, 'data'),
-    XDG_CACHE_HOME: join(temp, 'cache'),
-    PATH: `${bin}:${process.env.PATH}`,
-    // The file manager of whoever runs this is left alone.
-    GSETTINGS_BACKEND: 'memory',
-    DBUS_SESSION_BUS_ADDRESS: 'disabled:',
-  });
-}
-
-const savedSettings = () => JSON.parse(readFileSync(settingsFile, 'utf8'));
 const map = (name) => `//*[@role="option"][span[@class][normalize-space()="${name}"] or normalize-space()="${name}"]`;
 const themeButton = '//button[starts-with(normalize-space(), "Theme:")]';
 const preset = (name) => `//label[normalize-space()="${name}"]`;
 const info = (nav) => execFileSync(cli, ['info', nav], quiet);
+
+/**
+ * What makes the command-line tool do the same as a preset of the app, or null if it
+ * cannot. Without presets it makes the mesh only.
+ */
+function cliPreset(start) {
+  const help = execFileSync(cli, ['generate', '-h'], quiet);
+  const names = help.match(/--preset [^[]*(?:\[default[^[]*)?\[possible values: ([^\]]*)\]/)?.[1].split(', ');
+  if (!names) return start === 'mesh' ? [] : null;
+  const name = names.find((n) => n.startsWith(start)) ?? assert.fail(`no preset ${start} in ${names}`);
+  return ['--preset', name];
+}
 const listOf = (folder) => readdirSync(folder).sort();
 
 /** Writes down what there is to see when something went wrong. */
@@ -101,7 +82,7 @@ async function tellFailure(name, error) {
     await window.screenshot().then((png) => writeFileSync(join(out, `${name}.png`), png)).catch(() => {});
   }
   // The other picture will do if this fails.
-  await desktop.screen(join(out, `${name}-screen.png`)).catch(() => {});
+  await desktop?.screen(join(out, `${name}-screen.png`)).catch(() => {});
   if (error.pid) {
     say(`The web view of the app:\n${webViewCommands()}`);
     killTree(error.pid);
@@ -133,11 +114,50 @@ const watchPolicy = (window) =>
   window.run(`window.stopped = [];
     document.addEventListener('securitypolicyviolation', (e) => window.stopped.push(e.violatedDirective + ' ' + e.blockedURI));`);
 
-const desktop = startDesktop();
+let temp;
+let desktop;
 let stopDriver;
 let window;
 
 try {
+  temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'easymesh-e2e-')));
+  const steam = join(temp, 'steam');
+  const game = join(steam, 'steamapps/common/GarrysMod');
+  const maps = join(game, 'garrysmod/maps');
+  const elsewhere = join(temp, 'elsewhere');
+  const config = onWindows ? process.env.APPDATA : join(temp, 'config');
+  const settingsFile = join(config, IDENTIFIER, 'settings.json');
+  const opened = join(temp, 'opened.txt');
+
+  execFileSync(join(root, `target/${profile}/examples/write_fake_steam${exe}`), [steam]);
+  mkdirSync(elsewhere);
+  const chosen = join(temp, 'chosen');
+  mkdirSync(chosen);
+  copyFileSync(join(maps, 'flat_room.bsp'), join(elsewhere, 'other_room.bsp'));
+  const hasRealMap = existsSync(realMap);
+  if (hasRealMap) copyFileSync(realMap, join(maps, 'dm_lockdown.bsp'));
+
+  const env = { EASYMESH_STEAM_ROOTS: steam };
+  if (!onWindows) {
+    // What the app would open a folder with.
+    const bin = join(temp, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\necho "$1" >> "${opened}"\n`);
+    chmodSync(join(bin, 'xdg-open'), 0o755);
+    Object.assign(env, {
+      XDG_CONFIG_HOME: config,
+      XDG_DATA_HOME: join(temp, 'data'),
+      XDG_CACHE_HOME: join(temp, 'cache'),
+      PATH: `${bin}:${process.env.PATH}`,
+      // The file manager of whoever runs this is left alone.
+      GSETTINGS_BACKEND: 'memory',
+      DBUS_SESSION_BUS_ADDRESS: 'disabled:',
+    });
+  }
+
+  const savedSettings = () => JSON.parse(readFileSync(settingsFile, 'utf8'));
+
+  desktop = startDesktop();
   stopDriver = await startDriver(env, join(out, 'driver.log'));
   await step('the header shows the game folder and the list its maps', async () => {
     window = await Window.open(app, env);
@@ -162,7 +182,9 @@ try {
 
   // What the command-line tool makes of the same map.
   const expected = join(temp, 'expected.nav');
-  execFileSync(cli, ['generate', join(maps, 'flat_room.bsp'), '-o', expected, '--game', game], { ...quiet, stdio: 'pipe' });
+  const cliMakes = (name, options) =>
+    execFileSync(cli, ['generate', join(maps, `${name}.bsp`), '-o', expected, '--game', game, ...options], { ...quiet, stdio: 'pipe' });
+  cliMakes('flat_room', cliPreset('mesh'));
   const areas = info(expected).match(/^areas (\d+)$/m)[1];
   const nav = join(maps, 'flat_room.nav');
 
@@ -193,9 +215,8 @@ try {
     await window.press('Generate again');
     const [, name] = await window.sees(/Previous file kept as (\S+)/);
     const [, date, hour, minute] = name.match(/^flat_room\.nav\.(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})\.bak$/) ?? assert.fail(name);
-    // Elsewhere than on Windows the app may have to use UTC.
     const minutesOff = Math.abs(Date.now() - new Date(`${date}T${hour}:${minute}:00`)) / 60000;
-    assert.ok(minutesOff < (onWindows ? 3 : 24 * 60), `${name} at ${new Date()}`);
+    assert.ok(minutesOff < 3, `${name} at ${new Date()}`);
     await seesSavedPath(nav);
     assert.ok(listOf(maps).includes(name), `${name} in ${listOf(maps)}`);
     writeFileSync(join(out, 'result.png'), await window.screenshot());
@@ -296,6 +317,14 @@ try {
     assert.equal(folder.ok, join(elsewhere, 'no_spawn.nav'));
     const beside = await window.invoke('save_path', { map: id, saveTo: 'besideMap' });
     assert.equal(beside.ok, join(maps, 'no_spawn.nav'));
+    for (const [name, why] of [
+      ['none.bsp', 'is not there, or is not a file.'],
+      ['notes.txt', 'is not a map. The names of map files end in .bsp.'],
+    ]) {
+      if (name === 'notes.txt') writeFileSync(join(temp, name), '');
+      const { error } = await window.invoke('add_map_file', { path: join(temp, name) });
+      assert.equal(error.message, `${join(temp, name)} ${why}`);
+    }
     const missing = await window.invoke('open_folder', { path: join(temp, 'nowhere/a.nav') });
     assert.equal(missing.error.message, `The folder ${join(temp, 'nowhere')} is not there any more.`);
   });
@@ -324,6 +353,16 @@ try {
   };
   const working = /(?:Sampling|Creating|Analysing) .*/;
 
+  /** Loads the page again, as if one of the keys for that got through to the web view. */
+  const reload = async () => {
+    // What was stopped is forgotten with the page.
+    assert.deepEqual(await window.run('return window.stopped ?? []'), []);
+    await window.reload();
+    await watchPolicy(window);
+  };
+  const alert = () => window.run('return document.querySelector("[role=alert]")?.textContent ?? ""');
+  const chosenMap = () => window.run('return document.querySelector("h2").textContent');
+
   if (hasRealMap) {
     await step('a job can be cancelled, and leaves nothing', async () => {
       const before = listOf(maps);
@@ -336,6 +375,31 @@ try {
       await window.sees('Cancelled. Nothing was saved.');
       assert.ok(Date.now() - started < 5000);
       assert.deepEqual(listOf(maps), before);
+    });
+
+    await step('a page that is loaded again during a job shows it, and can cancel it', async () => {
+      const before = listOf(maps);
+      // The least size makes many more areas, so that the job cannot end meanwhile.
+      await window.run(`const size = document.getElementById('option-areaMaxSize');
+        size.value = '1';
+        size.dispatchEvent(new Event('input', { bubbles: true }));`);
+      await until('the size to be saved', () => savedSettings().options.areaMaxSize === 1);
+      await window.press('Generate');
+      await window.sees(working, 60);
+      await reload();
+      const [progress] = await window.sees(working);
+      say(`      after loading the page again: ${progress}`);
+      assert.equal(await chosenMap(), 'dm_lockdown');
+      assert.equal(await alert(), '');
+      assert.match((await window.invoke('refresh')).error.message, /^A mesh is being generated\./);
+      writeFileSync(join(out, 'reloaded.png'), await window.screenshot());
+      const started = Date.now();
+      await window.press('Cancel');
+      await window.sees('Cancelled. Nothing was saved.');
+      say(`      cancelled after ${Date.now() - started} ms`);
+      assert.deepEqual(listOf(maps), before);
+      await window.click(preset('Full'));
+      await until('the preset to be saved', () => savedSettings().options.areaMaxSize === 50);
     });
 
     await step('dm_lockdown with the Full preset finishes and is drawn', async () => {
@@ -352,6 +416,31 @@ try {
       assert.match(info(join(maps, 'dm_lockdown.nav')), /^areas [1-9]\d+$/m);
       writeFileSync(join(out, 'dm_lockdown.png'), await window.screenshot());
       await desktop.screen(join(out, 'dm_lockdown-screen.png'));
+      const same = cliPreset('full');
+      if (same) {
+        cliMakes('dm_lockdown', same);
+        assert.deepEqual(readFileSync(join(maps, 'dm_lockdown.nav')), readFileSync(expected));
+      } else say('      not compared: the command-line tool has no analysis');
+    });
+
+    await step('without analysis it is the mesh of the command-line tool, also if the page is loaded again on the way', async () => {
+      await window.press('Back to options');
+      await window.click(preset('Mesh only'));
+      await until('the preset to be saved', () => savedSettings().options.hidingSpots === false);
+      await window.press('Generate');
+      await window.sees(/Reading the map|Opening|Loading|Saved to|Sampling|Creating/);
+      await reload();
+      // Either the job goes on in the new page, or it ended in between.
+      await window.sees('Saved to', 60);
+      assert.equal(await chosenMap(), 'dm_lockdown');
+      assert.equal(await alert(), '');
+      assert.doesNotMatch(await window.text(), /hiding spots|visibility/);
+      cliMakes('dm_lockdown', cliPreset('mesh'));
+      assert.deepEqual(readFileSync(join(maps, 'dm_lockdown.nav')), readFileSync(expected));
+      // The slowest, for closing the window during a job.
+      await window.press('Back to options');
+      await window.click(preset('Full'));
+      await until('the preset to be saved', () => savedSettings().options.encounterSpots === true);
     });
   } else {
     say('skipped: dm_lockdown (run scripts/fetch-reference.sh)');
@@ -421,12 +510,24 @@ try {
     copyFileSync(join(steam, 'addon.gma'), join(folder, 'addon.gma'));
   }
 
+  await step('a page that is loaded again while the folders are read waits for them', async () => {
+    await window.end();
+    window = await Window.open(app, env);
+    await window.sees(/Reading .* of 20,\d+/);
+    await reload();
+    await window.sees('flat_room', 60);
+    assert.equal(await alert(), '');
+    await window.sees('Theme: Dark');
+  });
+
   await step('the first reading can be cancelled, and Browse and Refresh work after it', async () => {
     await window.end();
     window = await Window.open(app, env);
     await cancelAt(/Reading .* of 20,\d+/);
     await cancelled();
     await window.sees('Loading was cancelled.');
+    // The settings are there all the same.
+    await window.sees('Theme: Dark');
     writeFileSync(join(out, 'cancelled.png'), await window.screenshot());
     await window.press('Browse…');
     await desktop.tell('type', 'Choose a map', join(elsewhere, 'other_room.bsp'));
@@ -460,8 +561,8 @@ try {
 } finally {
   await window?.end();
   stopDriver?.();
-  desktop.stop();
-  for (const folder of [temp, ...ownFolders]) {
+  desktop?.stop();
+  for (const folder of [temp, ...ownFolders].filter(Boolean)) {
     try {
       rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch (error) {

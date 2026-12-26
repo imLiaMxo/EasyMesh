@@ -9,6 +9,7 @@
   import RunBar from './components/RunBar.svelte';
   import SaveTo from './components/SaveTo.svelte';
   import { fileSize } from './lib/format';
+  import { isReloadKey, takesText } from './lib/page';
   import { STAGE_NAMES } from './lib/stages';
   import type { App } from './lib/state.svelte';
 
@@ -35,6 +36,17 @@
     });
   });
 
+  function onkeydown(event: KeyboardEvent) {
+    if (!isReloadKey(event)) return;
+    event.preventDefault();
+    void app.refresh();
+  }
+
+  function oncontextmenu(event: MouseEvent) {
+    // It has Reload in it.
+    if (!takesText(event.target)) event.preventDefault();
+  }
+
   const spoken = $derived.by(() => {
     if (app.running) return app.progress ? STAGE_NAMES[app.progress.stage] : 'Starting';
     if (app.phase === 'done') return 'Done';
@@ -42,7 +54,7 @@
   });
 </script>
 
-<svelte:window onpagehide={() => void app.flush()} />
+<svelte:window onpagehide={() => void app.flush()} {onkeydown} {oncontextmenu} />
 
 <div class="window">
   <Header {app} />

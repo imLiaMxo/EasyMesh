@@ -5,7 +5,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use easymesh_app::{JobError, Session, Settings};
+use easymesh_app::{JobError, Progress, Session, SessionView, Settings, Summary};
+use serde::Serialize;
 use time::OffsetDateTime;
 
 #[derive(Default)]
@@ -13,7 +14,63 @@ pub struct Shell {
     /// `None` until the game's folders have been read once.
     pub session: Mutex<Option<Session>>,
     pub settings: Mutex<Settings>,
+    /// What was ignored in the settings file.
+    pub notes: Mutex<Vec<String>>,
+    /// Why the game's folders could not be read the last time, if so.
+    pub load_error: Mutex<Option<JobError>>,
+    /// The last job with this session, for a page that is loaded again.
+    pub job: Mutex<Option<JobView>>,
     pub slot: Slot,
+}
+
+/// How a job stands.
+#[derive(Clone, Serialize)]
+pub struct JobView {
+    pub map: u32,
+    pub progress: Option<Progress>,
+    pub finished: Option<Finished>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Finished {
+    Ok(Box<Summary>),
+    Error(JobError),
+}
+
+/// All that a page has to know when it is loaded.
+#[derive(Serialize)]
+pub struct Loaded {
+    settings: Settings,
+    notes: Vec<String>,
+    session: Option<SessionView>,
+    error: Option<JobError>,
+    job: Option<JobView>,
+}
+
+impl Shell {
+    pub fn as_it_stands(&self) -> Loaded {
+        Loaded {
+            settings: lock(&self.settings).clone(),
+            notes: lock(&self.notes).clone(),
+            session: lock(&self.session).as_ref().map(Session::view),
+            error: lock(&self.load_error).clone(),
+            job: lock(&self.job).clone(),
+        }
+    }
+
+    /// Takes the maps of a new session. The last job was with one of the old ones.
+    pub fn replace_session(&self, session: Session) {
+        *lock(&self.job) = None;
+        *lock(&self.session) = Some(session);
+    }
+
+    /// Changes what is known of the job that runs.
+    pub fn update_job(&self, change: impl FnOnce(&mut JobView)) {
+        if let Some(job) = &mut *lock(&self.job) {
+            change(job);
+        }
+    }
 }
 
 /// Locks, even if a thread panicked with the lock: each value is replaced as a
@@ -71,6 +128,10 @@ impl Slot {
     pub fn is_free(&self) -> bool {
         lock(&self.0).is_none()
     }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(&*lock(&self.0), Some(running) if running.work == Work::Load)
+    }
 }
 
 /// The right to work. The slot is free again once this is gone.
@@ -80,10 +141,11 @@ pub struct Busy {
 }
 
 impl Busy {
-    /// Does the work and frees the slot, so whoever is told of the result can start
-    /// the next work at once. A panic becomes an error.
+    /// Does the work. A panic becomes an error. The slot is not free before this is
+    /// dropped, which has to be before the window is told of the result: it can start
+    /// the next work at once.
     pub fn run<T>(
-        self,
+        &self,
         work: impl FnOnce(&AtomicBool) -> Result<T, JobError>,
     ) -> Result<T, JobError> {
         catch_unwind(AssertUnwindSafe(|| work(&self.cancel))).unwrap_or_else(|_| {
@@ -207,6 +269,55 @@ mod tests {
         let now = OffsetDateTime::from_unix_timestamp(1_772_600_767).unwrap();
         assert_eq!(stamp(now), "2026-03-04_0506");
         assert_eq!(stamp_now().len(), "2026-03-04_0506".len());
+    }
+
+    #[test]
+    fn it_is_known_whether_the_folders_are_being_read() {
+        let slot = Slot::default();
+        assert!(!slot.is_loading());
+        let job = slot.start(Work::Job).unwrap();
+        assert!(!slot.is_loading());
+        drop(job);
+        let _load = slot.start(Work::Load).unwrap();
+        assert!(slot.is_loading());
+    }
+
+    /// The shape is `Loaded` in `ui/src/lib/types.ts`.
+    #[test]
+    fn a_page_that_is_loaded_again_gets_the_job() {
+        let empty = || {
+            let (none, settings) = (Some(&[][..]), Settings::default());
+            Session::open_with(none, &settings, &mut easymesh_app::NoLoadControl).unwrap()
+        };
+        let shell = Shell::default();
+        *lock(&shell.notes) = vec!["A note.".to_owned()];
+        *lock(&shell.load_error) = Some(JobError::Cancelled);
+        let view = json!(shell.as_it_stands());
+        assert_eq!(view["settings"], json!(Settings::default()));
+        assert_eq!(view["notes"], json!(["A note."]));
+        assert_eq!(view["session"], json!(null));
+        assert_eq!(view["error"]["kind"], "cancelled");
+        assert_eq!(view["job"], json!(null));
+
+        shell.replace_session(empty());
+        assert_eq!(json!(shell.as_it_stands())["session"]["maps"], json!([]));
+        // Without a job there is nothing to update.
+        shell.update_job(|_| panic!("there is no job"));
+        *lock(&shell.job) = Some(JobView {
+            map: 3,
+            progress: None,
+            finished: None,
+        });
+        let job = || json!(shell.as_it_stands())["job"].clone();
+        assert_eq!(
+            job(),
+            json!({ "map": 3, "progress": null, "finished": null })
+        );
+        shell.update_job(|job| job.finished = Some(Finished::Error(JobError::NoAreas)));
+        assert_eq!(job()["finished"]["error"]["kind"], "noAreas");
+        // Its map may have another number in the next session.
+        shell.replace_session(empty());
+        assert_eq!(job(), json!(null));
     }
 
     #[test]

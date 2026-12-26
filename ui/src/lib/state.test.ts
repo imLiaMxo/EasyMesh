@@ -16,7 +16,8 @@ const summary: Summary = {
 /** Answers at once, and lets the test send the events. */
 class FakeBackend implements Backend {
   loaded: Loaded = {
-    settings: { gameFolder: null, theme: 'system', options: defaultOptions(), saveTo: 'gameMaps' }, session: session(), notes: [],
+    settings: { gameFolder: null, theme: 'system', options: defaultOptions(), saveTo: 'gameMaps' },
+    session: session(), notes: [], error: null, job: null,
   };
   generated: { map: number; options: Options; saveTo: SaveTo }[] = [];
   saved: Settings[] = [];
@@ -296,6 +297,69 @@ describe('before the settings are known', () => {
   });
 });
 
+describe('a page that is loaded again while a job runs', () => {
+  const progress = { stage: 'sampling', current: 10, total: null, seconds: 7 } as const;
+  const again = async (job: Loaded['job']) => {
+    backend.loaded = { ...backend.loaded, job };
+    app = new App(backend);
+    await app.load();
+  };
+
+  it('shows the job, and can cancel it', async () => {
+    await again({ map: 2, progress, finished: null });
+    expect([app.phase, app.selected?.name, app.progress, app.savePath]).toEqual(['running', 'gm_flatgrass', progress, 'gameMaps\\2.nav']);
+    expect([app.loading, app.trouble]).toEqual([false, '']);
+    expect(performance.now() - app.startedAt).toBeGreaterThanOrEqual(7000);
+    await app.cancel();
+    expect(backend.cancels).toBe(1);
+    backend.send('finished', { error: { kind: 'cancelled', message: '' } });
+    expect([app.phase, app.notice]).toEqual(['idle', 'Cancelled. Nothing was saved.']);
+  });
+  it('shows a job of which nothing was heard yet', async () => {
+    await again({ map: 1, progress: null, finished: null });
+    expect([app.phase, app.progress]).toEqual(['running', null]);
+    backend.send('finished', { ok: summary });
+    expect(app.phase).toBe('done');
+  });
+  it('shows the end that came while it was away', async () => {
+    await again({ map: 2, progress, finished: { ok: summary } });
+    expect([app.phase, app.selected?.id, app.summary]).toEqual(['done', 2, summary]);
+    // The event may be on its way still.
+    backend.send('finished', { ok: { ...summary, areas: 9 } });
+    expect(app.summary?.areas).toBe(1);
+  });
+  it('does not miss an end that comes before the answer', async () => {
+    backend.load = async () => {
+      const loaded = { ...backend.loaded, job: { map: 2, progress, finished: null } };
+      backend.send('progress', progress);
+      backend.send('finished', { ok: summary });
+      return loaded;
+    };
+    app = new App(backend);
+    await app.load();
+    expect([app.phase, app.summary?.areas]).toEqual(['done', 1]);
+  });
+});
+
+describe('settings with maps that could not be read', () => {
+  it.each([
+    [{ kind: 'cancelled', message: 'Cancelled.' }, '', true],
+    [{ kind: 'failed', message: 'No.' }, 'No.', false],
+  ] as const)('are used and saved: %j', async (error, trouble, loadCancelled) => {
+    backend.loaded = { ...backend.loaded, session: null, error, notes: ['a'] };
+    backend.loaded.settings = { ...backend.loaded.settings, theme: 'dark', saveTo: 'besideMap' };
+    app = new App(backend);
+    await app.load();
+    expect([app.theme, app.saveTo, app.warnings, app.starting, app.opened]).toEqual(['dark', 'besideMap', ['a'], false, false]);
+    expect([app.trouble, app.loadCancelled]).toEqual([trouble, loadCancelled]);
+    app.setOption('height', 72);
+    await app.flush();
+    expect(backend.saved.at(-1)).toMatchObject({ theme: 'dark', saveTo: 'besideMap', options: { height: 72 } });
+    await app.refresh();
+    expect([app.maps.length, app.opened, app.options.height]).toEqual([2, true, 72]);
+  });
+});
+
 describe('cancelling while the maps are read', () => {
   const cancelled = { kind: 'cancelled', message: 'Cancelled.' };
 
@@ -340,6 +404,11 @@ describe('what goes wrong is said', () => {
     await app.select(1);
     expect(app.trouble).toBe('The drive is gone.');
     expect(app.savePath).toBeNull();
+  });
+  it('when a folder cannot be opened', async () => {
+    backend.openFolder = async () => { throw { kind: 'failed', message: 'The folder D:\\x is not there any more.' }; };
+    await app.openFolder('D:\\x\\a.nav');
+    expect(app.trouble).toBe('The folder D:\\x is not there any more.');
   });
   it('when cancelling fails', async () => {
     await app.select(1);
