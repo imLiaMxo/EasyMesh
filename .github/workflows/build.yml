@@ -51,17 +51,14 @@ jobs:
         run: scripts/fetch-reference.sh
 
       - name: Install the interface's packages
-        if: hashFiles('ui/package-lock.json') != ''
         working-directory: ui
         run: npm ci
 
       - name: Check and test the interface
-        if: hashFiles('ui/package-lock.json') != ''
         working-directory: ui
         run: npm run check && npm test
 
       - name: Build the interface
-        if: hashFiles('ui/package-lock.json') != ''
         working-directory: ui
         run: npm run build
 
