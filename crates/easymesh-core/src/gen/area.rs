@@ -91,6 +91,33 @@ impl Area {
         (low, high)
     }
 
+    /// The opening to the next area, which lies on the `dir` side of this one:
+    /// its center, on the surface of this area, and half its width.
+    pub fn portal_to(&self, to: &Area, dir: Dir) -> (Vec3, f32) {
+        // Kept within this area, in case the areas do not border on each other.
+        let shared = |low: f32, high: f32, other_low: f32, other_high: f32| {
+            let start = low.max(other_low).min(high);
+            let end = high.min(other_high).max(low);
+            ((start + end) / 2.0, (end - start) / 2.0)
+        };
+        let shared_x = || shared(self.nw.x, self.se.x, to.nw.x, to.se.x);
+        let shared_y = || shared(self.nw.y, self.se.y, to.nw.y, to.se.y);
+        let ((x, half_width), y) = match dir {
+            Dir::North => (shared_x(), self.nw.y),
+            Dir::South => (shared_x(), self.se.y),
+            Dir::East | Dir::West => {
+                let (y, half_width) = shared_y();
+                let x = if dir == Dir::East {
+                    self.se.x
+                } else {
+                    self.nw.x
+                };
+                ((x, half_width), y)
+            }
+        };
+        (vec3(x, y, self.get_z(x, y)), half_width)
+    }
+
     /// Whether (x, y) is inside or on the edge.
     pub fn contains_xy(&self, x: f32, y: f32) -> bool {
         self.contains_xy_within(x, y, 0.0)
@@ -771,32 +798,9 @@ impl AreaStore {
         }
     }
 
-    /// The opening from one area to the next, which lies on the `dir` side of
-    /// `from`: its center, on the surface of `from`, and half its width.
+    /// [`Area::portal_to`] by id.
     pub fn compute_portal(&self, from: u32, to: u32, dir: Dir) -> (Vec3, f32) {
-        let (from, to) = (self.get(from), self.get(to));
-        // Kept within `from`, in case the areas do not border on each other.
-        let shared = |low: f32, high: f32, other_low: f32, other_high: f32| {
-            let start = low.max(other_low).min(high);
-            let end = high.min(other_high).max(low);
-            ((start + end) / 2.0, (end - start) / 2.0)
-        };
-        let shared_x = || shared(from.nw.x, from.se.x, to.nw.x, to.se.x);
-        let shared_y = || shared(from.nw.y, from.se.y, to.nw.y, to.se.y);
-        let ((x, half_width), y) = match dir {
-            Dir::North => (shared_x(), from.nw.y),
-            Dir::South => (shared_x(), from.se.y),
-            Dir::East | Dir::West => {
-                let (y, half_width) = shared_y();
-                let x = if dir == Dir::East {
-                    from.se.x
-                } else {
-                    from.nw.x
-                };
-                ((x, half_width), y)
-            }
-        };
-        (vec3(x, y, from.get_z(x, y)), half_width)
+        self.get(from).portal_to(self.get(to), dir)
     }
 
     /// The point on the surface of an area that is closest to `pos`, seen from

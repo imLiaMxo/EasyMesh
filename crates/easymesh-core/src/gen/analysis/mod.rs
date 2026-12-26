@@ -3,6 +3,8 @@
 
 mod encounter;
 mod hiding;
+mod parallel;
+mod query;
 mod visibility;
 
 use super::{checkpoint, GenControl, GenError, GenOptions, Phase};
@@ -51,7 +53,11 @@ pub(crate) fn analyze(
 
 /// Whether the mesh counts as analyzed after the steps that `opts` asks for.
 ///
-/// TASK 7 settles this from the reference; it is false for now.
-fn analyzed_flag(_opts: &GenOptions) -> bool {
-    false
+/// The engine says so after every analysis. Even its quickest one, which leaves
+/// out encounters and sniper spots, finds hiding spots and what is visible, so
+/// without either of those there is analysis left to do, and the engine is right
+/// to warn about it when it loads the mesh. Occupy times do not count: outside
+/// Counter-Strike they say nothing.
+fn analyzed_flag(opts: &GenOptions) -> bool {
+    opts.analysis.hiding_spots && opts.analysis.visibility
 }

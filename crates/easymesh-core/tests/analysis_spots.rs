@@ -1,0 +1,265 @@
+//! Hiding spots, sniper spots, encounters and occupy times of whole maps.
+
+mod common;
+
+use common::*;
+use easymesh_core::bsp::MapBuilder;
+use easymesh_core::{
+    generate, read_nav, write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions,
+    GenOutput, NoControl, Phase, Progress, SolidOptions, World,
+};
+use glam::vec3;
+
+/// Flags of a hiding spot.
+const IN_COVER: u8 = 1;
+const GOOD_SNIPER_SPOT: u8 = 2;
+const IDEAL_SNIPER_SPOT: u8 = 4;
+const EXPOSED: u8 = 8;
+
+fn run(
+    map: &[u8],
+    analysis: AnalysisOptions,
+    threads: usize,
+    ctl: &mut dyn GenControl,
+) -> Result<GenOutput, GenError> {
+    let bsp = Bsp::parse(map).unwrap();
+    let world = World::from_bsp(&bsp, &SolidOptions::default());
+    let opts = GenOptions {
+        analysis,
+        threads,
+        ..GenOptions::default()
+    };
+    generate(&bsp, &world, &opts, ctl)
+}
+
+fn analyze(map: MapBuilder, analysis: AnalysisOptions) -> GenOutput {
+    run(&map.build(), analysis, 0, &mut NoControl).unwrap()
+}
+
+/// Hiding and sniper spots.
+fn spots() -> AnalysisOptions {
+    AnalysisOptions {
+        hiding_spots: true,
+        sniper_spots: true,
+        ..AnalysisOptions::default()
+    }
+}
+
+fn nav_bytes(out: &GenOutput) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_nav(&out.mesh, &mut bytes).unwrap();
+    bytes
+}
+
+/// Id, x, y and flags of every hiding spot, in the order of the areas.
+fn found(out: &GenOutput) -> Vec<(u32, f32, f32, u8)> {
+    let spots = out.mesh.areas.iter().flat_map(|area| &area.hiding_spots);
+    spots.map(|s| (s.id, s.pos.x, s.pos.y, s.flags)).collect()
+}
+
+/// A walled floor, 400 wide, from x = 0 to `end`, below a ledge at z = 128 that
+/// is over x from -200 to 0.
+fn ledge(end: f32) -> MapBuilder {
+    let block = |map: MapBuilder, west: f32, north: f32, east: f32, south: f32, z: [f32; 2]| {
+        map.solid_box(vec3(west, north, z[0]), vec3(east, south, z[1]))
+    };
+    let (out, walls) = (end + 16.0, [0.0, 512.0]);
+    let map = block(MapBuilder::new(), -216.0, -216.0, out, 216.0, [-16.0, 0.0]);
+    let map = block(map, -216.0, -216.0, -200.0, 216.0, walls);
+    let map = block(map, end, -216.0, out, 216.0, walls);
+    let map = block(map, -200.0, -216.0, end, -200.0, walls);
+    let map = block(map, -200.0, 200.0, end, 216.0, walls);
+    let map = block(map, -200.0, -200.0, 0.0, 200.0, [0.0, 128.0]);
+    map.entity(&[("classname", "info_player_start"), ("origin", "-100 0 129")])
+}
+
+#[test]
+fn a_pillar_in_a_room_adds_no_corners() {
+    let pillar = flat_room().solid_box(vec3(-32.0, -32.0, 0.0), vec3(32.0, 32.0, 256.0));
+    let out = analyze(pillar, spots());
+    // The samples of the room end at 175. The pillar leaves four areas around it:
+    // one along the west wall, one along the east wall, and one north and one
+    // south of the pillar between them. The sides of the first two that face the
+    // pillar have ways through at both ends, and the other two are open to the
+    // west and east. That leaves the corners of the room, 12.5 in, and an area's
+    // corners go NW, NE, SE, SW.
+    //
+    // Each is 37.5 from two walls. Lines of 100 meet a wall if they are within
+    // 67.5 degrees of its direction (100 * cos 67.5 = 38.3): 7 of the 16 for each
+    // wall, 3 of which are the same, so 11, and 8 are enough for cover. The room
+    // is too small for snipers.
+    let expected = [
+        (1, -162.5, -162.5, IN_COVER),
+        (2, -162.5, 162.5, IN_COVER),
+        (3, 162.5, -162.5, IN_COVER),
+        (4, 162.5, 162.5, IN_COVER),
+    ];
+    assert_eq!(out.mesh.areas.len(), 4);
+    assert_eq!(found(&out), expected);
+    assert_eq!(out.stats.hiding_spots, 4);
+}
+
+#[test]
+fn open_floor_has_spots_only_at_its_far_corners() {
+    let floor = vec3(1900.0, 1900.0, 0.0);
+    let map = MapBuilder::new()
+        .solid_box(-floor - vec3(0.0, 0.0, 16.0), floor)
+        .entity(&[("classname", "info_player_start"), ("origin", "0 0 1")]);
+    let out = analyze(map, spots());
+    // The edge of the floor is as good as a wall to the corner rule, but there
+    // is nothing to stop the lines that look for cover. All of the floor is in
+    // view, up to 5300 away.
+    let spots = found(&out);
+    assert_eq!(spots.len(), 4);
+    let edge = out.mesh.areas.iter().map(|a| a.se.x).fold(0.0, f32::max);
+    for (_, x, y, flags) in spots {
+        assert_eq!((x.abs(), y.abs()), (edge - 12.5, edge - 12.5));
+        assert_eq!(flags, EXPOSED | IDEAL_SNIPER_SPOT);
+    }
+    // Areas with a neighbour on every side have none.
+    let is_inner = |a: &&easymesh_core::NavArea| a.connections.iter().all(|c| !c.is_empty());
+    let inner: Vec<_> = out.mesh.areas.iter().filter(is_inner).collect();
+    assert!(!inner.is_empty());
+    assert!(inner.iter().all(|area| area.hiding_spots.is_empty()));
+}
+
+#[test]
+fn snipers_on_a_ledge() {
+    // The floor's last samples are at x = 950 and the ledge's first at -175, so
+    // the spots are at x = -162.5 and 937.5, with cover as in any corner.
+    //
+    // From the ledge at y = -162.5: the points of the floor that are at least
+    // 1000 away and further than all before are at x = 837.5 to 937.5 in the
+    // first row, and then the last point of every row up to y = 162.5: 100 by
+    // 325, which is less than 200 by 200, and at most 1155 away. From
+    // the floor, rows on the ledge begin with their farthest point, so what is
+    // in view has no width.
+    let good = IN_COVER | GOOD_SNIPER_SPOT;
+    let short = analyze(ledge(975.0), spots());
+    let mut at: Vec<_> = found(&short);
+    at.sort_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap());
+    let at: Vec<_> = at
+        .into_iter()
+        .map(|(_, x, y, flags)| (x, y, flags))
+        .collect();
+    let expected = [
+        (-162.5, -162.5, good),
+        (-162.5, 162.5, good),
+        (937.5, -162.5, good),
+        (937.5, 162.5, good),
+    ];
+    assert_eq!(at, expected);
+
+    // More than 1500 from end to end.
+    let long = found(&analyze(ledge(2200.0), spots()));
+    assert_eq!(long.len(), 4);
+    let ideal = IN_COVER | IDEAL_SNIPER_SPOT;
+    assert!(long.iter().all(|&(.., flags)| flags == ideal), "{long:?}");
+
+    // Only if asked for.
+    let hiding = AnalysisOptions {
+        sniper_spots: false,
+        ..spots()
+    };
+    let plain = found(&analyze(ledge(2200.0), hiding));
+    assert!(plain.iter().all(|&(.., flags)| flags == IN_COVER));
+}
+
+#[test]
+fn spot_ids_count_from_one_and_survive_the_file() {
+    let out = analyze(ledge(2200.0), spots());
+    let ids: Vec<u32> = found(&out).into_iter().map(|(id, ..)| id).collect();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(read_nav(&nav_bytes(&out)).unwrap(), out.mesh);
+}
+
+/// Hiding spots and visibility are what the engine finds even in its quickest
+/// analysis.
+#[test]
+fn a_mesh_is_analyzed_if_no_essential_step_is_missing() {
+    for bits in 1..32 {
+        let on = |bit: u32| bits & (1 << bit) != 0;
+        let analysis = AnalysisOptions {
+            hiding_spots: on(0),
+            visibility: on(1),
+            sniper_spots: on(2),
+            encounter_spots: on(3),
+            occupy_times: on(4),
+        };
+        if analysis.hiding_spots || !(analysis.sniper_spots || analysis.encounter_spots) {
+            let out = analyze(flat_room(), analysis.clone());
+            assert_eq!(out.mesh.analyzed, on(0) && on(1), "{analysis:?}");
+        }
+    }
+}
+
+#[test]
+fn threads_and_repeats_change_nothing() {
+    let map = ledge(2200.0).build();
+    let bytes = |threads| nav_bytes(&run(&map, spots(), threads, &mut NoControl).unwrap());
+    let first = bytes(1);
+    assert!(first == bytes(1), "differs between runs");
+    assert!(first == bytes(3), "differs with threads");
+}
+
+/// Stops once this many areas have been analyzed.
+struct StopAt {
+    current: u64,
+    seen: u64,
+}
+
+impl GenControl for StopAt {
+    fn progress(&mut self, p: Progress) {
+        if p.phase == Phase::Analyzing {
+            assert!(self.seen <= p.current, "went back");
+            self.seen = p.current;
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.seen >= self.current
+    }
+}
+
+#[test]
+fn analysis_can_be_cancelled_in_every_step() {
+    let map = ledge(2200.0).build();
+    let plain = run(&map, AnalysisOptions::default(), 0, &mut NoControl).unwrap();
+    let areas = plain.stats.areas as u64;
+    let steps = 2;
+    for current in 1..=steps * areas {
+        let mut ctl = StopAt { current, seen: 0 };
+        let result = run(&map, spots(), 0, &mut ctl);
+        assert!(matches!(result, Err(GenError::Cancelled)), "{current}");
+    }
+}
+
+/// How many hiding spots have each value of `flags`, by value.
+fn flag_counts(out: &GenOutput) -> Vec<(u8, usize)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (.., flags) in found(out) {
+        *counts.entry(flags).or_default() += 1;
+    }
+    counts.into_iter().collect()
+}
+
+#[test]
+fn lockdown_has_the_pinned_spots() {
+    let Some(map) = real_map() else { return };
+    let out = run(&map, spots(), 0, &mut NoControl).unwrap();
+    assert_eq!(out.stats.hiding_spots, 215);
+    let expected = [
+        (IN_COVER, 55),
+        (IN_COVER | GOOD_SNIPER_SPOT, 42),
+        (IN_COVER | IDEAL_SNIPER_SPOT, 52),
+        (EXPOSED, 25),
+        (EXPOSED | GOOD_SNIPER_SPOT, 25),
+        (EXPOSED | IDEAL_SNIPER_SPOT, 16),
+    ];
+    assert_eq!(flag_counts(&out), expected);
+    let digest = fnv1a(&nav_bytes(&out));
+    assert_eq!(
+        digest, 0x24d6_3ebf_39dc_be7e,
+        "the digest is now {digest:#018x}"
+    );
+}
