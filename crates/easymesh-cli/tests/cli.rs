@@ -11,12 +11,15 @@ use easymesh_core::testmaps::{box_piece, empty_room, flat_room, ladder_room};
 use glam::{vec3, Vec3};
 use tempfile::TempDir;
 
+/// Where the Steam folder of a test is, if it makes one.
+const STEAM: &str = ".steam/steam";
+
 fn run(dir: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_easymesh-cli"))
         .args(args)
         .current_dir(dir.path())
-        // Where Steam is looked for, but for the fixed place on Windows.
-        .env("HOME", dir.path())
+        // The Steam of the machine that runs the tests must not matter.
+        .env("EASYMESH_STEAM_ROOTS", dir.path().join(STEAM))
         .output()
         .unwrap()
 }
@@ -486,8 +489,6 @@ fn no_game_gives_the_plain_mesh_and_says_so() {
     assert_eq!(stderr, [NOT_FOUND]);
 }
 
-/// On Windows Steam has a fixed place, which a test cannot move.
-#[cfg(unix)]
 #[test]
 fn without_a_steam_install_generate_says_so_once() {
     let dir = dir_with(flat_room());
@@ -742,14 +743,8 @@ fn where_reports_the_picked_install() {
     let stdout = succeed(&dir, &["where", "--game", GAME]);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines[0], format!("garrysmod: {GAME}"));
-    // The loose folder and the archive, and whatever a real Steam adds.
-    let sources = lines.iter().find_map(|l| l.strip_prefix("sources: "));
-    let sources: usize = sources.unwrap().parse().unwrap();
-    assert!(sources >= 2, "{stdout}");
-    assert!(!stdout.contains("looked in:"), "{stdout}");
-    if cfg!(unix) {
-        assert_eq!(lines[1..], ["sources: 2"]);
-    }
+    // The loose folder and the archive.
+    assert_eq!(lines[1..], ["sources: 2"]);
 }
 
 #[test]
@@ -758,29 +753,25 @@ fn where_without_steam_says_what_was_tried() {
     let out = run(&dir, &["where"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
-    assert!(stdout.starts_with("garrysmod: "), "{stdout}");
-    if cfg!(unix) {
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(
-            lines[..3],
-            ["garrysmod: not found", "sources: 0", "looked in:"]
-        );
-        let home = dir.path().to_str().unwrap();
-        let tried = &lines[3..];
-        assert!(!tried.is_empty());
-        assert!(
-            tried.iter().all(|l| l.starts_with(&format!("  {home}"))),
-            "{stdout}"
-        );
-        assert!(stdout.contains("appmanifest_4000.acf"), "{stdout}");
-    }
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[..3],
+        ["garrysmod: not found", "sources: 0", "looked in:"]
+    );
+    let home = dir.path().to_str().unwrap();
+    let tried = &lines[3..];
+    assert!(!tried.is_empty());
+    assert!(
+        tried.iter().all(|l| l.starts_with(&format!("  {home}"))),
+        "{stdout}"
+    );
+    assert!(stdout.contains("appmanifest_4000.acf"), "{stdout}");
 }
 
-/// Puts a Steam in the home folder `dir`, with a second library that has
-/// Counter-Strike: Source and, if asked for, Garry's Mod.
-#[cfg(target_os = "linux")]
+/// Puts a Steam in `dir` where `run` has it looked for, with a second library
+/// that has Counter-Strike: Source and, if asked for, Garry's Mod.
 fn steam(dir: &Path, with_gmod: bool) -> (PathBuf, PathBuf) {
-    let (main, games) = (dir.join(".steam/steam"), dir.join("games"));
+    let (main, games) = (dir.join(STEAM), dir.join("games"));
     let manifest = |library: &Path, id: u32, name: &str| {
         let steamapps = library.join("steamapps");
         fs::create_dir_all(steamapps.join("common").join(name)).unwrap();
@@ -791,7 +782,7 @@ fn steam(dir: &Path, with_gmod: bool) -> (PathBuf, PathBuf) {
     fs::create_dir_all(main.join("steamapps")).unwrap();
     let list = format!(
         "\"libraryfolders\" {{ \"1\" \"{}\" }}",
-        games.to_str().unwrap()
+        games.to_str().unwrap().replace('\\', "\\\\")
     );
     fs::write(main.join("steamapps/libraryfolders.vdf"), list).unwrap();
     let css = manifest(&games, 240, "Counter-Strike Source");
@@ -803,12 +794,11 @@ fn steam(dir: &Path, with_gmod: bool) -> (PathBuf, PathBuf) {
     (main, games)
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn where_lists_the_detected_install_libraries_and_games() {
     let dir = tempfile::tempdir().unwrap();
     let (main, games) = steam(dir.path(), true);
-    let common = games.join("steamapps/common");
+    let common = games.join("steamapps").join("common");
     let found = [
         format!("garrysmod: {}", common.join(GAME).display()),
         format!("library: {}", main.display()),
@@ -824,7 +814,6 @@ fn where_lists_the_detected_install_libraries_and_games() {
 }
 
 /// A folder that is picked has the libraries that Steam knows of too.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_picked_folder_outside_the_libraries_still_finds_other_games() {
     let dir = dir_with(flat_room());

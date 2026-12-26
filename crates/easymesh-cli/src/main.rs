@@ -14,7 +14,7 @@ use easymesh_core::{
     nav::{NAV_SUBVERSION, NAV_VERSION},
     read_nav,
     save::save_replacing,
-    steam::{self, GmodInstall},
+    steam::{self, Detection, GmodInstall},
     write_nav, Bsp, GenControl, GenError, GenOptions, LoadReport, ModelOutcome, ModelResult,
     NavMesh, Phase, Progress, PropError, PropKind, SearchPath, SkipReason, SolidOptions, World,
 };
@@ -180,6 +180,17 @@ fn read_map(map: &Path) -> anyhow::Result<Bsp> {
     Bsp::parse(&bytes).with_context(|| map.display().to_string())
 }
 
+/// Looks for Steam and Garry's Mod.
+///
+/// `EASYMESH_STEAM_ROOTS` is a hook for tests: if it is set, the Steam folders it
+/// lists, separated as in `PATH`, are used instead of this machine's own.
+fn detect() -> Detection {
+    match std::env::var_os("EASYMESH_STEAM_ROOTS") {
+        Some(roots) => steam::detect_from(&std::env::split_paths(&roots).collect::<Vec<_>>()),
+        None => steam::detect(),
+    }
+}
+
 /// The install in a folder that the user picked, with every library that Steam
 /// is known to have.
 fn install_at(folder: &Path) -> anyhow::Result<GmodInstall> {
@@ -189,7 +200,7 @@ fn install_at(folder: &Path) -> anyhow::Result<GmodInstall> {
             folder.display()
         );
     };
-    install.add_libraries(&steam::detect().libraries);
+    install.add_libraries(&detect().libraries);
     Ok(install)
 }
 
@@ -198,7 +209,7 @@ fn find_install(args: &GameArgs) -> anyhow::Result<Option<GmodInstall>> {
     match &args.game {
         _ if args.no_game => Ok(None),
         Some(folder) => install_at(folder).map(Some),
-        None => Ok(steam::detect().gmod),
+        None => Ok(detect().gmod),
     }
 }
 
@@ -356,7 +367,7 @@ fn run_where(game: Option<&Path>) -> anyhow::Result<()> {
             (Some(install), libraries, Vec::new())
         }
         None => {
-            let found = steam::detect();
+            let found = detect();
             let libraries = match &found.gmod {
                 Some(install) => install.libraries.clone(),
                 None => found.libraries,
