@@ -13,7 +13,8 @@ use crate::bsp::Bsp;
 use crate::collision::brush::Brush;
 use crate::collision::disp::DispMesh;
 use crate::collision::{
-    TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, SURF_SKY, SURF_SKY2D, WALK_THRU_EVERYTHING,
+    TraceFilter, World, CONTENTS_SOLID, MASK_NPCSOLID_BRUSHONLY, SURF_SKY, SURF_SKY2D,
+    WALK_THRU_EVERYTHING,
 };
 
 /// How far apart the positions that are tried on a surface may be. Exploring
@@ -40,20 +41,26 @@ const TRIES_PER_CHECK: usize = 256;
 /// from the world, or not at all. A place too small to be hit by positions
 /// [`SPACING`] apart can be missed.
 ///
+/// The outside of a sealed map is left out, although the tops of its ceilings
+/// could be walked on: there the map compiler makes the leaves of the map's tree
+/// solid. In a map that leaks it does not, so everything outside is seeded too,
+/// as it is in a map without a tree.
+///
 /// The seeds are ordered by Z, then Y, then X, whatever the order of the brushes.
 pub(crate) fn seed_all_walkable(
-    _bsp: &Bsp,
+    bsp: &Bsp,
     world: &World,
     opts: &GenOptions,
     existing: &[Seed],
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Seed>, Stopped> {
-    seed_within(MAX_CANDIDATES, world, opts, existing, stop)
+    seed_within(MAX_CANDIDATES, bsp, world, opts, existing, stop)
 }
 
 /// `seed_all_walkable` with another limit on the number of positions.
 fn seed_within(
     max_candidates: usize,
+    bsp: &Bsp,
     world: &World,
     opts: &GenOptions,
     existing: &[Seed],
@@ -67,7 +74,8 @@ fn seed_within(
         if i % TRIES_PER_CHECK == 0 && stop() {
             return Err(Stopped);
         }
-        seeds.extend(find_seed(world, opts, surface));
+        let seed = find_seed(world, opts, surface);
+        seeds.extend(seed.filter(|seed| !is_outside(bsp, opts, seed.pos)));
     }
     seeds.sort_by(|a, b| by_place(&a.pos, &b.pos));
 
@@ -107,6 +115,14 @@ fn find_seed(world: &World, opts: &GenOptions, surface: Vec3) -> Option<Seed> {
         && is_in_map(pos)
         && has_room(world, opts, pos, normal);
     is_seed.then_some(Seed { pos, normal })
+}
+
+/// Whether ground is outside a sealed map. The point that is looked up is well
+/// above it, so that rounding cannot put it below the surface.
+fn is_outside(bsp: &Bsp, opts: &GenOptions, ground: Vec3) -> bool {
+    let middle = ground + Vec3::Z * opts.hull.half_height;
+    let contents = bsp.leaf_contents_at(middle);
+    contents.is_some_and(|contents| contents & CONTENTS_SOLID != 0)
 }
 
 /// Whether a crouching player fits on the ground at `pos`, which one that stands
@@ -311,14 +327,14 @@ fn add_displacement_tops(mesh: &DispMesh, spacing: f32, opts: &GenOptions, found
 mod tests {
     use super::*;
     use crate::bsp::MapBuilder;
-    use crate::collision::{CONTENTS_PLAYERCLIP, CONTENTS_SOLID};
+    use crate::collision::CONTENTS_PLAYERCLIP;
     use crate::gen::test_support::load;
     use crate::testmaps::{empty_room, low_ceiling, ramp_room};
 
     fn seeds_within(max: usize, map: MapBuilder, existing: &[Seed]) -> Vec<Seed> {
-        let (_, world) = load(map);
+        let (bsp, world) = load(map);
         let opts = GenOptions::default();
-        seed_within(max, &world, &opts, existing, &mut || false).unwrap()
+        seed_within(max, &bsp, &world, &opts, existing, &mut || false).unwrap()
     }
 
     fn seeds(map: MapBuilder) -> Vec<Seed> {
@@ -541,6 +557,25 @@ mod tests {
         let found = seeds(map);
         assert!(found.len() > 50_000);
         assert!(found.iter().all(|s| is_in_map(s.pos)));
+    }
+
+    #[test]
+    fn the_outside_of_a_sealed_map_is_not_seeded() {
+        let roofed = || {
+            let (mins, maxs) = (vec3(-216.0, -216.0, 256.0), vec3(216.0, 216.0, 272.0));
+            empty_room().solid_box(mins, maxs)
+        };
+        let is_on_roof = |s: &Seed| s.pos.z > 200.0;
+        let open = seeds(roofed());
+        assert!(open.iter().any(is_on_roof));
+
+        let inside = (vec3(-200.0, -200.0, 0.0), vec3(200.0, 200.0, 256.0));
+        let sealed = seeds(roofed().sealed(inside.0, inside.1));
+        assert!(!sealed.iter().any(is_on_roof));
+        // The floor is as it was.
+        let floor: Vec<_> = open.into_iter().filter(|s| !is_on_roof(s)).collect();
+        assert!(floor.len() >= 9);
+        assert_eq!(sealed, floor);
     }
 
     #[test]

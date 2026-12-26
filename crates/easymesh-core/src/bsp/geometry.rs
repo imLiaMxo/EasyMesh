@@ -53,12 +53,43 @@ pub struct BspDisplacement {
     pub verts: Vec<Vec3>,
 }
 
+/// The planes that divide the world into leaves, for finding the leaf at a point.
+#[derive(Debug, Clone)]
+pub(super) struct LeafTree {
+    /// The root of the world's tree. A negative number `c` is leaf `-(c + 1)`,
+    /// here and in `nodes`.
+    head: i32,
+    /// The number of a plane, and the children in front of it and behind it.
+    nodes: Vec<(i32, [i32; 2])>,
+    contents: Vec<u32>,
+}
+
+impl LeafTree {
+    /// See `Bsp::leaf_contents_at`.
+    pub fn contents_at(&self, planes: &[BspPlane], point: Vec3) -> Option<u32> {
+        let mut child = self.head;
+        // No way down passes a node twice, unless the tree is corrupt.
+        for _ in 0..self.nodes.len() {
+            let (plane, children) = self.nodes.get(usize::try_from(child).ok()?)?;
+            let plane = planes.get(usize::try_from(*plane).ok()?)?;
+            let is_behind = plane.normal.dot(point) < plane.dist;
+            child = children[usize::from(is_behind)];
+            if child < 0 {
+                // `!c` is `-(c + 1)` without the overflow.
+                return self.contents.get(!child as usize).copied();
+            }
+        }
+        None
+    }
+}
+
 /// Everything this module reads from a map.
 pub(super) struct Geometry {
     pub planes: Vec<BspPlane>,
     pub brush_sides: Vec<BspBrushSide>,
     pub brushes: Vec<BspBrush>,
     pub models: Vec<BspModel>,
+    pub leaf_tree: LeafTree,
     pub displacements: Vec<BspDisplacement>,
 }
 
@@ -96,13 +127,14 @@ impl Geometry {
                 contents: r.u32(8),
             })
         })?;
-        let models = read_models(lumps, brushes.len(), MAX_MODEL_LEAFBRUSHES)?;
+        let (models, leaf_tree) = read_models(lumps, brushes.len(), MAX_MODEL_LEAFBRUSHES)?;
         let displacements = read_displacements(lumps, &texinfo_flags, MAX_DISP_GRID_VERTS)?;
         Ok(Geometry {
             planes,
             brush_sides,
             brushes,
             models,
+            leaf_tree,
             displacements,
         })
     }
@@ -114,14 +146,14 @@ fn read_models(
     lumps: &Lumps,
     brush_count: usize,
     max_leaf_brushes: usize,
-) -> Result<Vec<BspModel>, BspError> {
+) -> Result<(Vec<BspModel>, LeafTree), BspError> {
     // Leaves used to end with a cube of ambient light.
     let leaf_size = match lumps.lump_version(LUMP_LEAFS) {
         0 => LEAF_SIZE_WITH_AMBIENT,
         _ => LEAF_SIZE,
     };
     let nodes = read_lump(lumps, LUMP_NODES, NODE_SIZE, MAX_NODES, |r| {
-        Ok([r.i32(4), r.i32(8)])
+        Ok((r.i32(0), [r.i32(4), r.i32(8)]))
     })?;
     // Models without their brushes, and the root of each one's tree.
     let models = read_lump(lumps, LUMP_MODELS, MODEL_SIZE, MAX_MODELS, |r| {
@@ -133,12 +165,15 @@ fn read_models(
         };
         Ok((model, r.i32(36)))
     })?;
+    let mut contents = Vec::new();
+    let leaves = read_lump(lumps, LUMP_LEAFS, leaf_size, MAX_LEAFS, |r| {
+        contents.push(r.u32(0));
+        Ok((r.u16(24).into(), r.u16(26).into()))
+    })?;
     let mut tree = BrushTree {
         visits_left: nodes.len() + models.len(),
-        nodes,
-        leaves: read_lump(lumps, LUMP_LEAFS, leaf_size, MAX_LEAFS, |r| {
-            Ok((r.u16(24).into(), r.u16(26).into()))
-        })?,
+        nodes: nodes.iter().map(|&(_, children)| children).collect(),
+        leaves,
         leaf_brushes: read_lump(
             lumps,
             LUMP_LEAFBRUSHES,
@@ -155,11 +190,18 @@ fn read_models(
         visited: Vec::new(),
         entries_left: max_leaf_brushes,
     };
+    let leaf_tree = LeafTree {
+        // Without models there is no world, and leaf 0 stands for no tree.
+        head: models.first().map_or(-1, |&(_, head)| head),
+        nodes,
+        contents,
+    };
     let with_brushes = |(mut model, head): (BspModel, i32)| {
         model.brushes = tree.brushes_under(head)?;
         Ok(model)
     };
-    models.into_iter().map(with_brushes).collect()
+    let models = models.into_iter().map(with_brushes);
+    Ok((models.collect::<Result<_, _>>()?, leaf_tree))
 }
 
 /// The node tree that sorts a map's brushes into leaves.
@@ -761,6 +803,69 @@ mod tests {
     }
 
     #[test]
+    fn a_point_is_in_the_leaf_that_the_planes_lead_to() {
+        let (mins, maxs) = (vec3(-10., -20., -30.), vec3(10., 20., 30.));
+        let door = [(Vec3::ZERO, Vec3::ONE, CONTENTS_SOLID)];
+        let map = MapBuilder::new()
+            .solid_box(vec3(-10., -20., -40.), vec3(10., 20., -30.))
+            .brush_entity(&[("classname", "func_door")], &door)
+            .sealed(mins, maxs);
+        let bsp = Bsp::parse(&map.build()).unwrap();
+        assert_eq!(bsp.models[0].brushes, [0]);
+        assert_eq!(bsp.models[1].brushes, [1]);
+        for point in [Vec3::ZERO, mins + 1.0, maxs - 1.0] {
+            assert_eq!(bsp.leaf_contents_at(point), Some(0), "{point}");
+        }
+        for axis in Vec3::AXES {
+            for point in [axis * 31.0, axis * -31.0] {
+                assert_eq!(bsp.leaf_contents_at(point), Some(CONTENTS_SOLID), "{point}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_missing_tree_has_no_leaf_for_a_point() {
+        let plain = MapBuilder::new().solid_box(Vec3::ZERO, Vec3::ONE).build();
+        assert_eq!(
+            Bsp::parse(&plain).unwrap().leaf_contents_at(Vec3::ZERO),
+            None
+        );
+
+        let planes = [BspPlane {
+            normal: Vec3::X,
+            dist: 0.0,
+        }];
+        let at = |head, nodes: &[(i32, [i32; 2])], point| {
+            let tree = LeafTree {
+                head,
+                nodes: nodes.to_vec(),
+                contents: vec![7, 8],
+            };
+            tree.contents_at(&planes, point)
+        };
+        // Leaf 0 in front, and leaf 1 behind node 1.
+        let good = [(0, [-1, 1]), (0, [-1, -2])];
+        assert_eq!(at(0, &good, Vec3::X), Some(7));
+        assert_eq!(at(0, &good, Vec3::ZERO), Some(7));
+        assert_eq!(at(0, &good, Vec3::NEG_X), Some(8));
+        assert_eq!(at(0, &good, Vec3::NAN), Some(7));
+
+        // Around in circles.
+        assert_eq!(at(0, &[(0, [0, 0])], Vec3::X), None);
+        assert_eq!(at(0, &[(0, [1, 1]), (0, [0, 0])], Vec3::X), None);
+        // Nodes, leaves and planes that are not there.
+        assert_eq!(at(5, &good, Vec3::X), None);
+        assert_eq!(at(0, &[(0, [i32::MAX, 0])], Vec3::X), None);
+        assert_eq!(at(0, &[(0, [-3, 0])], Vec3::X), None);
+        assert_eq!(at(0, &[(0, [i32::MIN, 0])], Vec3::X), None);
+        assert_eq!(at(0, &[(1, [-1, -1])], Vec3::X), None);
+        assert_eq!(at(0, &[(-1, [-1, -1])], Vec3::X), None);
+        // No tree.
+        assert_eq!(at(0, &[], Vec3::X), None);
+        assert_eq!(at(-1, &good, Vec3::X), None);
+    }
+
+    #[test]
     fn leaves_with_ambient_light_are_longer() {
         let mut b = tree_map(&[[-2, -3]]);
         replace(&mut b, LUMP_LEAFS, 0, &leaves(56));
@@ -943,7 +1048,7 @@ mod tests {
     #[test]
     fn models_are_read_until_their_leaf_brushes_pass_the_limit() {
         let b = two_full_leaves(2);
-        let read = |max| read_models(&Lumps::new(&b).unwrap(), 3, max).map(|m| m.len());
+        let read = |max| read_models(&Lumps::new(&b).unwrap(), 3, max).map(|m| m.0.len());
         assert_eq!(read(4 * 65_535).unwrap(), 2);
         assert!(matches!(
             read(4 * 65_535 - 1),

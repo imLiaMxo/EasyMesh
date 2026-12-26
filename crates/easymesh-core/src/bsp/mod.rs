@@ -16,8 +16,10 @@ pub(crate) use lumps::{records, Lumps, HEADROOM, LUMP_GAME, LZMA_ID};
 
 pub(crate) use geometry::DISP_POWERS;
 
+use glam::Vec3;
+
 use crate::props::{read_static_props, unreadable_static_props, StaticProps};
-use geometry::Geometry;
+use geometry::{Geometry, LeafTree};
 
 /// Why a `.bsp` could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +54,7 @@ pub struct Bsp {
     pub brushes: Vec<BspBrush>,
     /// Model 0 is the world; brush entities refer to the others by number.
     pub models: Vec<BspModel>,
+    leaf_tree: LeafTree,
     pub displacements: Vec<BspDisplacement>,
     /// The zip archive of files packed into the map, or empty if it has none.
     /// Shared, since it can be most of the map.
@@ -73,6 +76,7 @@ impl Bsp {
             brush_sides: geometry.brush_sides,
             brushes: geometry.brushes,
             models: geometry.models,
+            leaf_tree: geometry.leaf_tree,
             displacements: geometry.displacements,
             // The engine never compresses this lump, only the files in it.
             pakfile: lumps.raw(lumps::LUMP_PAKFILE).into(),
@@ -80,6 +84,13 @@ impl Bsp {
             static_props: read_static_props(&lumps)
                 .unwrap_or_else(|error| unreadable_static_props(&lumps, &error)),
         })
+    }
+
+    /// The contents of the leaf of the world that `point` is in. The map
+    /// compiler makes everything outside a sealed map solid. `None` if the world
+    /// is not divided into leaves, or if the way to the leaf is damaged.
+    pub(crate) fn leaf_contents_at(&self, point: Vec3) -> Option<u32> {
+        self.leaf_tree.contents_at(&self.planes, point)
     }
 }
 

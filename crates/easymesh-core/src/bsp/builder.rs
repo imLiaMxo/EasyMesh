@@ -76,6 +76,8 @@ pub struct MapBuilder {
     /// Name and contents of each packed file.
     packed: Vec<(String, Vec<u8>)>,
     static_props: Vec<StaticProp>,
+    /// What is not outside, if the map is sealed.
+    inside: Option<(Vec3, Vec3)>,
     compress: bool,
 }
 
@@ -165,6 +167,13 @@ impl MapBuilder {
         self
     }
 
+    /// Makes everything outside a box one solid leaf, as in a map without leaks,
+    /// and the box an empty one. Other maps have no nodes at all.
+    pub fn sealed(mut self, mins: Vec3, maxs: Vec3) -> Self {
+        self.inside = Some((mins, maxs));
+        self
+    }
+
     /// Compresses every lump but the packed files, as the engine's tools do. Of
     /// the game lump they compress the parts instead of the whole.
     pub fn compress_lumps(mut self, yes: bool) -> Self {
@@ -185,7 +194,7 @@ impl MapBuilder {
     }
 
     /// Every model gets one leaf that lists all of its brushes, so the map
-    /// needs no nodes.
+    /// needs no nodes unless it is sealed.
     fn write_models(&self, lumps: &mut [Vec<u8>], texinfo: &mut TexinfoTable) {
         let ground: Vec<Vec3> = self.displacements.iter().flat_map(|d| d.corners).collect();
         let world = (&self.world, ground);
@@ -236,6 +245,38 @@ impl MapBuilder {
             // The leaf as head node, then no faces.
             put(&mut lumps[LUMP_MODELS], &[-(leaf as i32 + 1), 0, 0]);
         }
+        if let Some((mins, maxs)) = self.inside {
+            self.write_nodes(mins, maxs, plane_count, lumps);
+        }
+    }
+
+    /// Divides the world with a node for each side of the box. `first_plane` is
+    /// the number of planes so far.
+    fn write_nodes(&self, mins: Vec3, maxs: Vec3, first_plane: u16, lumps: &mut [Vec<u8>]) {
+        const HEAD_NODE_AT: usize = 36;
+
+        // The world's leaf is number 0, and the outside comes after those of the
+        // models.
+        set(&mut lumps[LUMP_LEAFS], 0, 0_u32);
+        let mut outside = [0; LEAF_SIZE];
+        set(&mut outside, 0, CONTENTS_SOLID);
+        lumps[LUMP_LEAFS].extend(outside);
+        let outside = -(self.models.len() as i32 + 2);
+
+        for (i, side) in Brush::cuboid(mins, maxs, 0, 0).planes.iter().enumerate() {
+            put(&mut lumps[LUMP_PLANES], &side.0.to_array());
+            put(&mut lumps[LUMP_PLANES], &[side.1]);
+            put(&mut lumps[LUMP_PLANES], &[0_u32]);
+
+            let i = i as i32;
+            let inside = if i == 5 { -1 } else { i + 1 };
+            let mut node = [0; NODE_SIZE];
+            set(&mut node, 0, i32::from(first_plane) + i);
+            set(&mut node, 4, outside);
+            set(&mut node, 8, inside);
+            lumps[LUMP_NODES].extend(node);
+        }
+        set(&mut lumps[LUMP_MODELS], HEAD_NODE_AT, 0_i32);
     }
 
     /// Every displacement gets a face with four vertices and edges of its own.

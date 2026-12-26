@@ -122,6 +122,18 @@ fn sky_is_not_walked_on() {
     assert!(!covers(&out, 0.0, 0.0, 316.0) && covers(&out, 0.0, 0.0, 0.0));
 }
 
+/// Both halves of the room are covered, but not the roof over them.
+#[test]
+fn the_outside_of_a_sealed_map_is_not_walked_on() {
+    let (mins, maxs) = (vec3(-216.0, -216.0, 256.0), vec3(216.0, 216.0, 272.0));
+    let map = split(flat_room())
+        .solid_box(mins, maxs)
+        .sealed(vec3(-200.0, -200.0, 0.0), vec3(200.0, 200.0, 256.0));
+    let out = gen(map, &seed_all()).unwrap();
+    assert!(covers(&out, -100.0, 50.0, 0.0) && covers(&out, 100.0, 50.0, 0.0));
+    assert!(!covers(&out, 100.0, 50.0, 272.0));
+}
+
 #[test]
 fn seeding_can_be_cancelled() {
     struct Cancelled;
