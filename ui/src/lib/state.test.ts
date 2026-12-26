@@ -1,0 +1,244 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { Backend, BackendEvents } from './backend';
+import { defaultOptions } from './options';
+import { App } from './state.svelte';
+import type { Loaded, MapRow, Options, SaveTo, SessionView, Settings, Summary } from './types';
+
+const map = (id: number, name: string, group = "Garry's Mod"): MapRow => ({ id, name, group, nav: '', size: 1 });
+const session = (over: Partial<SessionView> = {}): SessionView => ({
+  gameFolder: 'D:\\GarrysMod', lookedIn: [], maps: [map(1, 'gm_construct'), map(2, 'gm_flatgrass')], warnings: [], otherGames: [], ...over,
+});
+const summary: Summary = {
+  areas: 1, connections: 0, ladders: 0, nodes: 4, hidingSpots: 0, seconds: 1, savedTo: 'D:\\x.nav', backup: null, startedFrom: null,
+  props: [0, 0, 0], skipped: [], warnings: [], preview: [], bounds: [0, 0, 1, 1],
+};
+
+/** Answers at once, and lets the test send the events. */
+class FakeBackend implements Backend {
+  loaded: Loaded = {
+    settings: { gameFolder: null, theme: 'system', options: defaultOptions(), saveTo: 'gameMaps' }, session: session(), notes: [],
+  };
+  generated: { map: number; options: Options; saveTo: SaveTo }[] = [];
+  saved: Settings[] = [];
+  cancels = 0;
+  refuse: string | null = null;
+  picked: string | null = null;
+  next: SessionView = session();
+  folders: (string | null)[] = [];
+  private listeners: Partial<Record<keyof BackendEvents, (p: never) => void>> = {};
+
+  send<K extends keyof BackendEvents>(event: K, payload: BackendEvents[K]) {
+    (this.listeners[event] as ((p: BackendEvents[K]) => void) | undefined)?.(payload);
+  }
+  async on<K extends keyof BackendEvents>(event: K, listener: (p: BackendEvents[K]) => void) {
+    this.listeners[event] = listener as (p: never) => void;
+  }
+  async load() { return this.loaded; }
+  async setGameFolder(path: string | null) { this.folders.push(path); return this.next; }
+  async refresh() { return this.next; }
+  async pickGameFolder() { return this.picked; }
+  async pickMapFile() { return this.picked; }
+  async pickFolder() { return this.picked; }
+  async addMapFile(path: string) { return map(99, path.split('\\').pop()!.replace('.bsp', ''), 'Opened files'); }
+  async saveSettings(settings: Settings) { this.saved.push(settings); }
+  async savePath(id: number, saveTo: SaveTo) { return `${typeof saveTo === 'string' ? saveTo : saveTo.folder}\\${id}.nav`; }
+  async generate(id: number, options: Options, saveTo: SaveTo) {
+    if (this.refuse) throw this.refuse;
+    this.generated.push({ map: id, options, saveTo });
+  }
+  async cancel() { this.cancels++; }
+  async openFolder() {}
+}
+
+let backend: FakeBackend;
+let app: App;
+beforeEach(async () => {
+  backend = new FakeBackend();
+  app = new App(backend);
+  await app.load();
+});
+
+describe('starting', () => {
+  it('has the session and is idle', () => {
+    expect(app.loading).toBe(false);
+    expect(app.maps).toHaveLength(2);
+    expect(app.phase).toBe('idle');
+  });
+  it('says why it could not start', async () => {
+    backend.load = async () => { throw 'The settings folder could not be read.'; };
+    app = new App(backend);
+    await app.load();
+    expect(app.loading).toBe(false);
+    expect(app.warnings).toContain('The settings folder could not be read.');
+  });
+  it('shows notes about settings with the warnings', async () => {
+    backend.loaded = { ...backend.loaded, notes: ['a'], session: session({ warnings: ['b'] }) };
+    app = new App(backend);
+    await app.load();
+    expect(app.warnings).toEqual(['a', 'b']);
+  });
+});
+
+describe('whether it can generate', () => {
+  it('needs a map', async () => {
+    expect(app.blocked).toBe('Choose a map first.');
+    await app.select(1);
+    expect(app.blocked).toBeNull();
+    expect(app.savePath).toBe('gameMaps\\1.nav');
+  });
+  it('needs valid values', async () => {
+    await app.select(1);
+    app.setOption('slopeLimit', 7);
+    expect(app.problems.slopeLimit).toBeDefined();
+    expect(app.blocked).toBe('A value under Advanced is not valid.');
+    await app.generate();
+    expect(backend.generated).toEqual([]);
+  });
+});
+
+describe('a job', () => {
+  beforeEach(() => app.select(2));
+
+  it('runs, reports and finishes', async () => {
+    await app.generate();
+    expect(app.phase).toBe('running');
+    expect(backend.generated).toMatchObject([{ map: 2, saveTo: 'gameMaps' }]);
+    backend.send('progress', { stage: 'sampling', current: 10, total: null, seconds: 7 });
+    expect(app.progress?.stage).toBe('sampling');
+    backend.send('finished', { ok: summary });
+    expect(app.phase).toBe('done');
+    expect(app.summary?.areas).toBe(1);
+    app.backToOptions();
+    expect(app.phase).toBe('idle');
+  });
+  it('refuses a second one while it runs', async () => {
+    await app.generate();
+    await app.generate();
+    expect(backend.generated).toHaveLength(1);
+  });
+  it('can finish before the call that started it returns', async () => {
+    backend.generate = async () => backend.send('finished', { ok: summary });
+    await app.generate();
+    expect(app.phase).toBe('done');
+  });
+  it('keeps to one map while it runs', async () => {
+    await app.generate();
+    await app.select(1);
+    expect(app.selected?.id).toBe(2);
+  });
+  it('shows an error', async () => {
+    await app.generate();
+    backend.send('finished', { error: { kind: 'failed', message: 'The folder cannot be written to.' } });
+    expect(app.phase).toBe('error');
+    expect(app.error?.message).toBe('The folder cannot be written to.');
+  });
+  it('shows a refusal to start', async () => {
+    backend.refuse = 'A map is already being generated.';
+    await app.generate();
+    expect(app.phase).toBe('error');
+    expect(app.error).toEqual({ kind: 'failed', message: 'A map is already being generated.' });
+  });
+  it('can be cancelled', async () => {
+    await app.generate();
+    await app.cancel();
+    expect(app.cancelling).toBe(true);
+    await app.cancel();
+    expect(backend.cancels).toBe(1);
+    expect(app.phase).toBe('running');
+    backend.send('finished', { error: { kind: 'cancelled', message: '' } });
+    expect(app.phase).toBe('idle');
+    expect(app.cancelling).toBe(false);
+    expect(app.notice).toBe('Cancelled. Nothing was saved.');
+  });
+  it('has nothing to cancel when idle', async () => {
+    await app.cancel();
+    expect(backend.cancels).toBe(0);
+  });
+  it('runs again from all walkable ground', async () => {
+    await app.generate();
+    backend.send('finished', { error: { kind: 'noSpawn', message: 'x' } });
+    await app.generateFromAllGround();
+    expect(app.options.seedAllWalkable).toBe(true);
+    expect(backend.generated[1]?.options.seedAllWalkable).toBe(true);
+    expect(app.phase).toBe('running');
+  });
+  it('gives way to the options when another map is chosen', async () => {
+    await app.generate();
+    backend.send('finished', { ok: summary });
+    await app.select(1);
+    expect(app.phase).toBe('idle');
+  });
+  it('ignores a stray event', () => {
+    backend.send('finished', { ok: summary });
+    backend.send('progress', { stage: 'saving', current: 0, total: null, seconds: 0 });
+    expect(app.phase).toBe('idle');
+  });
+});
+
+describe('options', () => {
+  it('follow the preset, and give Custom after a change', () => {
+    app.setPreset('full');
+    expect(app.options.visibility).toBe(true);
+    app.setOption('deathDrop', 200);
+    expect(app.preset).toBe('custom');
+    app.resetOptions();
+    expect(app.preset).toBe('meshOnly');
+  });
+  it('turn off what needs hiding spots along with them', () => {
+    app.setPreset('full');
+    app.setOption('hidingSpots', false);
+    expect([app.options.sniperSpots, app.options.encounterSpots]).toEqual([false, false]);
+    expect(app.problems).toEqual({});
+  });
+  it('are saved, unless one is not valid', async () => {
+    app.setOption('height', 72);
+    await app.flush();
+    expect(backend.saved.at(-1)?.options.height).toBe(72);
+    const saves = backend.saved.length;
+    app.setOption('height', NaN);
+    await app.flush();
+    expect(backend.saved).toHaveLength(saves);
+  });
+  it('cycle the theme and remember it', async () => {
+    const seen = [1, 2, 3].map(() => { app.cycleTheme(); return app.theme; });
+    expect(seen).toEqual(['light', 'dark', 'system']);
+    await app.flush();
+    expect(backend.saved).not.toHaveLength(0);
+  });
+});
+
+describe('folders and files', () => {
+  it('opens a map file and selects it', async () => {
+    backend.picked = 'C:\\maps\\my_map.bsp';
+    await app.browse();
+    expect(app.selected?.name).toBe('my_map');
+    expect(app.maps[0]?.id).toBe(99);
+  });
+  it('keeps the selection over a refresh that gives new numbers', async () => {
+    await app.select(2);
+    backend.next = session({ maps: [map(7, 'gm_flatgrass'), map(8, 'zz')] });
+    await app.refresh();
+    expect(app.selected?.id).toBe(7);
+  });
+  it('opens a chosen file again if a refresh drops it', async () => {
+    backend.picked = 'C:\\maps\\my_map.bsp';
+    await app.browse();
+    await app.refresh();
+    expect(app.selected?.name).toBe('my_map');
+  });
+  it('goes back to the working folder when the chosen one is no good', async () => {
+    backend.picked = 'C:\\Windows';
+    backend.setGameFolder = async (path) => { backend.folders.push(path); return path === 'C:\\Windows' ? session({ gameFolder: null, maps: [] }) : session(); };
+    await app.changeGameFolder();
+    expect(backend.folders).toEqual(['C:\\Windows', 'D:\\GarrysMod']);
+    expect(app.maps).toHaveLength(2);
+    expect(app.warnings[0]).toBe("C:\\Windows is not a Garry's Mod folder.");
+  });
+  it('saves to a chosen folder', async () => {
+    await app.select(1);
+    backend.picked = 'E:\\navs';
+    await app.chooseSaveFolder();
+    expect(app.saveTo).toEqual({ folder: 'E:\\navs' });
+    expect(app.savePath).toBe('E:\\navs\\1.nav');
+  });
+});

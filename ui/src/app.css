@@ -1,0 +1,201 @@
+/* System follows Windows by itself: light-dark() goes by the colour scheme. */
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#f9f9f9, #202020);
+  --field: light-dark(#ffffff, #2a2a2a);
+  --hover: light-dark(#ececec, #303030);
+  --press: light-dark(#e2e2e2, #393939);
+  --text: light-dark(#1c1c1c, #efefef);
+  --muted: light-dark(#5e5e5e, #a8a8a8);
+  --rule: light-dark(#dcdcdc, #383838);
+  --edge: light-dark(#adadad, #5e5e5e);
+  --accent: light-dark(#0b5cad, #63b0ee);
+  /* Behind white text. Lines and rings on a dark window need the lighter one. */
+  --accent-fill: light-dark(#0b5cad, #2b6ba6);
+  --accent-fill-hover: light-dark(#094f96, #3277b6);
+  --problem: light-dark(#a8261c, #f29a8e);
+  --canvas: light-dark(#efefef, #191919);
+
+  --control: 28px;
+  --gutter: 24px;
+  /* Where text starts in the left column: in line with the search field's. */
+  --indent: 21px;
+
+  font: 13px/20px 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  background: var(--bg);
+  accent-color: light-dark(#454545, #c4c4c4);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  cursor: default;
+  user-select: none;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+h1,
+h2,
+h3 {
+  font-size: inherit;
+  font-weight: 600;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  font-variant-numeric: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button,
+select,
+input:not([type='checkbox'], [type='radio']) {
+  height: var(--control);
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  background: var(--field);
+}
+
+button {
+  padding: 0 12px;
+  white-space: nowrap;
+}
+
+button:hover:enabled,
+select:hover:enabled {
+  background: var(--hover);
+}
+
+button:active:enabled {
+  background: var(--press);
+}
+
+button:disabled,
+select:disabled,
+input:disabled:not([type='checkbox'], [type='radio']) {
+  opacity: 0.5;
+}
+
+label:has(> :disabled) {
+  color: color-mix(in srgb, var(--text) 55%, transparent);
+}
+
+button.text {
+  padding: 0 8px;
+  border-color: transparent;
+  background: none;
+}
+
+button.text:hover:enabled {
+  background: var(--hover);
+}
+
+button.text:active:enabled {
+  background: var(--press);
+}
+
+button.primary {
+  min-width: 104px;
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
+  color: #ffffff;
+}
+
+button.primary:hover:enabled {
+  border-color: var(--accent-fill-hover);
+  background: var(--accent-fill-hover);
+}
+
+button.primary:disabled {
+  border-color: var(--edge);
+  background: none;
+  color: var(--text);
+}
+
+input:not([type='checkbox'], [type='radio']) {
+  padding: 0 8px;
+  user-select: text;
+}
+
+input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+select {
+  padding: 0 4px;
+}
+
+input[type='checkbox'],
+input[type='radio'] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+summary {
+  width: fit-content;
+  border-radius: 4px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 12px;
+}
+
+.problem {
+  color: var(--problem);
+}
+
+.spoken {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
