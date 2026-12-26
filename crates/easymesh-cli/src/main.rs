@@ -538,6 +538,7 @@ impl Reporter {
             match progress.phase {
                 Phase::Sampling => "sampling",
                 Phase::CreatingAreas => "creating areas",
+                Phase::Analyzing => "analyzing",
                 Phase::Finishing => "finishing",
             }
             .to_owned()
@@ -639,6 +640,7 @@ mod tests {
         assert_eq!(at(Phase::Sampling, 30, 1999), None);
         assert!(at(Phase::CreatingAreas, 0, 2000).is_some());
         assert_eq!(at(Phase::CreatingAreas, 1, 9000), None);
-        assert_eq!(at(Phase::Finishing, 0, 9001).as_deref(), Some("finishing"));
+        assert_eq!(at(Phase::Analyzing, 0, 9001).as_deref(), Some("analyzing"));
+        assert_eq!(at(Phase::Finishing, 0, 9002).as_deref(), Some("finishing"));
     }
 }

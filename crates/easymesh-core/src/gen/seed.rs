@@ -4,7 +4,7 @@ use glam::{vec3, Vec3};
 
 use super::node::snap_to_grid;
 use super::options::GenOptions;
-use super::{nav_trace_maxs, nav_trace_mins, DUCK_HEIGHT};
+use super::{nav_trace_maxs, nav_trace_mins, GenError, DUCK_HEIGHT};
 use crate::bsp::Entity;
 use crate::collision::{TraceFilter, World, MASK_NPCSOLID_BRUSHONLY, WALK_THRU_EVERYTHING};
 
@@ -44,6 +44,22 @@ pub struct SeedChoice {
     pub class: String,
     /// The class is not `info_player_start`.
     pub fallback: bool,
+}
+
+impl SeedChoice {
+    /// Why nothing can be expected from these seeds, if so.
+    ///
+    /// A spawn over the void has a seed too, but one without ground; see
+    /// `find_ground_for_node`.
+    pub(crate) fn problem(&self, opts: &GenOptions) -> Option<GenError> {
+        if self.class.is_empty() {
+            return Some(GenError::NoSpawn);
+        }
+        let is_walkable = |seed: &Seed| seed.normal.z >= opts.slope_limit;
+        (!self.seeds.iter().any(is_walkable)).then(|| GenError::SpawnWithoutGround {
+            class: self.class.clone(),
+        })
+    }
 }
 
 /// Seeds from the first spawn of the first class that the map has.

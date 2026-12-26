@@ -1,7 +1,9 @@
 //! Builds a navigation mesh by exploring a map, as `nav_generate` does.
 
+mod analysis;
 pub mod area;
 pub mod build;
+mod cleanup;
 pub mod connect;
 pub mod fixup;
 pub mod ladder;
@@ -11,12 +13,17 @@ pub mod options;
 pub mod refine;
 pub mod sample;
 pub mod seed;
+mod seed_all;
 
 use glam::{vec3, Vec3};
 
 use crate::bsp::{Bsp, Entity};
 use crate::collision::World;
 use crate::nav::{NavError, NavLadder, NavMesh};
+
+use analysis::analyze;
+use cleanup::clean_tiny_areas;
+use seed_all::seed_all_walkable;
 
 pub use area::{Area, AreaStore};
 pub use build::build_areas;
@@ -27,7 +34,7 @@ pub use fixup::{fix_up_generated_areas, post_process_cliff_areas};
 pub use ladder::{build_ladders, connect_ladders, ladder_ends};
 pub use node::{snap_to_grid, Node, NodeId, NodeStore};
 pub use obstacle::handle_obstacle_top_areas;
-pub use options::{GenOptions, HullOptions};
+pub use options::{AnalysisOptions, GenOptions, HullOptions};
 pub use refine::{
     mark_stair_areas, split_areas_under_overhangs, square_up_areas, stitch_and_remove_jump_areas,
 };
@@ -72,6 +79,10 @@ pub enum Phase {
     /// Making areas out of the nodes. `Progress::current` is the number of
     /// passes that are done.
     CreatingAreas,
+    /// Working out what the areas are good for, if [`GenOptions::analysis`] asks
+    /// for any of it. `Progress::current` is the number of areas that are done,
+    /// counted anew for each kind of analysis and added up.
+    Analyzing,
     /// Checking the result.
     Finishing,
 }
@@ -105,9 +116,15 @@ pub enum GenError {
     /// See [`GenOptions::validate`].
     #[error("invalid options: {0}")]
     InvalidOptions(String),
-    /// There is no spawn, or no walkable ground could be found from it.
-    #[error("no usable spawn point")]
-    NoSeed,
+    /// None of the spawns that generation looks for is in the map.
+    #[error("the map has no spawn point to start from")]
+    NoSpawn,
+    /// `class` is that of the first spawn that was tried.
+    #[error("no walkable ground was found under the map's spawn points (first tried: {class})")]
+    SpawnWithoutGround { class: String },
+    /// There is walkable ground to start from, but not enough for an area.
+    #[error("nothing walkable was found from the map's spawn point")]
+    NoAreas,
     /// Going on could use up all memory. No playable map comes close.
     #[error("the map produces more than {MAX_NODES} sample points")]
     TooLarge,
@@ -135,7 +152,11 @@ pub struct Stats {
     /// Links from one area to another; a link both ways counts twice.
     pub connections: usize,
     pub ladders: usize,
-    /// The class of the spawn that exploring started from.
+    /// How many areas [`GenOptions::clean_tiny_areas`] removed.
+    pub removed_areas: usize,
+    pub hiding_spots: usize,
+    /// The class of the spawn that exploring started from. Empty if it could only
+    /// start from other ground, by [`GenOptions::seed_all_walkable`].
     pub seed_class: String,
     /// The class is not `info_player_start`.
     pub seed_fallback: bool,
@@ -267,7 +288,8 @@ fn checkpoint(
 
 /// Generates the mesh of a map. `world` must have been made from `bsp`.
 ///
-/// Fails with [`GenError::NoSeed`] rather than give a mesh without areas.
+/// Fails with [`GenError::NoSpawn`], [`GenError::SpawnWithoutGround`] or
+/// [`GenError::NoAreas`] rather than give a mesh without areas.
 pub fn generate(
     bsp: &Bsp,
     world: &World,
@@ -286,28 +308,45 @@ fn generate_within(
     ctl: &mut dyn GenControl,
 ) -> Result<GenOutput, GenError> {
     opts.validate().map_err(GenError::InvalidOptions)?;
-    let choice = find_seeds(world, &bsp.entities, opts);
+    let mut choice = find_seeds(world, &bsp.entities, opts);
+    let mut problem = choice.problem(opts);
+    if opts.seed_all_walkable {
+        let mut stop = || ctl.cancelled();
+        let more = seed_all_walkable(bsp, world, opts, &choice.seeds, &mut stop)?;
+        if !more.is_empty() && problem.take().is_some() {
+            (choice.class, choice.fallback) = (String::new(), false);
+        }
+        choice.seeds.extend(more);
+    }
     if choice.seeds.is_empty() {
-        return Err(GenError::NoSeed);
+        return Err(problem.unwrap_or(GenError::NoAreas));
     }
     let mut draft = Draft::sample(world, &bsp.entities, opts, choice.seeds, max_nodes, ctl)?;
     for (done, pass) in PASSES.iter().enumerate() {
         checkpoint(ctl, Phase::CreatingAreas, done, Some(PASSES.len()))?;
         pass.run(&mut draft, world, opts, &mut || ctl.cancelled())?;
     }
-    checkpoint(ctl, Phase::Finishing, 0, None)?;
 
-    let mesh = NavMesh {
+    let mut mesh = NavMesh {
         bsp_size: bsp.file_size,
         analyzed: false,
         places: Vec::new(),
         areas: draft.areas.into_nav_areas(),
         ladders: draft.ladders,
     };
-    // A spawn over the void is a seed too, but nothing can be sampled there.
+    // Only now, since ladders may have led somewhere even if the spawn did not.
     if mesh.areas.is_empty() {
-        return Err(GenError::NoSeed);
+        return Err(problem.unwrap_or(GenError::NoAreas));
     }
+    let removed_areas = if opts.clean_tiny_areas {
+        clean_tiny_areas(&mut mesh)
+    } else {
+        0
+    };
+    if opts.analysis.any() {
+        analyze(&mut mesh, world, bsp, opts, ctl)?;
+    }
+    checkpoint(ctl, Phase::Finishing, 0, None)?;
     mesh.validate()?;
     let links = mesh.areas.iter().flat_map(|area| &area.connections);
     let stats = Stats {
@@ -315,6 +354,8 @@ fn generate_within(
         areas: mesh.areas.len(),
         connections: links.map(Vec::len).sum(),
         ladders: mesh.ladders.len(),
+        removed_areas,
+        hiding_spots: mesh.areas.iter().map(|area| area.hiding_spots.len()).sum(),
         seed_class: choice.class,
         seed_fallback: choice.fallback,
     };

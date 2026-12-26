@@ -2,6 +2,7 @@
 
 mod file;
 
+use file::MAX_SPOTS;
 pub use file::{read_nav, write_nav};
 
 use std::collections::HashSet;
@@ -196,11 +197,23 @@ pub enum NavError {
     EmptyArea(u32),
     #[error("ladder {0} has a measurement that is not finite")]
     NonFiniteLadder(u32),
+    #[error("a hiding spot in area {0} has id 0")]
+    ZeroSpotId(u32),
+    #[error("duplicate hiding spot id {0}")]
+    DuplicateSpotId(u32),
+    #[error("area {area} refers to missing hiding spot {spot}")]
+    DanglingSpot { area: u32, spot: u32 },
+    #[error("area {0} has more than {MAX_SPOTS} hiding spots")]
+    TooManyHidingSpots(u32),
+    #[error("an encounter in area {0} has more than {MAX_SPOTS} spots")]
+    TooManyEncounterSpots(u32),
+    #[error("area {0} inherits visibility from itself")]
+    InheritsFromItself(u32),
 }
 
 impl NavMesh {
-    /// Checks that every id is usable, every reference resolves, and every area
-    /// and ladder is somewhere and has a size.
+    /// Checks that every id is usable, every reference resolves, every area and
+    /// ladder is somewhere and has a size, and every list of spots fits the file.
     pub fn validate(&self) -> Result<(), NavError> {
         let mut area_ids = HashSet::new();
         for area in &self.areas {
@@ -217,6 +230,20 @@ impl NavMesh {
             }
             if area.se.x <= area.nw.x || area.se.y <= area.nw.y {
                 return Err(NavError::EmptyArea(area.id));
+            }
+        }
+        let mut spot_ids = HashSet::new();
+        for area in &self.areas {
+            if area.hiding_spots.len() > MAX_SPOTS {
+                return Err(NavError::TooManyHidingSpots(area.id));
+            }
+            for spot in &area.hiding_spots {
+                if spot.id == 0 {
+                    return Err(NavError::ZeroSpotId(area.id));
+                }
+                if !spot_ids.insert(spot.id) {
+                    return Err(NavError::DuplicateSpotId(spot.id));
+                }
             }
         }
         let mut ladder_ids = HashSet::new();
@@ -254,9 +281,23 @@ impl NavMesh {
                 require(area.id, to)?;
             }
             require_if_set(area.id, area.inherit_visibility_from)?;
+            if area.inherit_visibility_from == area.id {
+                return Err(NavError::InheritsFromItself(area.id));
+            }
             for encounter in &area.encounters {
-                require_if_set(area.id, encounter.from_area)?;
-                require_if_set(area.id, encounter.to_area)?;
+                require(area.id, encounter.from_area)?;
+                require(area.id, encounter.to_area)?;
+                if encounter.spots.len() > MAX_SPOTS {
+                    return Err(NavError::TooManyEncounterSpots(area.id));
+                }
+                for &SpotOrder { spot_id: spot, .. } in &encounter.spots {
+                    if !spot_ids.contains(&spot) {
+                        return Err(NavError::DanglingSpot {
+                            area: area.id,
+                            spot,
+                        });
+                    }
+                }
             }
             for &ladder in area.ladders_up.iter().chain(&area.ladders_down) {
                 if !ladder_ids.contains(&ladder) {

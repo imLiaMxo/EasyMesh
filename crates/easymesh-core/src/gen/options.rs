@@ -2,6 +2,9 @@
 
 use super::MAX_COORD;
 
+/// The most threads that can be asked for.
+const MAX_THREADS: usize = 256;
+
 /// The size and abilities of whoever will walk the mesh, in map units. The
 /// defaults are the ones GMod generates with.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +43,46 @@ impl Default for HullOptions {
     }
 }
 
+/// What is worked out about the areas once they are made. GMod leaves all of it
+/// out unless it is asked to analyze.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnalysisOptions {
+    pub hiding_spots: bool,
+    /// Needs `hiding_spots`, as it only tells which of them suit a sniper.
+    pub sniper_spots: bool,
+    /// Needs `hiding_spots`.
+    pub encounter_spots: bool,
+    pub occupy_times: bool,
+    pub visibility: bool,
+}
+
+impl AnalysisOptions {
+    /// Whether there is anything to do.
+    pub fn any(&self) -> bool {
+        // Names every field, so that a new one cannot be forgotten here.
+        let AnalysisOptions {
+            hiding_spots,
+            sniper_spots,
+            encounter_spots,
+            occupy_times,
+            visibility,
+        } = *self;
+        hiding_spots || sniper_spots || encounter_spots || occupy_times || visibility
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (is_on, name) in [
+            (self.encounter_spots, "encounter spots"),
+            (self.sniper_spots, "sniper spots"),
+        ] {
+            if is_on && !self.hiding_spots {
+                return Err(format!("{name} need hiding spots"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How a mesh is generated. The defaults copy GMod, except that
 /// `spawn_fallback` lets maps without an `info_player_start` be generated too.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +104,18 @@ pub struct GenOptions {
     /// Find the map's ladders, and start from their ends too. The engine's
     /// generator does neither outside Left 4 Dead: ladders are added by hand.
     pub ladders: bool,
+    pub analysis: AnalysisOptions,
+    /// Start from all walkable ground, and not only from a spawn. The engine has
+    /// nothing like it.
+    pub seed_all_walkable: bool,
+    /// Remove tiny groups of areas that are cut off from the rest. The engine has
+    /// nothing like it.
+    pub clean_tiny_areas: bool,
+    /// How many threads analysis may use; 0 is as many as suit the machine. The
+    /// result does not depend on it.
+    pub threads: usize,
+    /// How far apart areas can be and still see each other.
+    pub max_view_distance: f32,
 }
 
 impl Default for GenOptions {
@@ -78,6 +133,11 @@ impl Default for GenOptions {
             displacement_test: 10000,
             spawn_fallback: true,
             ladders: false,
+            analysis: AnalysisOptions::default(),
+            seed_all_walkable: false,
+            clean_tiny_areas: false,
+            threads: 0,
+            max_view_distance: 6000.0,
         }
     }
 }
@@ -113,6 +173,18 @@ impl GenOptions {
             let value = self.displacement_test;
             return Err(format!("displacement_test must be 0 or more, not {value}"));
         }
+        if self.threads > MAX_THREADS {
+            let value = self.threads;
+            return Err(format!("threads must be 0 to {MAX_THREADS}, not {value}"));
+        }
+        let distance = self.max_view_distance;
+        // NaN is outside too.
+        if !(100.0..=100_000.0).contains(&distance) {
+            return Err(format!(
+                "max_view_distance must be 100 to 100000, not {distance}"
+            ));
+        }
+        self.analysis.validate()?;
         self.hull.validate()
     }
 }
@@ -197,6 +269,38 @@ mod tests {
     }
 
     #[test]
+    fn analysis_numbers_have_bounds() {
+        let set = |o: &mut GenOptions, v| o.max_view_distance = v;
+        let bad = [99.9, 100000.1, -1.0, 0.0, f32::NAN, f32::INFINITY];
+        check("max_view_distance", set, &[100.0, 100000.0], &bad);
+        let set = |o: &mut GenOptions, v| o.threads = v;
+        check("threads", set, &[0, 1, 256], &[257, usize::MAX]);
+    }
+
+    #[test]
+    fn some_analysis_needs_hiding_spots() {
+        type Set = fn(&mut AnalysisOptions);
+        let steps: [(Set, &str); 2] = [
+            (
+                |a| a.encounter_spots = true,
+                "encounter spots need hiding spots",
+            ),
+            (|a| a.sniper_spots = true, "sniper spots need hiding spots"),
+        ];
+        for (set, why) in steps {
+            let mut opts = GenOptions::default();
+            set(&mut opts.analysis);
+            assert_eq!(opts.validate(), Err(why.to_owned()));
+            opts.analysis.hiding_spots = true;
+            assert_eq!(opts.validate(), Ok(()));
+        }
+        let mut opts = GenOptions::default();
+        opts.analysis.occupy_times = true;
+        opts.analysis.visibility = true;
+        assert_eq!(opts.validate(), Ok(()));
+    }
+
+    #[test]
     fn slopes_have_bounds() {
         type Set = fn(&mut GenOptions, f32);
         let limits: [(&str, Set); 3] = [
@@ -275,5 +379,7 @@ mod tests {
         );
         assert!(o.fence_tops && o.fixup_jump_areas && o.jump_connections && o.spawn_fallback);
         assert!(!o.ladders);
+        assert_eq!((o.threads, o.max_view_distance), (0, 6000.0));
+        assert!(!o.seed_all_walkable && !o.clean_tiny_areas && !o.analysis.any());
     }
 }

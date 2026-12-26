@@ -14,6 +14,8 @@ use tempfile::TempDir;
 /// Where the Steam folder of a test is, if it makes one.
 const STEAM: &str = ".steam/steam";
 
+const NO_SPAWN: &str = "error: the map has no spawn point to start from";
+
 fn run(dir: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_easymesh-cli"))
         .args(args)
@@ -156,7 +158,7 @@ fn failure_leaves_the_existing_nav_alone() {
     let dir = dir_with(empty_room());
     fs::write(dir.path().join("room.nav"), b"old").unwrap();
     let error = fail(&dir, &["generate", "room.bsp", "--no-game"]);
-    assert!(error.contains("no usable spawn point"), "{error}");
+    assert_eq!(error, NO_SPAWN);
     assert_eq!(fs::read(dir.path().join("room.nav")).unwrap(), b"old");
     assert_eq!(files(dir.path()), ["room.bsp", "room.nav"]);
 }
@@ -330,6 +332,29 @@ fn a_directory_is_not_replaced_by_the_output() {
 }
 
 #[test]
+fn each_kind_of_missing_start_has_its_own_error() {
+    let start = |origin| [("classname", "info_player_start"), ("origin", origin)];
+    let post = MapBuilder::new().solid_box(vec3(-20., -20., -16.), vec3(20., 20., 0.));
+    for (map, expected) in [
+        (empty_room(), NO_SPAWN),
+        (
+            empty_room().entity(&start("5000 5000 0")),
+            "error: no walkable ground was found under the map's spawn points \
+             (first tried: info_player_start)",
+        ),
+        (
+            post.entity(&start("0 0 1")),
+            "error: nothing walkable was found from the map's spawn point",
+        ),
+    ] {
+        let dir = dir_with(map);
+        let error = fail(&dir, &["generate", "room.bsp", "--no-game"]);
+        assert_eq!(error, expected);
+        assert_eq!(files(dir.path()), ["room.bsp"]);
+    }
+}
+
+#[test]
 fn a_fallback_spawn_is_reported() {
     let spawn = [
         ("classname", "info_player_terrorist"),
@@ -350,7 +375,7 @@ fn a_fallback_spawn_is_reported() {
         &dir,
         &["generate", "room.bsp", "--no-game", "--no-spawn-fallback"],
     );
-    assert!(error.contains("no usable spawn point"), "{error}");
+    assert_eq!(error, NO_SPAWN);
 }
 
 /// Runs `generate` in a way that would replace the map, and checks that it is

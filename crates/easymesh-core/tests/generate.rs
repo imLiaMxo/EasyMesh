@@ -11,8 +11,8 @@ use easymesh_core::bsp::MapBuilder;
 use easymesh_core::collision::{CONTENTS_LADDER, CONTENTS_SOLID};
 use easymesh_core::testmaps::fnv1a;
 use easymesh_core::{
-    generate, read_nav, write_nav, Bsp, GenControl, GenError, GenOptions, GenOutput, NavArea,
-    NavAttr, NoControl, Phase, Progress, SolidOptions, World,
+    generate, read_nav, write_nav, AnalysisOptions, Bsp, GenControl, GenError, GenOptions,
+    GenOutput, NavArea, NavAttr, NoControl, Phase, Progress, SolidOptions, World,
 };
 use glam::vec3;
 
@@ -227,24 +227,69 @@ fn every_generated_mesh_validates() {
 
 #[test]
 fn no_spawn_is_an_error() {
-    let map = MapBuilder::new().solid_box(vec3(-64., -64., -16.), vec3(64., 64., 0.));
-    assert!(matches!(gen(map), Err(GenError::NoSeed)));
+    let result = gen(empty_room());
+    assert!(matches!(result, Err(GenError::NoSpawn)), "{result:?}");
+
+    let other = empty_room().entity(&[("classname", "info_player_terrorist"), ("origin", "0 0 1")]);
+    let opts = GenOptions {
+        spawn_fallback: false,
+        ..GenOptions::default()
+    };
+    let result = gen_with(other, &opts, &mut NoControl);
+    assert!(matches!(result, Err(GenError::NoSpawn)), "{result:?}");
+}
+
+fn assert_no_ground(result: Result<GenOutput, GenError>, expected: &str) {
+    match result {
+        Err(GenError::SpawnWithoutGround { class }) => assert_eq!(class, expected),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
 fn spawn_in_solid_or_over_void_is_an_error() {
-    let over_void = player_start(empty_room(), "5000 5000 0");
-    assert!(matches!(gen(over_void), Err(GenError::NoSeed)));
+    let void = |class| empty_room().entity(&[("classname", class), ("origin", "5000 5000 0")]);
+    let no_fallback = GenOptions {
+        spawn_fallback: false,
+        ..GenOptions::default()
+    };
+    let result = gen_with(void("info_player_start"), &no_fallback, &mut NoControl);
+    assert_no_ground(result, "info_player_start");
+    assert_no_ground(gen(void("info_player_coop")), "info_player_coop");
 
     let block = MapBuilder::new().solid_box(vec3(-100., -100., -1000.), vec3(100., 100., 100.));
-    let in_solid = player_start(block, "0 0 0");
-    assert!(matches!(gen(in_solid), Err(GenError::NoSeed)));
+    assert_no_ground(gen(player_start(block, "0 0 0")), "info_player_start");
 
     // The drop starts above a spawn, so one in a thin floor may still work.
     match gen(player_start(empty_room(), "0 0 -8")) {
         Ok(out) => assert!(out.mesh.validate().is_ok() && !out.mesh.areas.is_empty()),
-        Err(error) => assert!(matches!(error, GenError::NoSeed), "{error}"),
+        Err(error) => assert!(
+            matches!(error, GenError::SpawnWithoutGround { .. }),
+            "{error}"
+        ),
     }
+}
+
+/// There is ground under the spawn, but only for a single sample.
+#[test]
+fn spawn_on_a_post_is_an_error() {
+    let post = MapBuilder::new().solid_box(vec3(-20., -20., -16.), vec3(20., 20., 0.));
+    let result = gen(player_start(post, "0 0 1"));
+    assert!(matches!(result, Err(GenError::NoAreas)), "{result:?}");
+}
+
+/// Until there is something to add seeds with, the first error stands.
+#[test]
+fn seeding_everywhere_without_seeds_keeps_the_error() {
+    let opts = GenOptions {
+        seed_all_walkable: true,
+        ..GenOptions::default()
+    };
+    let result = gen_with(MapBuilder::new(), &opts, &mut NoControl);
+    assert!(matches!(result, Err(GenError::NoSpawn)), "{result:?}");
+    let nothing = player_start(MapBuilder::new(), "0 0 0");
+    let result = gen_with(nothing, &opts, &mut NoControl);
+    assert_no_ground(result, "info_player_start");
 }
 
 #[test]
@@ -399,6 +444,57 @@ fn progress_phases_arrive_in_order() {
     assert_eq!(finishing.len(), 1);
 }
 
+fn full_analysis() -> GenOptions {
+    GenOptions {
+        analysis: AnalysisOptions {
+            hiding_spots: true,
+            sniper_spots: true,
+            encounter_spots: true,
+            occupy_times: true,
+            visibility: true,
+        },
+        ..GenOptions::default()
+    }
+}
+
+#[test]
+fn analysis_is_reported_only_when_asked_for() {
+    let mut ctl = StopAfter::new(usize::MAX);
+    gen_with(flat_room(), &GenOptions::default(), &mut ctl).unwrap();
+    assert!(ctl.seen.iter().all(|p| p.phase != Phase::Analyzing));
+
+    let mut ctl = StopAfter::new(usize::MAX);
+    let out = gen_with(flat_room(), &full_analysis(), &mut ctl).unwrap();
+    let first = ctl.seen.iter().position(|p| p.phase == Phase::Analyzing);
+    let first = first.expect("analysis is reported");
+    assert_eq!(ctl.seen[first - 1].phase, Phase::CreatingAreas);
+    let (finishing, analyzing) = ctl.seen[first..].split_last().unwrap();
+    assert_eq!(finishing.phase, Phase::Finishing);
+    assert!(analyzing.iter().all(|p| p.phase == Phase::Analyzing));
+    let total = 5 * out.stats.areas as u64;
+    assert!(analyzing.iter().all(|p| p.total == Some(total)));
+    assert!(analyzing.windows(2).all(|p| p[0].current <= p[1].current));
+    assert_eq!(analyzing[0].current, 0);
+    assert_eq!(analyzing.last().unwrap().current, total);
+}
+
+#[test]
+fn every_report_of_analysis_is_a_chance_to_cancel() {
+    let mut all = StopAfter::new(usize::MAX);
+    gen_with(flat_room(), &full_analysis(), &mut all).unwrap();
+    let mut tried = 0;
+    for (i, p) in all.seen.iter().enumerate() {
+        if p.phase == Phase::Analyzing {
+            let mut ctl = StopAfter::new(i + 1);
+            let result = gen_with(flat_room(), &full_analysis(), &mut ctl);
+            assert!(matches!(result, Err(GenError::Cancelled)), "{i}");
+            assert_eq!(ctl.seen.len(), i + 1);
+            tried += 1;
+        }
+    }
+    assert!(tried > 0);
+}
+
 #[test]
 fn compressed_map_generates_the_same_mesh() {
     let plain = gen(flat_room()).unwrap();
@@ -519,7 +615,7 @@ fn odd_maps_do_not_panic() {
 fn ground_outside_the_map_space_is_ignored() {
     let far = MapBuilder::new().solid_box(vec3(-1e10, -1e10, -16.), vec3(1e10, 1e10, 0.));
     let result = gen(player_start(far, "1e9 1e9 1"));
-    assert!(matches!(result, Err(GenError::NoSeed)));
+    assert!(matches!(result, Err(GenError::NoAreas)), "{result:?}");
 
     let strip = MapBuilder::new().solid_box(vec3(16000., -13., -16.), vec3(60000., 38., 0.));
     let out = gen(player_start(strip, "16100 0 1")).unwrap();

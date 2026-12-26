@@ -10,7 +10,7 @@ use super::{
 };
 
 /// Hiding spot lists are counted with one byte; longer lists are cut off.
-const MAX_SPOTS: usize = u8::MAX as usize;
+pub(super) const MAX_SPOTS: usize = u8::MAX as usize;
 
 pub fn write_nav(mesh: &NavMesh, out: &mut impl Write) -> io::Result<()> {
     put_u32(out, NAV_MAGIC)?;
@@ -366,7 +366,7 @@ mod tests {
         a.encounters.push(SpotEncounter {
             from_area: 2,
             from_dir: 1,
-            to_area: 0,
+            to_area: 2,
             to_dir: 3,
             spots: vec![SpotOrder { spot_id: 7, t: 128 }],
         });
@@ -644,6 +644,74 @@ mod tests {
             break_it(&mut mesh.ladders[0]);
             assert_eq!(mesh.validate(), dangling(3), "case {i}");
         }
+    }
+
+    #[test]
+    fn validate_rejects_encounters_from_or_to_nowhere() {
+        let breaks: [fn(&mut SpotEncounter); 2] = [|e| e.from_area = 0, |e| e.to_area = 0];
+        for (i, break_it) in breaks.into_iter().enumerate() {
+            let mut mesh = full();
+            break_it(&mut mesh.areas[0].encounters[0]);
+            let expected = Err(NavError::DanglingArea { from: 1, to: 0 });
+            assert_eq!(mesh.validate(), expected, "case {i}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_an_area_that_inherits_from_itself() {
+        let mut mesh = full();
+        mesh.areas[0].inherit_visibility_from = 1;
+        assert_eq!(mesh.validate(), Err(NavError::InheritsFromItself(1)));
+    }
+
+    fn spot(id: u32) -> HidingSpot {
+        HidingSpot {
+            id,
+            pos: vec3(0., 0., 0.),
+            flags: 1,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_and_repeated_hiding_spot_ids() {
+        let mut mesh = full();
+        mesh.areas[1].hiding_spots = vec![spot(0)];
+        assert_eq!(mesh.validate(), Err(NavError::ZeroSpotId(2)));
+        // Area 1 has a spot 7 too.
+        mesh.areas[1].hiding_spots = vec![spot(8), spot(7)];
+        assert_eq!(mesh.validate(), Err(NavError::DuplicateSpotId(7)));
+        mesh.areas[1].hiding_spots = vec![spot(8), spot(9)];
+        assert_eq!(mesh.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_more_hiding_spots_than_fit() {
+        let mut mesh = full();
+        mesh.areas[1].hiding_spots = (100..355).map(spot).collect();
+        assert_eq!(mesh.validate(), Ok(()));
+        mesh.areas[1].hiding_spots.push(spot(355));
+        assert_eq!(mesh.validate(), Err(NavError::TooManyHidingSpots(2)));
+    }
+
+    #[test]
+    fn validate_rejects_more_encounter_spots_than_fit() {
+        let mut mesh = full();
+        let order = SpotOrder { spot_id: 7, t: 0 };
+        mesh.areas[0].encounters[0].spots = vec![order.clone(); 255];
+        assert_eq!(mesh.validate(), Ok(()));
+        mesh.areas[0].encounters[0].spots.push(order);
+        assert_eq!(mesh.validate(), Err(NavError::TooManyEncounterSpots(1)));
+    }
+
+    #[test]
+    fn validate_rejects_dangling_encounter_spot() {
+        let mut mesh = full();
+        mesh.areas[0].encounters[0].spots[0].spot_id = 99;
+        let expected = Err(NavError::DanglingSpot { area: 1, spot: 99 });
+        assert_eq!(mesh.validate(), expected);
+        // A spot may be in a later area.
+        mesh.areas[1].hiding_spots = vec![spot(99)];
+        assert_eq!(mesh.validate(), Ok(()));
     }
 
     #[test]
