@@ -70,6 +70,12 @@ struct Entry {
     length: u32,
 }
 
+impl Entry {
+    fn size(&self) -> u64 {
+        self.preload.len() as u64 + u64::from(self.length)
+    }
+}
+
 /// Why an archive's header or tree cannot be used.
 enum OpenError {
     Io(io::Error),
@@ -148,7 +154,7 @@ impl Source for VpkSource {
         let Some(entry) = self.entries.get(path) else {
             return Ok(None);
         };
-        let size = entry.preload.len() as u64 + u64::from(entry.length);
+        let size = entry.size();
         check_size(&self.name, path, size, max)?;
         let (data_file, start) = self.locate(entry)?;
         // A file that is all preload has no need of its archive.
@@ -173,8 +179,12 @@ impl Source for VpkSource {
         Ok(Some(contents))
     }
 
-    fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath> {
-        list_index(self.entries.keys(), prefix, extension)
+    fn size(&self, path: &ContentPath) -> Option<u64> {
+        self.entries.get(path).map(Entry::size)
+    }
+
+    fn list(&self, prefix: &str, extension: &str) -> Result<Vec<ContentPath>, ContentError> {
+        Ok(list_index(self.entries.keys(), prefix, extension))
     }
 }
 
@@ -553,6 +563,10 @@ mod tests {
                 ("none.txt", b"no preload", 0),
             ];
             write_vpk_with_preload(dir.path(), "test", 2, files, split_at);
+            let source = open(dir.path());
+            assert_eq!(source.size(&path("all.txt")), Some(11));
+            assert_eq!(source.size(&path("none.txt")), Some(10));
+            assert_eq!(source.size(&path("other.txt")), None);
             // A file that is all preload needs no numbered archive.
             if split_at.is_some() {
                 fs::remove_file(dir.path().join("test_001.vpk")).unwrap();
@@ -606,10 +620,10 @@ mod tests {
         let dir = written(FILES, None);
         let vpk = open(dir.path());
         let expected = [path("maps/a.bsp"), path("maps/b.bsp")];
-        assert_eq!(vpk.list("maps/", "bsp"), expected);
-        assert_eq!(vpk.list("", "txt"), [path("gameinfo.txt")]);
-        assert!(vpk.list("models", "mdl").is_empty());
-        assert!(vpk.list("../maps", "bsp").is_empty());
+        assert_eq!(vpk.list("maps/", "bsp").unwrap(), expected);
+        assert_eq!(vpk.list("", "txt").unwrap(), [path("gameinfo.txt")]);
+        assert!(vpk.list("models", "mdl").unwrap().is_empty());
+        assert!(vpk.list("../maps", "bsp").unwrap().is_empty());
     }
 
     #[test]

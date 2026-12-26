@@ -565,6 +565,7 @@ mod tests {
     use crate::bsp::{Bsp, MapBuilder};
     use crate::collision::{SolidOptions, World};
     use crate::content::{map_search_path, Source};
+    use crate::load::{uncancelled, NoLoadControl};
     use crate::props::{write_mdl, write_phy, LoadReport, ModelResult};
     use crate::testmaps::box_piece;
 
@@ -601,7 +602,13 @@ mod tests {
             dynamic_props: true,
             ..SolidOptions::default()
         };
-        World::with_limits(bsp, &content, &options, limits)
+        uncancelled(World::with_limits(
+            bsp,
+            &content,
+            &options,
+            limits,
+            &mut NoLoadControl,
+        ))
     }
 
     fn placed(report: &LoadReport) -> (usize, usize) {
@@ -742,8 +749,8 @@ mod tests {
             })
         }
 
-        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
-            Vec::new()
+        fn list(&self, _: &str, _: &str) -> Result<Vec<ContentPath>, ContentError> {
+            Ok(Vec::new())
         }
     }
 
@@ -775,8 +782,8 @@ mod tests {
             }))
         }
 
-        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
-            Vec::new()
+        fn list(&self, _: &str, _: &str) -> Result<Vec<ContentPath>, ContentError> {
+            Ok(Vec::new())
         }
     }
 
@@ -804,8 +811,8 @@ mod tests {
             })
         }
 
-        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
-            Vec::new()
+        fn list(&self, _: &str, _: &str) -> Result<Vec<ContentPath>, ContentError> {
+            Ok(Vec::new())
         }
     }
 
@@ -818,7 +825,14 @@ mod tests {
         let bsp = Bsp::parse(&map.build()).unwrap();
         let mut content = SearchPath::default();
         sources.into_iter().for_each(|source| content.push(source));
-        World::with_limits(&bsp, &content, &SolidOptions::default(), limits).1
+        uncancelled(World::with_limits(
+            &bsp,
+            &content,
+            &SolidOptions::default(),
+            limits,
+            &mut NoLoadControl,
+        ))
+        .1
     }
 
     /// The reasons for which props were skipped, with how many it were.

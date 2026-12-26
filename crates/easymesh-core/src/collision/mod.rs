@@ -4,7 +4,8 @@ use glam::Vec3;
 
 use crate::bsp::{Bsp, BspBrushSide, Entity};
 use crate::content::SearchPath;
-use crate::props::{LoadReport, Placement, PropKind, PropSolid};
+use crate::load::{self, Cancelled, LoadControl, LoadStep, NoLoadControl};
+use crate::props::{LoadReport, Placement, PropKind, PropSolid, StaticProp};
 
 use brush::{Brush, BrushSide};
 use disp::DispMesh;
@@ -195,7 +196,7 @@ impl World {
     /// Has no props: those need models, which are not in the map file. Brushes
     /// that are broken, meaning that their sides enclose nothing, are left out.
     pub fn from_bsp(bsp: &Bsp, options: &SolidOptions) -> World {
-        World::build(bsp, options, None).0
+        load::uncancelled(World::build(bsp, options, None, &mut NoLoadControl)).0
     }
 
     /// Like `from_bsp`, but with the props whose models are in `content`. See
@@ -206,7 +207,23 @@ impl World {
         content: &SearchPath,
         options: &SolidOptions,
     ) -> (World, LoadReport) {
-        World::with_limits(bsp, content, options, Limits::default())
+        load::uncancelled(World::from_bsp_with_content_ctl(
+            bsp,
+            content,
+            options,
+            &mut NoLoadControl,
+        ))
+    }
+
+    /// [`World::from_bsp_with_content`], which tells `ctl` how many of the props
+    /// are done and can be cancelled by it between them.
+    pub fn from_bsp_with_content_ctl(
+        bsp: &Bsp,
+        content: &SearchPath,
+        options: &SolidOptions,
+        ctl: &mut dyn LoadControl,
+    ) -> Result<(World, LoadReport), Cancelled> {
+        World::with_limits(bsp, content, options, Limits::default(), ctl)
     }
 
     fn with_limits(
@@ -214,11 +231,21 @@ impl World {
         content: &SearchPath,
         options: &SolidOptions,
         limits: Limits,
-    ) -> (World, LoadReport) {
-        World::build(bsp, options, Some(PropLoader::new(content, limits)))
+        ctl: &mut dyn LoadControl,
+    ) -> Result<(World, LoadReport), Cancelled> {
+        World::build(bsp, options, Some(PropLoader::new(content, limits)), ctl)
     }
 
-    fn build(bsp: &Bsp, options: &SolidOptions, props: Option<PropLoader>) -> (World, LoadReport) {
+    fn build(
+        bsp: &Bsp,
+        options: &SolidOptions,
+        props: Option<PropLoader>,
+        ctl: &mut dyn LoadControl,
+    ) -> Result<(World, LoadReport), Cancelled> {
+        let total = match &props {
+            Some(_) => count_props(bsp, options),
+            None => 0,
+        };
         let mut loader = BrushLoader {
             bsp,
             sides_left: bsp.brush_sides.len() + MAX_SHARED_SIDES,
@@ -226,13 +253,19 @@ impl World {
             entity_bounds: Vec::new(),
             props,
             report: LoadReport::default(),
+            progress: PropProgress {
+                ctl,
+                done: 0,
+                total,
+            },
         };
+        loader.progress.report()?;
         loader.add_model(0, Vec3::ZERO, None);
         let world_brushes = loader.brushes.len();
         if options.static_props {
-            loader.add_static_props();
+            loader.add_static_props()?;
         }
-        loader.add_entities(options);
+        loader.add_entities(options)?;
         let BrushLoader {
             brushes,
             entity_bounds,
@@ -281,7 +314,7 @@ impl World {
             bounds,
             index: Index::new(&boxes),
         };
-        (world, report)
+        Ok((world, report))
     }
 
     /// Moves the box `mins..maxs` from `start` to `end` until it touches
@@ -393,6 +426,65 @@ fn box_around(boxes: impl Iterator<Item = (Vec3, Vec3)>) -> Option<(Vec3, Vec3)>
     boxes.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
+/// How many props are dealt with between two reports. A model that is new has to
+/// be read from disk, so this is kept low.
+const PROPS_PER_STEP: usize = 16;
+
+/// Tells a control how many props are done.
+struct PropProgress<'a> {
+    ctl: &'a mut dyn LoadControl,
+    done: usize,
+    total: usize,
+}
+
+impl PropProgress<'_> {
+    fn report(&mut self) -> Result<(), Cancelled> {
+        let &mut PropProgress { done, total, .. } = self;
+        if total > 0 {
+            self.ctl.step(LoadStep::LoadingProps { done, total });
+        }
+        load::check(self.ctl)
+    }
+
+    /// Counts a prop as done.
+    fn advance(&mut self) -> Result<(), Cancelled> {
+        self.done += 1;
+        if self.done.is_multiple_of(PROPS_PER_STEP) || self.done == self.total {
+            self.report()?;
+        }
+        Ok(())
+    }
+}
+
+/// How many props the options ask for.
+fn count_props(bsp: &Bsp, options: &SolidOptions) -> usize {
+    let entities = bsp.entities.iter();
+    let entities = entities.filter(|e| wanted_prop(e, options).is_some());
+    let mut count = entities.count();
+    if options.static_props {
+        count += solid_static_props(bsp).count();
+    }
+    count
+}
+
+fn solid_static_props(bsp: &Bsp) -> impl Iterator<Item = &StaticProp> {
+    let all = bsp.static_props.props.iter();
+    all.filter(|p| p.solid != PropSolid::None)
+}
+
+/// What an entity does as a prop, if it is one that the options ask for.
+fn wanted_prop(entity: &Entity, options: &SolidOptions) -> Option<(PropRole, PropSolid)> {
+    if entity.brush_model().is_some() {
+        return None;
+    }
+    let (role, solid) = classify_prop(entity)?;
+    let wanted = match role {
+        PropRole::Fixed | PropRole::Door => options.dynamic_props,
+        PropRole::Loose => options.loose_props,
+    };
+    wanted.then_some((role, solid))
+}
+
 /// Collects the solid brushes of a map.
 struct BrushLoader<'a> {
     bsp: &'a Bsp,
@@ -404,16 +496,17 @@ struct BrushLoader<'a> {
     /// `None` if there is no content to take models from.
     props: Option<PropLoader<'a>>,
     report: LoadReport,
+    progress: PropProgress<'a>,
 }
 
 impl BrushLoader<'_> {
-    fn add_static_props(&mut self) {
+    fn add_static_props(&mut self) -> Result<(), Cancelled> {
         let Some(loader) = &mut self.props else {
-            return;
+            return Ok(());
         };
-        let found = &self.bsp.static_props;
-        self.report.warnings.extend(found.unsupported.clone());
-        for prop in found.props.iter().filter(|p| p.solid != PropSolid::None) {
+        let unsupported = &self.bsp.static_props.unsupported;
+        self.report.warnings.extend(unsupported.clone());
+        for prop in solid_static_props(self.bsp) {
             let at = Placement {
                 origin: prop.origin,
                 angles: solid_angles(prop.solid, prop.angles),
@@ -423,14 +516,16 @@ impl BrushLoader<'_> {
             let brushes = &mut self.brushes;
             let placed = loader.place(&prop.model, kind, prop.solid, &at, None, brushes);
             self.report.static_props += usize::from(placed);
+            self.progress.advance()?;
         }
+        Ok(())
     }
 
-    fn add_entities(&mut self, options: &SolidOptions) {
+    fn add_entities(&mut self, options: &SolidOptions) -> Result<(), Cancelled> {
         for (i, entity) in self.bsp.entities.iter().enumerate() {
             let first = self.brushes.len();
             let blocks = if entity.brush_model().is_none() {
-                self.add_entity_prop(i as u32, entity, options);
+                self.add_entity_prop(i as u32, entity, options)?;
                 true
             } else {
                 options.brush_entities && self.add_brush_entity(i as u32, entity)
@@ -447,6 +542,7 @@ impl BrushLoader<'_> {
                 self.brushes.truncate(first);
             }
         }
+        Ok(())
     }
 
     /// Returns whether its brushes block anything. If not, only the place that
@@ -471,28 +567,22 @@ impl BrushLoader<'_> {
         solidity != EntitySolidity::BoundsOnly
     }
 
-    fn add_entity_prop(&mut self, index: u32, entity: &Entity, options: &SolidOptions) {
+    fn add_entity_prop(
+        &mut self,
+        index: u32,
+        entity: &Entity,
+        options: &SolidOptions,
+    ) -> Result<(), Cancelled> {
         let Some(loader) = &mut self.props else {
-            return;
+            return Ok(());
         };
-        let Some((role, solid)) = classify_prop(entity) else {
-            return;
+        let Some((role, solid)) = wanted_prop(entity, options) else {
+            return Ok(());
         };
-        let (kind, wanted, count) = match role {
-            PropRole::Fixed | PropRole::Door => (
-                PropKind::Dynamic,
-                options.dynamic_props,
-                &mut self.report.dynamic_props,
-            ),
-            PropRole::Loose => (
-                PropKind::Loose,
-                options.loose_props,
-                &mut self.report.loose_props,
-            ),
+        let (kind, count) = match role {
+            PropRole::Fixed | PropRole::Door => (PropKind::Dynamic, &mut self.report.dynamic_props),
+            PropRole::Loose => (PropKind::Loose, &mut self.report.loose_props),
         };
-        if !wanted {
-            return;
-        }
         let owner = Owner {
             entity: index,
             walk_thru: match role {
@@ -506,6 +596,7 @@ impl BrushLoader<'_> {
         let brushes = &mut self.brushes;
         let placed = loader.place(model, kind, solid, &at, Some(owner), brushes);
         *count += usize::from(placed);
+        self.progress.advance()
     }
 
     /// Adds the brushes of a model, moved by `origin`.

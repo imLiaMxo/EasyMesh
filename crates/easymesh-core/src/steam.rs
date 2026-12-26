@@ -4,6 +4,7 @@
 //! Everything read here (library lists, manifests, archives) is untrusted: a
 //! file that is missing or damaged is passed over, never an error.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -14,6 +15,7 @@ use crate::content::{
     absent_as_none, is_plain_addon, parse_kv, ContentError, DirSource, GmaSource, Kv, SearchPath,
     Source, VpkSource, MAX_KV_TEXT,
 };
+use crate::load::{self, Cancelled, LoadControl, LoadStep, NoLoadControl};
 
 const GMOD_APP_ID: u32 = 4000;
 
@@ -63,6 +65,53 @@ pub struct OtherGame {
     pub root: PathBuf,
     /// The folder in `root` that holds the game's content.
     pub game_dir: &'static str,
+}
+
+/// What a content source is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    /// The `garrysmod` folder.
+    Game,
+    /// `garrysmod/download`, for what servers sent.
+    Download,
+    /// One of Garry's Mod's own VPKs.
+    GameArchive,
+    /// A folder in `garrysmod/addons`.
+    FolderAddon,
+    /// A `.gma` file that is not where the workshop puts them.
+    AddonFile,
+    Workshop {
+        id: u64,
+    },
+    /// The content that Garry's Mod has from the engine and Half-Life 2.
+    Engine,
+    OtherGame {
+        app_id: u32,
+        name: &'static str,
+    },
+}
+
+/// Where a content source comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub kind: SourceKind,
+    /// The folder's name for [`SourceKind::FolderAddon`]. For others, the name that
+    /// the source goes by in reports, such as `garrysmod_dir.vpk`.
+    pub name: String,
+    /// The addon's own title, for a `.gma` file that has one.
+    pub title: Option<String>,
+    /// The folder or file.
+    pub location: PathBuf,
+}
+
+/// The content of an install, opened and ready to be read.
+#[derive(Clone, Default)]
+pub struct Content {
+    pub path: SearchPath,
+    /// Describes the sources of `path`, in the same order.
+    pub sources: Vec<SourceInfo>,
+    /// What had to be left out.
+    pub warnings: Vec<String>,
 }
 
 /// Looks for Garry's Mod wherever Steam is normally installed on this system.
@@ -285,6 +334,16 @@ impl GmodInstall {
         Some(GmodInstall { root, libraries })
     }
 
+    /// [`GmodInstall::from_root`], with the libraries that were detected as well,
+    /// below that of the folder itself. The `garrysmod` folder inside the one with
+    /// the game is accepted too.
+    pub fn with_libraries(root: PathBuf, detected: &Detection) -> Option<GmodInstall> {
+        let mut install = GmodInstall::from_root(root.clone())
+            .or_else(|| GmodInstall::from_root(outer(&root)?))?;
+        install.add_libraries(&detected.libraries);
+        Some(install)
+    }
+
     /// Adds libraries known from elsewhere, below those already there. One
     /// that is there already is not added again.
     pub fn add_libraries(&mut self, more: &[PathBuf]) {
@@ -319,15 +378,34 @@ impl GmodInstall {
     ///
     /// This reads the file list of every archive, so it can take a while.
     pub fn search_path(&self) -> (SearchPath, Vec<String>) {
+        let content = load::uncancelled(self.content(&mut NoLoadControl));
+        (content.path, content.warnings)
+    }
+
+    /// [`GmodInstall::search_path`] with a description of each source, which tells
+    /// `ctl` about each before opening it and can be cancelled by it between them.
+    pub fn content(&self, ctl: &mut dyn LoadControl) -> Result<Content, Cancelled> {
+        load::check(ctl)?;
         let Candidates {
             found,
             mut warnings,
         } = self.candidates();
-        let mut search = SearchPath::default();
+        let mut content = Content::default();
+        let total = found.len();
         let mut packed = 0;
-        for candidate in found {
+        for (index, candidate) in found.into_iter().enumerate() {
+            load::check(ctl)?;
+            ctl.step(LoadStep::OpeningSource {
+                name: &candidate.name,
+                index,
+                total,
+            });
+            load::check(ctl)?;
             match candidate.open() {
-                Ok(Some(source)) => search.push(source),
+                Ok(Some(Opened { source, title })) => {
+                    content.path.push(source);
+                    content.sources.push(candidate.describe(title));
+                }
                 Ok(None) => packed += 1,
                 Err(error) => {
                     let path = candidate.path.display();
@@ -335,6 +413,7 @@ impl GmodInstall {
                 }
             }
         }
+        load::check(ctl)?;
         if packed > 0 {
             warnings.push(match packed {
                 1 => "1 addon in the old compressed format was skipped".to_owned(),
@@ -344,7 +423,8 @@ impl GmodInstall {
         // A folder can be looked at for more than one kind of content.
         let mut seen = HashSet::new();
         warnings.retain(|warning| seen.insert(warning.clone()));
-        (search, warnings)
+        content.warnings = warnings;
+        Ok(content)
     }
 
     /// The sources that exist, in priority order, without opening any.
@@ -353,31 +433,40 @@ impl GmodInstall {
         let garrysmod = self.root.join("garrysmod");
         let addons = garrysmod.join("addons");
 
-        all.add_loose(&garrysmod, "garrysmod".to_owned());
-        all.add_loose(&garrysmod.join("download"), "garrysmod/download".to_owned());
-        all.add_vpks(&garrysmod);
+        all.add_loose(&garrysmod, "garrysmod".to_owned(), SourceKind::Game);
+        all.add_loose(
+            &garrysmod.join("download"),
+            "garrysmod/download".to_owned(),
+            SourceKind::Download,
+        );
+        all.add_vpks(&garrysmod, SourceKind::GameArchive);
         for folder in all.entries(&addons, Entry::Folder, |_| true) {
-            let name = folder.file_name().unwrap_or_default().to_string_lossy();
-            all.add_loose(&folder, format!("garrysmod/addons/{name}"));
+            let name = format!("garrysmod/addons/{}", file_name(&folder));
+            all.add_loose(&folder, name, SourceKind::FolderAddon);
         }
-        all.add_addons(&addons, &[".gma"], "addon ");
+        all.add_addons(&addons, &[".gma"], "addon ", SourceKind::AddonFile);
         // Where the game keeps unpacked copies of legacy workshop downloads.
         // Not verified against a real install.
         all.add_addons(
             &garrysmod.join("cache").join("workshop"),
             &[".gma"],
             "addon ",
+            SourceKind::AddonFile,
         );
         self.add_workshop(&mut all);
 
         let sourceengine = self.root.join("sourceengine");
-        all.add_loose(&sourceengine, "sourceengine".to_owned());
-        all.add_vpks(&sourceengine);
-        all.add_vpks(&self.root.join("platform"));
+        all.add_loose(&sourceengine, "sourceengine".to_owned(), SourceKind::Engine);
+        all.add_vpks(&sourceengine, SourceKind::Engine);
+        all.add_vpks(&self.root.join("platform"), SourceKind::Engine);
         for game in self.other_games() {
             let folder = game.root.join(game.game_dir);
-            all.add_loose(&folder, game.game_dir.to_owned());
-            all.add_vpks(&folder);
+            let kind = SourceKind::OtherGame {
+                app_id: game.app_id,
+                name: game.name,
+            };
+            all.add_loose(&folder, game.game_dir.to_owned(), kind.clone());
+            all.add_vpks(&folder, kind);
         }
         all
     }
@@ -390,16 +479,33 @@ impl GmodInstall {
                 let content = steamapps.join("workshop").join("content");
                 let folder = content.join(GMOD_APP_ID.to_string());
                 let is_id = |name: &OsStr| workshop_id(name).is_some();
-                items.extend(all.entries(&folder, Entry::Folder, is_id));
+                let found = all.entries(&folder, Entry::Folder, is_id);
+                let with_id = |item: PathBuf| Some((workshop_id(item.file_name()?)?, item));
+                items.extend(found.into_iter().filter_map(with_id));
             }
         }
-        items.sort_by_key(|item| item.file_name().and_then(workshop_id));
-        for item in items {
+        items.sort_by_key(|&(id, _)| id);
+        for (id, item) in items {
             // Most downloads have the same few file names.
-            let id = item.file_name().unwrap_or_default().to_string_lossy();
-            all.add_addons(&item, &[".gma", ".bin"], &format!("workshop {id}/"));
+            let prefix = format!("workshop {}/", file_name(&item));
+            let kind = SourceKind::Workshop { id };
+            all.add_addons(&item, &[".gma", ".bin"], &prefix, kind);
         }
     }
+}
+
+/// The last part of a path, as text.
+fn file_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
+}
+
+/// The folder that a `garrysmod` folder is in.
+fn outer(inner: &Path) -> Option<PathBuf> {
+    // It may have been given as `.`.
+    let inner = std::path::absolute(inner).ok()?;
+    let name = inner.file_name()?;
+    let is_inner = name.eq_ignore_ascii_case("garrysmod");
+    is_inner.then(|| inner.parent().map(Path::to_path_buf))?
 }
 
 /// The library that an app's folder is in: the one above `steamapps/common/`.
@@ -424,29 +530,61 @@ fn workshop_id(name: &OsStr) -> Option<u64> {
 /// A source that has been found but not opened.
 struct Candidate {
     path: PathBuf,
-    kind: Kind,
+    /// What the source is called in reports.
+    name: String,
+    kind: SourceKind,
+    form: Form,
 }
 
-enum Kind {
-    /// A loose folder, and what to call it.
-    Loose(String),
+#[derive(Clone, Copy)]
+enum Form {
+    Loose,
     Vpk,
-    /// What to call it.
-    Addon(String),
+    Addon,
+}
+
+struct Opened {
+    source: Box<dyn Source>,
+    /// What an addon calls itself.
+    title: Option<String>,
 }
 
 impl Candidate {
     /// `None` for an addon that would have to be held in memory unpacked:
     /// a collection of those could use it all up.
-    fn open(&self) -> Result<Option<Box<dyn Source>>, ContentError> {
-        Ok(Some(match &self.kind {
-            Kind::Loose(name) => Box::new(DirSource::new(self.path.clone(), name.clone())),
-            Kind::Vpk => Box::new(VpkSource::open(&self.path)?),
-            Kind::Addon(name) if is_plain_addon(&self.path)? => {
-                Box::new(GmaSource::open_as(&self.path, name.clone())?)
+    fn open(&self) -> Result<Option<Opened>, ContentError> {
+        let name = self.name.clone();
+        let untitled = |source| Opened {
+            source,
+            title: None,
+        };
+        Ok(match self.form {
+            Form::Loose => Some(untitled(Box::new(DirSource::new(self.path.clone(), name)))),
+            Form::Vpk => Some(untitled(Box::new(VpkSource::open(&self.path)?))),
+            Form::Addon if is_plain_addon(&self.path)? => {
+                let addon = GmaSource::open_as(&self.path, name)?;
+                let title = addon.title().trim();
+                let title = (!title.is_empty()).then(|| title.to_owned());
+                Some(Opened {
+                    source: Box::new(addon),
+                    title,
+                })
             }
-            Kind::Addon(_) => return Ok(None),
-        }))
+            Form::Addon => None,
+        })
+    }
+
+    fn describe(self, title: Option<String>) -> SourceInfo {
+        let name = match self.kind {
+            SourceKind::FolderAddon => file_name(&self.path).into_owned(),
+            _ => self.name,
+        };
+        SourceInfo {
+            kind: self.kind,
+            name,
+            title,
+            location: self.path,
+        }
     }
 }
 
@@ -473,12 +611,14 @@ impl Candidates {
 
     /// Adds a folder if it exists. [`DirSource`] takes one that it cannot
     /// resolve for empty, so that is checked here.
-    fn add_loose(&mut self, folder: &Path, name: String) {
+    fn add_loose(&mut self, folder: &Path, name: String, kind: SourceKind) {
         let listing = fs::canonicalize(folder).and_then(fs::read_dir);
         match absent_as_none(listing) {
             Ok(Some(_)) => self.found.push(Candidate {
                 path: folder.to_path_buf(),
-                kind: Kind::Loose(name),
+                name,
+                kind,
+                form: Form::Loose,
             }),
             Ok(None) => {}
             Err(error) => self.warn(folder, &error),
@@ -486,27 +626,36 @@ impl Candidates {
     }
 
     /// Adds every VPK directory file in a folder.
-    fn add_vpks(&mut self, folder: &Path) {
-        self.add_files(folder, &["_dir.vpk"], |_| Kind::Vpk);
+    fn add_vpks(&mut self, folder: &Path, kind: SourceKind) {
+        self.add_files(folder, &["_dir.vpk"], "", kind, Form::Vpk);
     }
 
     /// Adds every file in a folder with one of these (lower-case) extensions.
     /// `prefix` goes before the file's name in that of the source.
-    fn add_addons(&mut self, folder: &Path, extensions: &[&str], prefix: &str) {
-        self.add_files(folder, extensions, |file| {
-            Kind::Addon(format!("{prefix}{file}"))
-        });
+    fn add_addons(&mut self, folder: &Path, extensions: &[&str], prefix: &str, kind: SourceKind) {
+        self.add_files(folder, extensions, prefix, kind, Form::Addon);
     }
 
-    fn add_files(&mut self, folder: &Path, endings: &[&str], kind: impl Fn(&str) -> Kind) {
+    fn add_files(
+        &mut self,
+        folder: &Path,
+        endings: &[&str],
+        prefix: &str,
+        kind: SourceKind,
+        form: Form,
+    ) {
         let is_wanted = |name: &OsStr| {
             let name = name.to_ascii_lowercase();
             let name = name.as_encoded_bytes();
             endings.iter().any(|end| name.ends_with(end.as_bytes()))
         };
         for path in self.entries(folder, Entry::File, is_wanted) {
-            let kind = kind(&path.file_name().unwrap_or_default().to_string_lossy());
-            self.found.push(Candidate { path, kind });
+            self.found.push(Candidate {
+                name: format!("{prefix}{}", file_name(&path)),
+                path,
+                kind: kind.clone(),
+                form,
+            });
         }
     }
 
@@ -1133,6 +1282,192 @@ mod tests {
         let mut gmod = GmodInstall::from_root(root).unwrap();
         gmod.add_libraries(&[other.clone(), tree.path("own"), other.clone()]);
         assert_eq!(gmod.libraries, [tree.path("own"), other]);
+    }
+
+    /// Notes what it is told, and cancels once that is `cancel_after` steps.
+    #[derive(Default)]
+    struct Recorder {
+        steps: Vec<(String, usize, usize)>,
+        cancel_after: Option<usize>,
+    }
+
+    impl LoadControl for Recorder {
+        fn step(&mut self, step: LoadStep<'_>) {
+            let LoadStep::OpeningSource { name, index, total } = step else {
+                panic!("unexpected: {step:?}");
+            };
+            self.steps.push((name.to_owned(), index, total));
+        }
+
+        fn cancelled(&self) -> bool {
+            self.cancel_after.is_some_and(|n| self.steps.len() >= n)
+        }
+    }
+
+    /// An install with a source of every kind.
+    fn install_with_everything(tree: &Tree) -> GmodInstall {
+        let root = tree.gmod("steam");
+        let garrysmod = "steam/steamapps/common/GarrysMod/garrysmod";
+        tree.put(&format!("{garrysmod}/download/{FILE}"), "x");
+        tree.put(&format!("{garrysmod}/addons/My Maps/{FILE}"), "x");
+        write_gma(&root.join("garrysmod/addons/local.gma"), "Local", &[]);
+        let item = tree.slot("steam/steamapps/workshop/content/4000/77/m.gma");
+        write_gma(&item, "Big City", &[]);
+        let item = tree.slot("steam/steamapps/workshop/content/4000/78/n.gma");
+        write_gma(&item, " ", &[]);
+        fs::create_dir_all(root.join("sourceengine")).unwrap();
+        tree.manifest("steam", 240, "CSS");
+        tree.vpk("steam/steamapps/common/CSS/cstrike", "css", "x");
+        tree.detect("steam").gmod.unwrap()
+    }
+
+    #[test]
+    fn sources_are_described_in_step_with_the_search_path() {
+        let tree = Tree::new();
+        let gmod = install_with_everything(&tree);
+        let content = gmod.content(&mut NoLoadControl).unwrap();
+        assert!(content.warnings.is_empty(), "{:?}", content.warnings);
+
+        let garrysmod = gmod.root.join("garrysmod");
+        let workshop = tree.path("steam/steamapps/workshop/content/4000");
+        let cstrike = tree.path("steam/steamapps/common/CSS/cstrike");
+        let css = SourceKind::OtherGame {
+            app_id: 240,
+            name: "Counter-Strike: Source",
+        };
+        let info = |kind: &SourceKind, name: &str, title: Option<&str>, location| SourceInfo {
+            kind: kind.clone(),
+            name: name.to_owned(),
+            title: title.map(str::to_owned),
+            location,
+        };
+        let expected = [
+            info(&SourceKind::Game, "garrysmod", None, garrysmod.clone()),
+            info(
+                &SourceKind::Download,
+                "garrysmod/download",
+                None,
+                garrysmod.join("download"),
+            ),
+            info(
+                &SourceKind::GameArchive,
+                "garrysmod_dir.vpk",
+                None,
+                garrysmod.join("garrysmod_dir.vpk"),
+            ),
+            info(
+                &SourceKind::FolderAddon,
+                "My Maps",
+                None,
+                garrysmod.join("addons").join("My Maps"),
+            ),
+            info(
+                &SourceKind::AddonFile,
+                "addon local.gma",
+                Some("Local"),
+                garrysmod.join("addons").join("local.gma"),
+            ),
+            info(
+                &SourceKind::Workshop { id: 77 },
+                "workshop 77/m.gma",
+                Some("Big City"),
+                workshop.join("77").join("m.gma"),
+            ),
+            // A blank title is none.
+            info(
+                &SourceKind::Workshop { id: 78 },
+                "workshop 78/n.gma",
+                None,
+                workshop.join("78").join("n.gma"),
+            ),
+            info(
+                &SourceKind::Engine,
+                "sourceengine",
+                None,
+                gmod.root.join("sourceengine"),
+            ),
+            info(&css, "cstrike", None, cstrike.clone()),
+            info(&css, "css_dir.vpk", None, cstrike.join("css_dir.vpk")),
+        ];
+        assert_eq!(content.sources, expected);
+        // Only a folder addon goes by another name in reports.
+        let mut names = expected.each_ref().map(|info| info.name.as_str());
+        names[3] = "garrysmod/addons/My Maps";
+        assert_eq!(source_names(&content.path), names);
+
+        let (search, warnings) = gmod.search_path();
+        assert_eq!(source_names(&search), names);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn a_source_that_is_skipped_does_not_shift_the_descriptions() {
+        let tree = Tree::new();
+        let root = tree.gmod("steam");
+        tree.put("steam/steamapps/common/GarrysMod/garrysmod/a_dir.vpk", "?");
+        let gmod = GmodInstall::from_root(root).unwrap();
+        let mut seen = Recorder::default();
+        let content = gmod.content(&mut seen).unwrap();
+        let names: Vec<_> = content.sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["garrysmod", "garrysmod_dir.vpk"]);
+        assert_eq!(names, source_names(&content.path));
+        assert_eq!(content.warnings.len(), 1);
+        assert_eq!(seen.steps[1], ("a_dir.vpk".to_owned(), 1, 3));
+    }
+
+    #[test]
+    fn indexing_content_reports_each_source_and_can_be_cancelled_at_any() {
+        let tree = Tree::new();
+        let gmod = install_with_everything(&tree);
+        let mut seen = Recorder::default();
+        let content = gmod.content(&mut seen).unwrap();
+        let total = content.sources.len();
+        let expected: Vec<_> = source_names(&content.path)
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.to_owned(), index, total))
+            .collect();
+        assert_eq!(seen.steps, expected);
+
+        for steps in 0..=total {
+            let mut control = Recorder {
+                cancel_after: Some(steps),
+                ..Recorder::default()
+            };
+            assert_eq!(gmod.content(&mut control).err(), Some(Cancelled));
+            assert_eq!(control.steps, expected[..steps]);
+        }
+    }
+
+    #[test]
+    fn a_picked_folder_gets_the_libraries_that_were_detected() {
+        let tree = Tree::new();
+        let root = tree.gmod("own");
+        tree.gmod("steam");
+        tree.library_file("steam", &[&tree.path("own"), &tree.path("games")]);
+        fs::create_dir_all(tree.path("games")).unwrap();
+        let detected = tree.detect("steam");
+        assert_eq!(detected.libraries.len(), 3);
+
+        let gmod = GmodInstall::with_libraries(root.clone(), &detected).unwrap();
+        assert_eq!(gmod.root, root);
+        let libraries = ["own", "steam", "games"].map(|name| tree.path(name));
+        assert_eq!(gmod.libraries, libraries);
+
+        // The folder inside it that has the same name.
+        let inner = GmodInstall::with_libraries(root.join("garrysmod"), &detected).unwrap();
+        assert_eq!(inner, gmod);
+
+        for wrong in [
+            root.parent().unwrap().to_path_buf(),
+            root.join("garrysmod").join("maps"),
+            tree.path("games"),
+            tree.path("missing"),
+            PathBuf::new(),
+        ] {
+            let found = GmodInstall::with_libraries(wrong.clone(), &detected);
+            assert!(found.is_none(), "{wrong:?}");
+        }
     }
 
     #[test]

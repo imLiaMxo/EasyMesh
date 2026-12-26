@@ -196,8 +196,12 @@ impl Source for GmaSource {
         Ok(Some(contents))
     }
 
-    fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath> {
-        list_index(self.entries.keys(), prefix, extension)
+    fn size(&self, path: &ContentPath) -> Option<u64> {
+        self.entries.get(path).map(|entry| entry.size)
+    }
+
+    fn list(&self, prefix: &str, extension: &str) -> Result<Vec<ContentPath>, ContentError> {
+        Ok(list_index(self.entries.keys(), prefix, extension))
     }
 }
 
@@ -626,8 +630,10 @@ mod tests {
         let source = open_bytes(&archive(files, 3, false)).unwrap();
         assert_eq!(source.read(&path("MAPS/b.bsp")).unwrap().unwrap(), b"b");
         let expected = [path("maps/a.bsp"), path("maps/b.bsp")];
-        assert_eq!(source.list("maps/", "bsp"), expected);
-        assert!(source.list("../maps", "bsp").is_empty());
+        assert_eq!(source.list("maps/", "bsp").unwrap(), expected);
+        assert!(source.list("../maps", "bsp").unwrap().is_empty());
+        assert_eq!(source.size(&path("maps/a.nav")), Some(3));
+        assert_eq!(source.size(&path("maps/b.nav")), None);
     }
 
     #[test]

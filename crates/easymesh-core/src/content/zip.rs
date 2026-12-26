@@ -115,8 +115,12 @@ impl Source for ZipSource {
         Ok(Some(contents))
     }
 
-    fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath> {
-        list_index(self.entries.keys(), prefix, extension)
+    fn size(&self, path: &ContentPath) -> Option<u64> {
+        self.entries.get(path).map(|entry| entry.size.into())
+    }
+
+    fn list(&self, prefix: &str, extension: &str) -> Result<Vec<ContentPath>, ContentError> {
+        Ok(list_index(self.entries.keys(), prefix, extension))
     }
 }
 
@@ -311,7 +315,7 @@ mod tests {
     fn names_are_matched_ignoring_case_and_slashes() {
         let zip = open(archive(&[("Models\\A.MDL", b"model")]));
         assert_eq!(read(&zip, "models/a.mdl"), b"model");
-        assert_eq!(zip.list("models", "mdl"), [path("models/a.mdl")]);
+        assert_eq!(zip.list("models", "mdl").unwrap(), [path("models/a.mdl")]);
     }
 
     #[test]
@@ -322,7 +326,7 @@ mod tests {
             let zip = open(bytes);
             assert!(!zip.contains(&path("a.txt")));
             assert!(zip.read(&path("a.txt")).unwrap().is_none());
-            assert!(zip.list("", "txt").is_empty());
+            assert!(zip.list("", "txt").unwrap().is_empty());
         }
     }
 
@@ -466,15 +470,17 @@ mod tests {
             ("maps/txt", b""),
             ("maps/sub/d.txt", b""),
             ("maps2/e.txt", b""),
-            ("root.txt", b""),
+            ("root.txt", b"root"),
         ]));
+        assert_eq!(zip.size(&path("root.txt")), Some(4));
+        assert_eq!(zip.size(&path("maps")), None);
         for prefix in ["maps", "Maps/", "\\MAPS\\"] {
             let expected = [path("maps/a.txt"), path("maps/b.txt")];
-            assert_eq!(zip.list(prefix, "TXT"), expected, "{prefix}");
+            assert_eq!(zip.list(prefix, "TXT").unwrap(), expected, "{prefix}");
         }
-        assert_eq!(zip.list("", "txt"), [path("root.txt")]);
-        assert!(zip.list("map", "txt").is_empty());
-        assert!(zip.list("maps/../maps", "txt").is_empty());
+        assert_eq!(zip.list("", "txt").unwrap(), [path("root.txt")]);
+        assert!(zip.list("map", "txt").unwrap().is_empty());
+        assert!(zip.list("maps/../maps", "txt").unwrap().is_empty());
     }
 
     #[test]
@@ -482,7 +488,7 @@ mod tests {
         let Some(bytes) = real_map() else { return };
         let zip = ZipSource::new(Bsp::parse(&bytes).unwrap().pakfile, "map".into()).unwrap();
         assert_eq!(zip.entries.len(), 595);
-        let files = zip.list("materials/maps/dm_lockdown/tile", "vmt");
+        let files = zip.list("materials/maps/dm_lockdown/tile", "vmt").unwrap();
         assert!(!files.is_empty());
         let text = zip.read(&files[0]).unwrap().unwrap();
         assert!(text.starts_with(b"\"patch\""), "{}", text.escape_ascii());

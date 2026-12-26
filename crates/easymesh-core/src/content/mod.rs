@@ -104,9 +104,15 @@ pub trait Source: Send + Sync {
     fn read(&self, path: &ContentPath) -> Result<Option<Vec<u8>>, ContentError> {
         self.read_limited(path, MAX_CONTENT_FILE)
     }
+    /// The file's size in bytes, if this source has it and can say without
+    /// reading it.
+    fn size(&self, _path: &ContentPath) -> Option<u64> {
+        None
+    }
     /// Files directly inside the directory `prefix` (such as `maps/`) with the
-    /// given extension (without the dot), sorted.
-    fn list(&self, prefix: &str, extension: &str) -> Vec<ContentPath>;
+    /// given extension (without the dot), sorted. A directory that is not there
+    /// has none; one that is there but cannot be read is an error.
+    fn list(&self, prefix: &str, extension: &str) -> Result<Vec<ContentPath>, ContentError>;
 }
 
 /// Refuses a file of `size` bytes if that is more than `max`.
@@ -348,8 +354,8 @@ mod tests {
                 what: "test",
             })
         }
-        fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
-            Vec::new()
+        fn list(&self, _: &str, _: &str) -> Result<Vec<ContentPath>, ContentError> {
+            Ok(Vec::new())
         }
     }
 

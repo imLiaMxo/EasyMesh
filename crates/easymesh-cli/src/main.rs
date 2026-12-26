@@ -194,14 +194,12 @@ fn detect() -> Detection {
 /// The install in a folder that the user picked, with every library that Steam
 /// is known to have.
 fn install_at(folder: &Path) -> anyhow::Result<GmodInstall> {
-    let Some(mut install) = GmodInstall::from_root(folder.to_path_buf()) else {
-        bail!(
+    GmodInstall::with_libraries(folder.to_path_buf(), &detect()).with_context(|| {
+        format!(
             "{} is not a Garry's Mod folder (expected garrysmod/garrysmod_dir.vpk inside it)",
             folder.display()
-        );
-    };
-    install.add_libraries(&detect().libraries);
-    Ok(install)
+        )
+    })
 }
 
 /// The install to take content from, if any.

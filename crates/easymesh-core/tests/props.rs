@@ -15,8 +15,9 @@ use easymesh_core::content::{ContentError, ContentPath, DirSource, Source};
 use easymesh_core::props::{write_mdl, write_phy, ConvexPiece, PropError};
 use easymesh_core::testmaps::fnv1a;
 use easymesh_core::{
-    generate, map_search_path, write_nav, Bsp, GenOptions, GenOutput, LoadReport, ModelOutcome,
-    ModelResult, NavArea, NoControl, PropKind, SearchPath, SkipReason, SolidOptions, World,
+    generate, map_search_path, write_nav, Bsp, Cancelled, GenOptions, GenOutput, LoadControl,
+    LoadReport, LoadStep, ModelOutcome, ModelResult, NavArea, NoControl, PropKind, SearchPath,
+    SkipReason, SolidOptions, World,
 };
 use glam::{vec3, Vec3};
 
@@ -385,8 +386,8 @@ impl Source for Everything {
         }))
     }
 
-    fn list(&self, _: &str, _: &str) -> Vec<ContentPath> {
-        Vec::new()
+    fn list(&self, _: &str, _: &str) -> Result<Vec<ContentPath>, ContentError> {
+        Ok(Vec::new())
     }
 }
 
@@ -847,4 +848,83 @@ fn loading_twice_gives_the_same_world_and_report() {
     assert_eq!(first.1.skipped.len(), 13);
     assert!(first.1.skipped.is_sorted());
     assert_eq!(load(), first);
+}
+
+/// Notes the progress of the props, and cancels once `cancel_at` are done.
+#[derive(Default)]
+struct PropProgress {
+    seen: Vec<(usize, usize)>,
+    cancel_at: Option<usize>,
+}
+
+impl LoadControl for PropProgress {
+    fn step(&mut self, step: LoadStep<'_>) {
+        let LoadStep::LoadingProps { done, total } = step else {
+            panic!("unexpected: {step:?}");
+        };
+        self.seen.push((done, total));
+    }
+
+    fn cancelled(&self) -> bool {
+        let done = self.seen.last().map_or(0, |&(done, _)| done);
+        self.cancel_at.is_some_and(|at| done >= at)
+    }
+}
+
+#[test]
+fn loading_props_reports_progress_and_can_be_cancelled() {
+    let mut map = pillar_room();
+    for i in 0..150 {
+        let origin = vec3((i % 15) as f32 * 20. - 150., 0., 0.);
+        // Every third prop is not solid, and so is not one of those to load.
+        let solid = if i % 3 == 0 { 0 } else { 6 };
+        map = map.static_prop(PILLAR, origin, Vec3::ZERO, solid);
+    }
+    for i in 0..60 {
+        let class = ["prop_dynamic", "prop_physics"][i % 2];
+        map = map.entity(&prop_entity(class, &[("solid", "6")]));
+    }
+    let bsp = parse(map);
+    let (content, _) = map_search_path(&bsp, &SearchPath::default());
+    let load = |options: &SolidOptions, cancel_at| {
+        let mut control = PropProgress {
+            seen: Vec::new(),
+            cancel_at,
+        };
+        let result = World::from_bsp_with_content_ctl(&bsp, &content, options, &mut control);
+        (result, control.seen)
+    };
+
+    let options = SolidOptions {
+        dynamic_props: true,
+        ..SolidOptions::default()
+    };
+    let (result, seen) = load(&options, None);
+    let (world, report) = result.unwrap();
+    assert_eq!(counts(&report), (100, 30, 0));
+    let (plain, plain_report) = World::from_bsp_with_content(&bsp, &content, &options);
+    assert_eq!(report, plain_report);
+    assert_eq!(digest(&gen(&bsp, &world)), digest(&gen(&bsp, &plain)));
+
+    assert_eq!(seen.first(), Some(&(0, 130)));
+    assert_eq!(seen.last(), Some(&(130, 130)));
+    assert!(seen.iter().all(|&(_, total)| total == 130));
+    let gaps = seen.windows(2).map(|pair| pair[1].0 - pair[0].0);
+    assert!(gaps.clone().all(|gap| (1..=64).contains(&gap)), "{seen:?}");
+
+    for at in [0, 1, 70, 129, 130] {
+        let (result, seen) = load(&options, Some(at));
+        assert_eq!(result.err(), Some(Cancelled), "{at}");
+        // It ended with the first report from there on.
+        let late = seen.iter().filter(|&&(done, _)| done >= at).count();
+        assert_eq!(late, 1, "{seen:?}");
+    }
+
+    // Without props there is nothing to report, but it can still be cancelled.
+    let none = SolidOptions {
+        static_props: false,
+        ..SolidOptions::default()
+    };
+    assert_eq!(load(&none, None).1, []);
+    assert_eq!(load(&none, Some(0)).0.err(), Some(Cancelled));
 }
